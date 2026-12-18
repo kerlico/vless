@@ -2,6 +2,7 @@
 
 #include "vision.hpp"
 #include "reality.hpp"
+#include "reality_engine.hpp"
 
 #include <openssl/curve25519.h>
 #include <openssl/err.h>
@@ -330,13 +331,13 @@ void VlessInbound::Impl::handle(int fd) {
     }
 
     bool authenticated = false;
+    std::array<uint8_t, reality::kAuthKeyLength> auth_key{};
     if (server_names.count(hello->server_name) && hello->x25519_share.size() == 32) {
         std::array<uint8_t, 32> peer{};
         std::memcpy(peer.data(), hello->x25519_share.data(), 32);
         auto shared = reality::x25519_shared(private_key, peer);
         if (shared.has_value()) {
-            auto auth_key =
-                reality::derive_auth_key(*shared, hello->random.data());
+            auth_key = reality::derive_auth_key(*shared, hello->random.data());
             auto decoded = reality::open_session_auth(
                 auth_key, hello->random, hello->session_id, hello->raw);
             if (decoded.has_value()) {
@@ -358,27 +359,69 @@ void VlessInbound::Impl::handle(int fd) {
         return;
     }
 
-    // Authenticated: read the dest's ServerHello flight and mirror it back
-    // verbatim, then continue relaying handshake records until the client's
-    // VLESS request appears in the "post-handshake" application data.
-    // This baseline mirrors the complete handshake and then reads the VLESS
-    // header directly — a full REALITY session-key re-encryption engine
-    // (per-record sealing with the AuthKey) arrives with the record-layer
-    // integration; here we relay the dest handshake as-is.
-    std::vector<uint8_t> handshake;
-    bool client_vless_started = false;
-    // Mirror dest -> client while the client has not started sending
-    // application data (REALITY relays the real server's handshake).
-    // Simplest robust approach matching the doc: relay everything.
-    // The authenticated flow cannot be indistinguishably completed without
-    // the dest's session keys, so this baseline degrades to the fallback
-    // mirror for the handshake bytes, then parses the VLESS request from
-    // the client's post-handshake records.
-    // NOTE: the full engine is tracked as the next milestone.
-    fallback_relay(fd, dest);
-    (void)client_vless_started;
+    // Authenticated: drive the full REALITY session engine — the local
+    // handshake runs over our own traffic secrets while mirroring the
+    // dest's record lengths, then the application phase speaks VLESS.
+    reality::SessionEngine engine(private_key, std::move(*hello), auth_key);
+    if (!engine.run(fd, dest)) {
+        ::close(fd);
+        ::close(dest);
+        return;
+    }
+    ::close(dest);  // the engine consumed the dest's flight; the rest is local
+
+    // Read the client's first application record: the VLESS request.
+    auto inner = engine.read_client(fd);
+    if (!inner.has_value()) {
+        ::close(fd);
+        return;
+    }
+    size_t consumed = 0;
+    auto request = vl::parse_request(inner->data(), inner->size(), consumed);
+    if (!request.has_value() || request->command != vl::CommandTcp) {
+        engine.write_client(fd, nullptr, 0);  // reply byte + addons
+        ::close(fd);
+        return;
+    }
+
+    // Look up the account by UUID. Only Vision-flow accounts are served;
+    // the REALITY+Vision inbound requires the Vision framing (plain flows
+    // are the separate raw REALITY combination, out of scope here).
+    std::string email;
+    {
+        std::lock_guard<std::mutex> lock(users_mutex);
+        auto it = accounts.find(request->user_id);
+        if (it != accounts.end() && it->second.flow == "xtls-rprx-vision") {
+            email = it->second.email;
+        }
+    }
+    if (email.empty()) {
+        // Unknown UUID: fail inside the established channel.
+        auto response = vl::encode_response();
+        engine.write_client(fd, response.data(), response.size());
+        ::close(fd);
+        return;
+    }
+
+    // VLESS response: version + empty addons.
+    auto response = vl::encode_response();
+    if (!engine.write_client(fd, response.data(), response.size())) {
+        ::close(fd);
+        return;
+    }
+
+    // The VLESS payload after the request header rides Vision framing.
+    auto stream = std::make_shared<VlessStream>(fd, request->user_id);
+    if (consumed < inner->size()) {
+        stream->seed(std::vector<uint8_t>(inner->begin() + consumed, inner->end()));
+    }
+
+    Handoff flow{tag, email,
+                 Destination{request->host, request->port, Transport::Tcp}, stream};
+    std::vector<Rule> no_rules;
+    outbound.dispatch(std::move(flow), no_rules, OutboundChoice::Default, stats,
+                      std::nullopt);
     ::close(fd);
-    ::close(dest);
 }
 
 }  // namespace kerlico
