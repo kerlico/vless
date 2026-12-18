@@ -45,7 +45,8 @@ public:
                 const std::set<std::string>& server_names,
                 const std::set<std::array<uint8_t, 8>>& short_ids,
                 const std::string& dest_host, uint16_t dest_port);
-    void add_user(const VlessAccount& account);
+    bool add_user(const VlessAccount& account);
+    bool remove_user(const std::string& email);
 
 private:
     struct Impl;

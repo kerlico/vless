@@ -178,11 +178,29 @@ VlessInbound::~VlessInbound() {
     if (impl_->accept_thread.joinable()) impl_->accept_thread.join();
 }
 
-void VlessInbound::add_user(const VlessAccount& account) {
+bool VlessInbound::add_user(const VlessAccount& account) {
     auto uuid = vl::parse_uuid(account.id);
-    if (!uuid.has_value()) return;
+    if (!uuid.has_value() || account.email.empty()) return false;
     std::lock_guard<std::mutex> lock(impl_->users_mutex);
+    for (auto it = impl_->accounts.begin(); it != impl_->accounts.end();) {
+        it = (it->second.email == account.email) ? impl_->accounts.erase(it) : std::next(it);
+    }
     impl_->accounts[*uuid] = account;
+    return true;
+}
+
+bool VlessInbound::remove_user(const std::string& email) {
+    std::lock_guard<std::mutex> lock(impl_->users_mutex);
+    bool removed = false;
+    for (auto it = impl_->accounts.begin(); it != impl_->accounts.end();) {
+        if (it->second.email == email) {
+            it = impl_->accounts.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
 }
 
 bool VlessInbound::listen(const std::string& address, uint16_t port,
