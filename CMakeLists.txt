@@ -3,6 +3,7 @@ add_library(kerlico-vless STATIC
   vision.cpp
   reality.cpp
   tls13.cpp
+  reality_engine.cpp
   inbound.cpp
 )
 target_include_directories(kerlico-vless PUBLIC ${CMAKE_SOURCE_DIR}/third_party/boringssl/include)
