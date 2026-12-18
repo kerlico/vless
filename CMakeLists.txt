@@ -2,9 +2,10 @@ add_library(kerlico-vless STATIC
   vless.cpp
   vision.cpp
   reality.cpp
+  inbound.cpp
 )
 target_include_directories(kerlico-vless PUBLIC ${CMAKE_SOURCE_DIR}/third_party/boringssl/include)
-target_link_libraries(kerlico-vless PRIVATE kerlico-crypto)
+target_link_libraries(kerlico-vless PRIVATE kerlico-crypto PUBLIC kerlico-core kerlico-outbound)
 target_include_directories(kerlico-vless PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(vless_tests tests/vless.cpp)
