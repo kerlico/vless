@@ -1,5 +1,6 @@
 // VLESS encoding tests against the official Xray-core wire format:
-// version, uuid, addons, command, port-then-address, and UUID parsing.
+// version, uuid (standard + custom UUIDv5 strings), addons protobuf,
+// command, port-then-address, request encoding, and response parsing.
 
 #include "../vless.hpp"
 
@@ -10,13 +11,26 @@
 using namespace kerlico::vless;
 
 int main() {
-    // UUID parsing: dashed, plain, and invalid forms.
+    // UUID parsing: dashed, plain, Xray custom string UUIDv5, and invalid forms.
     auto dashed = parse_uuid("b831381d-6324-4d53-ad4f-8cda48b30811");
     assert(dashed.has_value());
     auto plain = parse_uuid("b831381d63244d53ad4f8cda48b30811");
     assert(plain.has_value() && *plain == *dashed);
     assert(!parse_uuid("b831381d-6324-4d53-ad4f-8cda48b3081x").has_value());
-    assert(!parse_uuid("b831381d").has_value());
+    assert(!parse_uuid("").has_value());
+    assert(!parse_uuid(std::string(31, 'a')).has_value());
+
+    // Official Xray UUIDv5 custom string test vector:
+    // "我爱🍉老师1314" -> 5783a3e7-e373-51cd-8642-c83782b807c5
+    auto custom = parse_uuid("我爱🍉老师1314");
+    auto expected_custom = parse_uuid("5783a3e7-e373-51cd-8642-c83782b807c5");
+    assert(custom.has_value() && expected_custom.has_value());
+    assert(*custom == *expected_custom);
+
+    // Auth key masks out bytes 6 and 7 while keeping remaining bytes.
+    auto masked = auth_uuid_key(*custom);
+    assert(masked[6] == 0 && masked[7] == 0);
+    assert(masked[0] == (*custom)[0] && masked[15] == (*custom)[15]);
 
     // A minimal TCP request: version, uuid, empty addons, TCP, port, IPv4.
     std::array<uint8_t, 16> uuid{};
@@ -38,9 +52,10 @@ int main() {
     assert(request->command == CommandTcp);
     assert(request->port == 443);
     assert(request->host == "10.0.0.1");
+    assert(request->flow.empty());
     assert(consumed == wire.size() - 3);
 
-    // Domain address.
+    // Domain address with UDP command.
     std::vector<uint8_t> dom = {kVersion};
     dom.insert(dom.end(), uuid.begin(), uuid.end());
     dom.push_back(0);
@@ -57,7 +72,7 @@ int main() {
     assert(request->host == "example.com");
     assert(request->port == 53);
 
-    // Addons with a non-zero protobuf block are skipped.
+    // Addons protobuf block extracts field 1 (flow).
     std::vector<uint8_t> with_addons = {kVersion};
     with_addons.insert(with_addons.end(), uuid.begin(), uuid.end());
     with_addons.push_back(4);  // addons length
@@ -69,7 +84,25 @@ int main() {
     with_addons.insert(with_addons.end(), {127, 0, 0, 1});
     consumed = 0;
     request = parse_request(with_addons.data(), with_addons.size(), consumed);
-    assert(request.has_value() && request->host == "127.0.0.1");
+    assert(request.has_value() && request->host == "127.0.0.1" && request->flow == "xy");
+
+    // encode_request -> parse_request roundtrip with Vision flow and domain/IPv6.
+    Request to_encode;
+    to_encode.user_id = *custom;
+    to_encode.command = CommandTcp;
+    to_encode.host = "www.microsoft.com";
+    to_encode.port = 443;
+    to_encode.flow = "xtls-rprx-vision";
+    auto encoded = encode_request(to_encode);
+    assert(encoded.has_value());
+    consumed = 0;
+    auto decoded = parse_request(encoded->data(), encoded->size(), consumed);
+    assert(decoded.has_value());
+    assert(consumed == encoded->size());
+    assert(decoded->user_id == to_encode.user_id);
+    assert(decoded->flow == "xtls-rprx-vision");
+    assert(decoded->host == "www.microsoft.com");
+    assert(decoded->port == 443);
 
     // IPv6 address.
     std::vector<uint8_t> v6 = {kVersion};
@@ -92,7 +125,9 @@ int main() {
     bad_version[0] = 1;
     assert(!parse_request(bad_version.data(), bad_version.size(), consumed).has_value());
     std::vector<uint8_t> truncated(wire.begin(), wire.begin() + 18);
-    assert(!parse_request(truncated.data(), truncated.size(), consumed).has_value());
+    Request partial;
+    assert(try_parse_request(truncated.data(), truncated.size(), partial, consumed) ==
+           ParseStatus::NeedMore);
     std::vector<uint8_t> zero_port = wire;
     zero_port[19] = 0; zero_port[20] = 0;
     assert(!parse_request(zero_port.data(), zero_port.size(), consumed).has_value());
@@ -100,9 +135,13 @@ int main() {
     bad_type[21] = 9;
     assert(!parse_request(bad_type.data(), bad_type.size(), consumed).has_value());
 
-    // Response encoding: version 0 + empty addons.
+    // Response encoding & streaming decode.
     auto response = encode_response();
     assert(response.size() == 2 && response[0] == 0 && response[1] == 0);
+    size_t resp_used = 0;
+    assert(try_parse_response(response.data(), 1, resp_used) == ParseStatus::NeedMore);
+    assert(try_parse_response(response.data(), 2, resp_used) == ParseStatus::Ok &&
+           resp_used == 2);
 
     std::printf("vless encoding tests ok\n");
     return 0;

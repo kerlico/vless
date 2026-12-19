@@ -12,6 +12,7 @@
 ///
 ///   commands: TCP=1, UDP=2, Mux=3 (v1.mux.cool), Rvs=4 (v1.rvs.cool)
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -21,6 +22,9 @@
 namespace kerlico::vless {
 
 constexpr uint8_t kVersion = 0;
+
+// Maximum payload of a standalone VLESS UDP frame (Xray buf.Size 8192 - 2).
+constexpr size_t kMaxUdpPayload = 8190;
 
 enum Command : uint8_t {
     CommandTcp = 0x01,
@@ -38,17 +42,43 @@ struct Request {
     uint8_t command{};
     std::string host;
     uint16_t port{};
+    std::string flow;
+    std::vector<uint8_t> seed;
 };
 
-// Parses a full request header (version .. address). Returns nullopt and
-// sets `consumed` to the bytes taken when the header is malformed.
+enum class ParseStatus : uint8_t {
+    Ok,
+    NeedMore,
+    Invalid,
+};
+
+// Streaming parser distinguishing incomplete headers (`NeedMore`) from
+// malformed headers (`Invalid`).
+ParseStatus try_parse_request(const uint8_t* data, size_t length,
+                              Request& out, size_t& consumed);
+
+// Parses a full request header (version .. address). Returns nullopt when
+// incomplete or malformed; sets `consumed` to the header byte length on success.
 std::optional<Request> parse_request(const uint8_t* data, size_t length,
                                      size_t& consumed);
+
+// Encodes a VLESS request header (version .. address, including addons protobuf).
+std::optional<std::vector<uint8_t>> encode_request(const Request& request);
 
 // Builds the response header: version(0) + empty addons.
 std::vector<uint8_t> encode_response();
 
-// Parses a 16-byte UUID in the standard dashed or plain hex form.
+// Streaming response header parser (version(0) | addons_len | addons).
+ParseStatus try_parse_response(const uint8_t* data, size_t length,
+                               size_t& consumed);
+
+// Parses a 16-byte UUID in standard dashed/plain hex form, OR maps a 1..30 byte
+// custom string to an Xray-compatible UUIDv5 (`SHA1(0^16 || text)`).
 std::optional<std::array<uint8_t, 16>> parse_uuid(const std::string& text);
+
+// Normalizes a UUID for account lookup by clearing bytes 6 and 7 (Xray's
+// authentication comparison masks out bytes 6..8 while keeping the wire UUID
+// intact for XTLS-Vision).
+std::array<uint8_t, 16> auth_uuid_key(std::array<uint8_t, 16> uuid);
 
 }  // namespace kerlico::vless

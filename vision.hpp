@@ -4,16 +4,18 @@
 ///
 /// Padding block: [uuid (first block only, 16)] [command(1)] [content_len(2 BE)]
 ///                [padding_len(2 BE)] [content] [padding]
-/// Commands: 0=continue (next block header follows), 1=end (raw data after),
-///           2=direct (raw TLS records pass through unchanged).
-///
-/// The stream starts padded; once the TLS 1.3 flow is recognized and the
-/// peer signals direct (or 8 packets pass without TLS detection), raw
-/// bytes flow without further framing.
+/// Commands:
+///   0 = continue (next Vision block header follows inside outer TLS 1.3)
+///   1 = end      (Vision framing stops; subsequent bytes still stay inside
+///                 outer TLS 1.3 ApplicationData records!)
+///   2 = direct   (inner TLS 1.3 ApplicationData detected; after this block's
+///                 outer TLS 1.3 record drains, bypass outer TLS 1.3 framing
+///                 and splice raw TCP records directly!)
 
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -23,10 +25,11 @@ constexpr uint8_t kCommandContinue = 0x00;
 constexpr uint8_t kCommandEnd = 0x01;
 constexpr uint8_t kCommandDirect = 0x02;
 
-// Defaults from Xray-core NewVisionWriter (testseed < 4 → these values).
+// Defaults from Xray-core NewVisionWriter (testseed = [900, 500, 900, 256]).
 constexpr int kSeedLongMax = 500;    // long padding: rand(0..500)
 constexpr int kSeedLongBase = 900;   // long padding: +900 - contentLen
 constexpr int kSeedShortMax = 256;   // short padding: rand(0..256)
+constexpr size_t kMaxChunkContent = 8192 - 21;  // 8171 bytes per Vision block
 
 constexpr int kInitialPacketsToFilter = 8;
 
@@ -48,20 +51,20 @@ struct TrafficState {
     bool is_tls12_or_above{false};
     bool is_tls{false};
     int remaining_server_hello{-1};
+    uint16_t cipher{0};
     DirectionState uplink;    // client -> server direction
     DirectionState downlink;  // server -> client direction
 
     explicit TrafficState(const std::array<uint8_t, 16>& uuid) : user_uuid(uuid) {}
 };
 
-// Unpadding: strips framing from `input`, appends raw content to `out`.
-// `state` is the direction's state; `uuid_pending` true until the first
-// block's leading UUID is consumed. Returns the last seen command.
+// Unpadding helper (single buffer): strips framing from `data`, appends raw
+// content to `out`.
 uint8_t unpad(const uint8_t* data, size_t length, DirectionState& state,
               const std::array<uint8_t, 16>& user_uuid, bool& uuid_pending,
               std::vector<uint8_t>& out);
 
-// Padding: builds one framed block. `uuid` is written once when
+// Padding helper: builds one framed block. `uuid` is written once when
 // `include_uuid` is set (first writer block).
 std::vector<uint8_t> pad(uint8_t command, const uint8_t* content, size_t length,
                          bool include_uuid, const std::array<uint8_t, 16>& uuid,
@@ -71,7 +74,56 @@ std::vector<uint8_t> pad(uint8_t command, const uint8_t* content, size_t length,
 // TrafficState TLS bookkeeping.
 void filter_tls(const uint8_t* data, size_t length, TrafficState& state);
 
-// A complete application-data record sequence check (0x17 0x03 0x03 ...).
+// Checks that `data[0..length]` is one or more complete inner TLS 1.3
+// ApplicationData records (`0x17 0x03 0x03 <len>`).
 bool is_complete_record(const uint8_t* data, size_t length);
+
+// Thread-safe bidirectional Vision state machine supporting arbitrary
+// TLS-record fragmentation on read and multi-chunk splitting on write.
+class VisionCodec {
+public:
+    explicit VisionCodec(const std::array<uint8_t, 16>& user_uuid);
+
+    // Feeds decrypted outer-TLS plaintext bytes into the Vision defragmenter.
+    // Sets `switch_outer_read_direct = true` at the exact moment a block with
+    // `kCommandDirect` finishes (including its padding bytes).
+    void push_wire(const uint8_t* data, size_t length, bool& switch_outer_read_direct);
+
+    // Pops decoded inner payload bytes.
+    size_t pop_plain(uint8_t* buffer, size_t capacity);
+    bool has_plain() const;
+
+    // True once the peer has ended Vision padding (`kCommandEnd` or `kCommandDirect`).
+    bool unpad_finished() const { return unpad_done_; }
+
+    // Seals an outbound payload buffer into one or more Vision blocks (or raw
+    // bytes once Vision padding has ended in the write direction).
+    // Note: ALL returned bytes MUST be sent through the outer TLS 1.3 layer;
+    // when `switch_outer_write_direct` is set to true, subsequent writes
+    // AFTER this buffer bypass outer TLS 1.3 record framing!
+    std::vector<uint8_t> seal_write(const uint8_t* plain, size_t length,
+                                    bool& switch_outer_write_direct);
+
+private:
+    void pump(bool& switch_outer_read_direct);
+
+    mutable std::mutex filter_mutex_;
+    TrafficState state_;
+
+    // Reader state (accessed only by the uplink/read thread).
+    std::vector<uint8_t> inbox_;
+    size_t inbox_cursor_{0};
+    std::vector<uint8_t> plain_;
+    size_t plain_cursor_{0};
+    bool unpad_done_{false};
+    int rem_cmd_{-1};
+    int rem_content_{-1};
+    int rem_pad_{-1};
+    int cur_cmd_{0};
+
+    // Writer state (accessed only by the downlink/write thread).
+    bool writer_padding_{true};
+    bool uuid_written_{false};
+};
 
 }  // namespace kerlico::vless::vision

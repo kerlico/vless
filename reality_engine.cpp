@@ -1,10 +1,18 @@
 #include "reality_engine.hpp"
 
+#include <openssl/bytestring.h>
+#include <openssl/crypto.h>
 #include <openssl/curve25519.h>
+#include <openssl/digest.h>
+#include <openssl/hmac.h>
+#include <openssl/mlkem.h>
 
-#include <arpa/inet.h>
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cstring>
-#include <netinet/in.h>
+#include <mutex>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -12,126 +20,375 @@ namespace kerlico::vless::reality {
 
 namespace {
 
-// Handshake message types.
-constexpr uint8_t kTypeServerHello = 2;
+constexpr uint8_t kHsServerHello = 0x02;
+constexpr uint8_t kHsNewSessionTicket = 0x04;
+constexpr uint8_t kHsEncryptedExtensions = 0x08;
+constexpr uint8_t kHsCertificate = 0x0b;
+constexpr uint8_t kHsCertificateVerify = 0x0f;
+constexpr uint8_t kHsFinished = 0x14;
 
-constexpr uint8_t kTypeEncryptedExtensions = 8;
-constexpr uint8_t kTypeCertificate = 11;
-
-constexpr uint8_t kTypeFinished = 20;
-
-// Record types.
 constexpr uint8_t kRecordChangeCipherSpec = 20;
+constexpr uint8_t kRecordAlert = 21;
 constexpr uint8_t kRecordHandshake = 22;
 constexpr uint8_t kRecordApplicationData = 23;
 
-// TLS 1.3 cipher suites we support mirroring.
-constexpr uint16_t kSuiteAes128Gcm = 0x1301;
-constexpr uint16_t kSuiteAes256Gcm = 0x1302;
-constexpr uint16_t kSuiteChacha = 0x1303;
+constexpr size_t kMaxUselessRecords = 32;
+constexpr int kHandshakeTimeoutMs = 12000;
 
-bool fd_read_some(int fd, std::vector<uint8_t>& out) {
-    uint8_t buffer[16 * 1024];
-    ssize_t n = ::recv(fd, buffer, sizeof buffer, 0);
-    if (n <= 0) return false;
-    out.insert(out.end(), buffer, buffer + n);
-    return true;
+// RFC 8446 §4.1.3 HelloRetryRequest magic random.
+const uint8_t kHelloRetryRequestRandom[32] = {
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C,
+    0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
+    0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+};
+
+int send_flags() {
+#ifdef MSG_NOSIGNAL
+    return MSG_NOSIGNAL;
+#else
+    return 0;
+#endif
 }
 
-bool fd_write_all(int fd, const uint8_t* data, size_t length) {
-    size_t done = 0;
-    while (done < length) {
-        ssize_t n = ::send(fd, data + done, length - done, 0);
-        if (n <= 0) return false;
-        done += size_t(n);
-    }
-    return true;
-}
-
-// Locate the key_share entry inside a ServerHello message and rewrite the
-// X25519 share in place (the aliased copy semantics of the Go code).
-bool rewrite_server_share(std::vector<uint8_t>& server_hello,
-                           const std::array<uint8_t, 32>& new_share) {
-    // handshake header(4) + version(2) + random(32) + session(1+n) +
-    // cipher(2) + compression(1) + exts
-    size_t at = 4 + 2 + 32;
-    if (at >= server_hello.size()) return false;
-    uint8_t session_length = server_hello[at];
-    at += 1 + session_length + 2 + 1;
-    if (at + 2 > server_hello.size()) return false;
-    size_t extensions_end = at + 2 + ((size_t(server_hello[at]) << 8) | server_hello[at + 1]);
-    at += 2;
-    while (at + 4 <= extensions_end && at + 4 <= server_hello.size()) {
-        uint16_t type = uint16_t((server_hello[at] << 8) | server_hello[at + 1]);
-        uint16_t length = uint16_t((server_hello[at + 2] << 8) | server_hello[at + 3]);
-        at += 4;
-        if (at + length > server_hello.size()) return false;
-        if (type == 51) {  // key_share
-            size_t body = at;
-            size_t body_end = at + length;
-            // list length (2), then entries
-            size_t entry = body + 2;
-            while (entry + 4 <= body_end) {
-                uint16_t group = uint16_t((server_hello[entry] << 8) | server_hello[entry + 1]);
-                uint16_t key_len = uint16_t((server_hello[entry + 2] << 8) | server_hello[entry + 3]);
-                entry += 4;
-                if (entry + key_len > body_end) return false;
-                if (group == 0x001d && key_len == 32) {
-                    std::memcpy(server_hello.data() + entry, new_share.data(), 32);
-                    return true;
-                }
-                entry += key_len;
+bool fd_read_some_timeout(int fd, std::vector<uint8_t>& out, int timeout_ms) {
+    for (;;) {
+        if (timeout_ms >= 0) {
+            pollfd pfd{fd, POLLIN, 0};
+            int r = ::poll(&pfd, 1, timeout_ms);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
             }
+            if (r == 0) return false;
+        }
+        uint8_t buffer[16 * 1024];
+        ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
             return false;
         }
-        at += length;
+        if (n == 0) return false;
+        out.insert(out.end(), buffer, buffer + n);
+        return true;
     }
-    return false;
 }
 
-// Extracts the cipher suite from a ServerHello.
-std::optional<uint16_t> server_hello_cipher(const std::vector<uint8_t>& server_hello) {
-    size_t at = 4 + 2 + 32;
-    if (at >= server_hello.size()) return std::nullopt;
-    uint8_t session_length = server_hello[at];
-    at += 1 + session_length;
-    if (at + 2 > server_hello.size()) return std::nullopt;
-    return uint16_t((server_hello[at] << 8) | server_hello[at + 1]);
+bool fd_write_all_timeout(int fd, const uint8_t* data, size_t length, int timeout_ms) {
+    size_t done = 0;
+    while (done < length) {
+        if (timeout_ms >= 0) {
+            pollfd pfd{fd, POLLOUT, 0};
+            int r = ::poll(&pfd, 1, timeout_ms);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
+        }
+        ssize_t n = ::send(fd, data + done, length - done, send_flags());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
 }
 
-// Builds a minimal handshake message with a 4-byte header.
-std::vector<uint8_t> handshake_message(uint8_t type, const std::vector<uint8_t>& body) {
+std::vector<uint8_t> make_hs_msg(uint8_t type, const uint8_t* body, size_t len) {
     std::vector<uint8_t> out;
-    out.reserve(4 + body.size());
+    out.reserve(4 + len);
     out.push_back(type);
-    out.push_back(uint8_t(body.size() >> 16));
-    out.push_back(uint8_t(body.size() >> 8));
-    out.push_back(uint8_t(body.size()));
-    out.insert(out.end(), body.begin(), body.end());
+    out.push_back(static_cast<uint8_t>((len >> 16) & 0xFF));
+    out.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+    out.push_back(static_cast<uint8_t>(len & 0xFF));
+    if (body != nullptr && len > 0) {
+        out.insert(out.end(), body, body + len);
+    }
     return out;
 }
 
-// EncryptedExtensions: empty (the Go code sends an empty message here).
-std::vector<uint8_t> empty_encrypted_extensions() {
-    return handshake_message(kTypeEncryptedExtensions, {0x00, 0x00});
+std::vector<uint8_t> build_encrypted_extensions(const std::string& alpn) {
+    std::vector<uint8_t> body = {0x00, 0x00};
+    if (!alpn.empty()) {
+        uint16_t proto_len = static_cast<uint16_t>(alpn.size());
+        uint16_t list_len = static_cast<uint16_t>(1 + proto_len);
+        uint16_t ext_len = static_cast<uint16_t>(2 + list_len);
+        uint16_t total_len = static_cast<uint16_t>(4 + ext_len);
+        body[0] = static_cast<uint8_t>(total_len >> 8);
+        body[1] = static_cast<uint8_t>(total_len);
+        body.push_back(0x00);
+        body.push_back(0x10);
+        body.push_back(static_cast<uint8_t>(ext_len >> 8));
+        body.push_back(static_cast<uint8_t>(ext_len));
+        body.push_back(static_cast<uint8_t>(list_len >> 8));
+        body.push_back(static_cast<uint8_t>(list_len));
+        body.push_back(static_cast<uint8_t>(proto_len));
+        body.insert(body.end(), alpn.begin(), alpn.end());
+    }
+    return make_hs_msg(kHsEncryptedExtensions, body.data(), body.size());
 }
 
-// The traffic secret is the full hash length; the suite key is the first
-// key-length bytes (RFC 8446: the key is derived at the suite's size).
-std::vector<uint8_t> traffic_key(const std::vector<uint8_t>& secret,
-                                 size_t key_length) {
-    std::vector<uint8_t> key(secret.begin(), secret.begin() + key_length);
-    return key;
+std::vector<uint8_t> build_certificate_msg(const std::vector<uint8_t>& der) {
+    // RFC 8446 §4.4.2:
+    //   opaque certificate_request_context<0..2^8-1> (0)
+    //   CertificateEntry certificate_list<0..2^24-1>:
+    //     opaque cert_data<1..2^24-1> (der)
+    //     Extension extensions<0..2^16-1> (0x00, 0x00)
+    std::vector<uint8_t> body;
+    uint32_t der_len = static_cast<uint32_t>(der.size());
+    uint32_t list_len = 3 + der_len + 2;
+    body.reserve(1 + 3 + list_len);
+    body.push_back(0x00);
+    body.push_back(static_cast<uint8_t>((list_len >> 16) & 0xFF));
+    body.push_back(static_cast<uint8_t>((list_len >> 8) & 0xFF));
+    body.push_back(static_cast<uint8_t>(list_len & 0xFF));
+    body.push_back(static_cast<uint8_t>((der_len >> 16) & 0xFF));
+    body.push_back(static_cast<uint8_t>((der_len >> 8) & 0xFF));
+    body.push_back(static_cast<uint8_t>(der_len & 0xFF));
+    body.insert(body.end(), der.begin(), der.end());
+    body.push_back(0x00);
+    body.push_back(0x00);
+    return make_hs_msg(kHsCertificate, body.data(), body.size());
+}
+
+std::vector<uint8_t> build_cert_verify_input(const std::vector<uint8_t>& transcript_hash) {
+    static const char kContext[] = "TLS 1.3, server CertificateVerify";
+    std::vector<uint8_t> input(64, 0x20);
+    // Include the trailing NUL separator (34 bytes total).
+    input.insert(input.end(), reinterpret_cast<const uint8_t*>(kContext),
+                 reinterpret_cast<const uint8_t*>(kContext) + sizeof(kContext));
+    input.insert(input.end(), transcript_hash.begin(), transcript_hash.end());
+    return input;
+}
+
+struct ParsedServerHello {
+    tls13::CipherSuite suite{tls13::CipherSuite::Aes128GcmSha256};
+    uint16_t group{0};
+    size_t share_offset{0};  // offset inside the ServerHello handshake message
+    size_t share_length{0};
+};
+
+// Validates a TLS 1.3 ServerHello handshake message (`hs[0] == 0x02`) and
+// locates its single KeyShareEntry (`KeyShareServerHello` has NO list length!).
+std::optional<ParsedServerHello> parse_server_hello(
+    const std::vector<uint8_t>& hs,
+    const std::vector<uint8_t>& expected_session_id) {
+    if (hs.size() < 4 + 2 + 32 + 1) return std::nullopt;
+    if (hs[0] != kHsServerHello) return std::nullopt;
+    size_t body_len = (size_t(hs[1]) << 16) | (size_t(hs[2]) << 8) | hs[3];
+    if (4 + body_len != hs.size()) return std::nullopt;
+    if (hs[4] != 0x03 || hs[5] != 0x03) return std::nullopt;
+    // Reject HelloRetryRequest!
+    if (std::memcmp(hs.data() + 6, kHelloRetryRequestRandom, 32) == 0) {
+        return std::nullopt;
+    }
+
+    size_t at = 4 + 2 + 32;
+    uint8_t sid_len = hs[at++];
+    if (sid_len != expected_session_id.size() || at + sid_len + 3 + 2 > hs.size()) {
+        return std::nullopt;
+    }
+    if (sid_len > 0 &&
+        std::memcmp(hs.data() + at, expected_session_id.data(), sid_len) != 0) {
+        return std::nullopt;
+    }
+    at += sid_len;
+
+    uint16_t suite_id = static_cast<uint16_t>((uint16_t(hs[at]) << 8) | hs[at + 1]);
+    auto suite = tls13::parse_cipher_suite(suite_id);
+    if (!suite.has_value()) return std::nullopt;
+    at += 2;
+
+    if (hs[at++] != 0x00) return std::nullopt;  // legacy_compression_method == 0
+
+    size_t ext_len = (size_t(hs[at]) << 8) | hs[at + 1];
+    at += 2;
+    if (at + ext_len != hs.size()) return std::nullopt;
+
+    ParsedServerHello parsed;
+    parsed.suite = *suite;
+    bool has_tls13_version = false;
+    bool has_share = false;
+
+    while (at < hs.size()) {
+        if (at + 4 > hs.size()) return std::nullopt;
+        uint16_t etype = static_cast<uint16_t>((uint16_t(hs[at]) << 8) | hs[at + 1]);
+        uint16_t elen = static_cast<uint16_t>((uint16_t(hs[at + 2]) << 8) | hs[at + 3]);
+        at += 4;
+        if (at + elen > hs.size()) return std::nullopt;
+        if (etype == 0x002b) {  // supported_versions
+            if (elen != 2 || hs[at] != 0x03 || hs[at + 1] != 0x04) {
+                return std::nullopt;
+            }
+            has_tls13_version = true;
+        } else if (etype == 0x0033) {  // key_share (KeyShareServerHello: group(2) + len(2) + key)
+            if (has_share || elen < 4) return std::nullopt;
+            uint16_t group = static_cast<uint16_t>((uint16_t(hs[at]) << 8) | hs[at + 1]);
+            uint16_t klen = static_cast<uint16_t>((uint16_t(hs[at + 2]) << 8) | hs[at + 3]);
+            if (size_t(4) + klen != elen) return std::nullopt;
+            if (!((group == 0x001d && klen == 32) ||
+                  (group == 0x11ec && klen == 1120))) {
+                return std::nullopt;
+            }
+            parsed.group = group;
+            parsed.share_offset = at + 4;
+            parsed.share_length = klen;
+            has_share = true;
+        }
+        at += elen;
+    }
+
+    if (!has_tls13_version || !has_share) return std::nullopt;
+    return parsed;
+}
+
+std::array<uint8_t, 64> compute_cert_hmac(
+    const std::array<uint8_t, kAuthKeyLength>& auth_key,
+    const std::array<uint8_t, 32>& ed25519_pub) {
+    std::array<uint8_t, 64> out{};
+    unsigned len = 0;
+    HMAC(EVP_sha512(), auth_key.data(), static_cast<int>(auth_key.size()),
+         ed25519_pub.data(), ed25519_pub.size(), out.data(), &len);
+    return out;
+}
+
+bool read_der_tlv(CBS& cbs, unsigned tag, CBS& out) {
+    return CBS_get_asn1(&cbs, &out, tag) == 1;
 }
 
 }  // namespace
 
+std::vector<uint8_t> build_reality_ed25519_cert(
+    const std::array<uint8_t, 32>& ed25519_pub,
+    const std::array<uint8_t, kAuthKeyLength>& auth_key) {
+    // OID 1.3.101.112 (id-Ed25519): 06 03 2b 65 70
+    static const uint8_t kEd25519Oid[] = {0x2b, 0x65, 0x70};
+    static const char kNotBefore[] = "200101000000Z";
+    static const char kNotAfter[] = "491231235959Z";
+
+    auto sig = compute_cert_hmac(auth_key, ed25519_pub);
+
+    bssl::ScopedCBB cbb;
+    CBB cert, tbs, ver_tag, ver_int, serial, sig_alg, oid, issuer, validity,
+        nb, na, subject, spki, spki_alg, spki_oid, spki_bits, outer_alg,
+        outer_oid, outer_sig;
+    if (!CBB_init(cbb.get(), 256) ||
+        !CBB_add_asn1(cbb.get(), &cert, CBS_ASN1_SEQUENCE) ||
+        !CBB_add_asn1(&cert, &tbs, CBS_ASN1_SEQUENCE) ||
+        // version [0] EXPLICIT INTEGER 2 (v3)
+        !CBB_add_asn1(&tbs, &ver_tag,
+                      CBS_ASN1_CONTEXT_SPECIFIC | CBS_ASN1_CONSTRUCTED | 0) ||
+        !CBB_add_asn1(&ver_tag, &ver_int, CBS_ASN1_INTEGER) ||
+        !CBB_add_u8(&ver_int, 2) ||
+        // serialNumber INTEGER 1
+        !CBB_add_asn1(&tbs, &serial, CBS_ASN1_INTEGER) ||
+        !CBB_add_u8(&serial, 1) ||
+        // signature AlgorithmIdentifier (Ed25519, no NULL params per RFC 8410)
+        !CBB_add_asn1(&tbs, &sig_alg, CBS_ASN1_SEQUENCE) ||
+        !CBB_add_asn1(&sig_alg, &oid, CBS_ASN1_OBJECT) ||
+        !CBB_add_bytes(&oid, kEd25519Oid, sizeof(kEd25519Oid)) ||
+        // issuer Name (empty RDNSequence, matching xtls/reality x509.Certificate{})
+        !CBB_add_asn1(&tbs, &issuer, CBS_ASN1_SEQUENCE) ||
+        // validity
+        !CBB_add_asn1(&tbs, &validity, CBS_ASN1_SEQUENCE) ||
+        !CBB_add_asn1(&validity, &nb, CBS_ASN1_UTCTIME) ||
+        !CBB_add_bytes(&nb, reinterpret_cast<const uint8_t*>(kNotBefore),
+                       sizeof(kNotBefore) - 1) ||
+        !CBB_add_asn1(&validity, &na, CBS_ASN1_UTCTIME) ||
+        !CBB_add_bytes(&na, reinterpret_cast<const uint8_t*>(kNotAfter),
+                       sizeof(kNotAfter) - 1) ||
+        // subject Name (empty RDNSequence)
+        !CBB_add_asn1(&tbs, &subject, CBS_ASN1_SEQUENCE) ||
+        // subjectPublicKeyInfo
+        !CBB_add_asn1(&tbs, &spki, CBS_ASN1_SEQUENCE) ||
+        !CBB_add_asn1(&spki, &spki_alg, CBS_ASN1_SEQUENCE) ||
+        !CBB_add_asn1(&spki_alg, &spki_oid, CBS_ASN1_OBJECT) ||
+        !CBB_add_bytes(&spki_oid, kEd25519Oid, sizeof(kEd25519Oid)) ||
+        !CBB_add_asn1(&spki, &spki_bits, CBS_ASN1_BITSTRING) ||
+        !CBB_add_u8(&spki_bits, 0x00) ||
+        !CBB_add_bytes(&spki_bits, ed25519_pub.data(), ed25519_pub.size()) ||
+        // outer signatureAlgorithm
+        !CBB_add_asn1(&cert, &outer_alg, CBS_ASN1_SEQUENCE) ||
+        !CBB_add_asn1(&outer_alg, &outer_oid, CBS_ASN1_OBJECT) ||
+        !CBB_add_bytes(&outer_oid, kEd25519Oid, sizeof(kEd25519Oid)) ||
+        // outer signatureValue BIT STRING = 0x00 || HMAC-SHA512(auth_key, ed25519_pub)
+        !CBB_add_asn1(&cert, &outer_sig, CBS_ASN1_BITSTRING) ||
+        !CBB_add_u8(&outer_sig, 0x00) ||
+        !CBB_add_bytes(&outer_sig, sig.data(), sig.size()) ||
+        !CBB_flush(cbb.get())) {
+        return {};
+    }
+    return std::vector<uint8_t>(CBB_data(cbb.get()),
+                                CBB_data(cbb.get()) + CBB_len(cbb.get()));
+}
+
+std::optional<std::array<uint8_t, 32>> verify_reality_ed25519_cert(
+    const uint8_t* der, size_t der_len,
+    const std::array<uint8_t, kAuthKeyLength>& auth_key) {
+    static const uint8_t kEd25519Alg[] = {0x06, 0x03, 0x2b, 0x65, 0x70};
+    static const uint8_t kEd25519SpkiPrefix[] = {
+        0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00};
+
+    CBS root, cert, tbs, outer_alg, outer_sig;
+    CBS_init(&root, der, der_len);
+    if (!read_der_tlv(root, CBS_ASN1_SEQUENCE, cert) || CBS_len(&root) != 0) {
+        return std::nullopt;
+    }
+    if (!read_der_tlv(cert, CBS_ASN1_SEQUENCE, tbs) ||
+        !read_der_tlv(cert, CBS_ASN1_SEQUENCE, outer_alg) ||
+        !read_der_tlv(cert, CBS_ASN1_BITSTRING, outer_sig) ||
+        CBS_len(&cert) != 0) {
+        return std::nullopt;
+    }
+    if (CBS_len(&outer_alg) != sizeof(kEd25519Alg) ||
+        std::memcmp(CBS_data(&outer_alg), kEd25519Alg, sizeof(kEd25519Alg)) != 0) {
+        return std::nullopt;
+    }
+    if (CBS_len(&outer_sig) != 65 || CBS_data(&outer_sig)[0] != 0x00) {
+        return std::nullopt;
+    }
+    const uint8_t* cert_sig = CBS_data(&outer_sig) + 1;
+
+    // Walk TBSCertificate: optional [0] version, serial, sigAlg, issuer, validity, subject, SPKI
+    if (CBS_peek_asn1_tag(&tbs, CBS_ASN1_CONTEXT_SPECIFIC | CBS_ASN1_CONSTRUCTED | 0)) {
+        CBS ver;
+        if (!read_der_tlv(tbs, CBS_ASN1_CONTEXT_SPECIFIC | CBS_ASN1_CONSTRUCTED | 0, ver)) {
+            return std::nullopt;
+        }
+    }
+    CBS serial, tbs_alg, issuer, validity, subject, spki;
+    if (!read_der_tlv(tbs, CBS_ASN1_INTEGER, serial) ||
+        !read_der_tlv(tbs, CBS_ASN1_SEQUENCE, tbs_alg) ||
+        !read_der_tlv(tbs, CBS_ASN1_SEQUENCE, issuer) ||
+        !read_der_tlv(tbs, CBS_ASN1_SEQUENCE, validity) ||
+        !read_der_tlv(tbs, CBS_ASN1_SEQUENCE, subject) ||
+        !read_der_tlv(tbs, CBS_ASN1_SEQUENCE, spki)) {
+        return std::nullopt;
+    }
+    if (CBS_len(&spki) != sizeof(kEd25519SpkiPrefix) + 32 ||
+        std::memcmp(CBS_data(&spki), kEd25519SpkiPrefix, sizeof(kEd25519SpkiPrefix)) != 0) {
+        return std::nullopt;
+    }
+
+    std::array<uint8_t, 32> ed_pub{};
+    std::memcpy(ed_pub.data(), CBS_data(&spki) + sizeof(kEd25519SpkiPrefix), 32);
+
+    auto expected_hmac = compute_cert_hmac(auth_key, ed_pub);
+    if (CRYPTO_memcmp(cert_sig, expected_hmac.data(), 64) != 0) {
+        return std::nullopt;
+    }
+    return ed_pub;
+}
+
 std::optional<std::vector<Record>> split_records(const uint8_t* data, size_t length,
-                                                  size_t& offset) {
+                                                 size_t& offset) {
     std::vector<Record> out;
     while (offset + 5 <= length) {
         size_t record_length = (size_t(data[offset + 3]) << 8) | data[offset + 4];
-        if (offset + 5 + record_length > length) break;  // incomplete
+        if (record_length > 16640) return std::nullopt;
+        if (offset + 5 + record_length > length) break;
         Record record;
         record.type = data[offset];
         record.payload.assign(data + offset + 5, data + offset + 5 + record_length);
@@ -141,39 +398,56 @@ std::optional<std::vector<Record>> split_records(const uint8_t* data, size_t len
     return out;
 }
 
+// ============================================================ SessionEngine ==
+
 struct SessionEngine::Impl {
     std::array<uint8_t, 32> private_key{};
     ClientHello hello;
     std::array<uint8_t, kAuthKeyLength> auth_key{};
 
-    // The REALITY certificate (Ed25519 self-signed, HMAC-tampered at fixed
-    // offsets) — the Go code clones `signedCert` and stamps an HMAC-SHA512
-    // of the Ed25519 public key at the signature-tail position.
-    std::vector<uint8_t> cert;
+    std::vector<std::string> preferred_alpn;
+    bool require_alpn{false};
+    std::string negotiated_alpn;
 
-    tls13::Hash hash{tls13::Hash::Sha256};
-    size_t suite_key_length{16};
+    std::unique_ptr<tls13::RecordCipher> app_writer;
+    std::unique_ptr<tls13::RecordCipher> app_reader;
+    std::mutex write_mutex;
 
-    std::unique_ptr<tls13::RecordCipher> client_write;  // server -> client
-    std::unique_ptr<tls13::RecordCipher> client_read;   // client -> server
+    std::vector<uint8_t> read_buffer;
+    size_t read_head{0};
+    bool peer_closed{false};
+    size_t useless_records{0};
 
-    std::vector<uint8_t> read_buffer;  // raw bytes from the client fd
-
-    // The client's post-handshake traffic secret for reading app data.
-    std::vector<uint8_t> client_app_traffic;
-
-    // Reads exactly one record from the fd (buffering partial reads).
-    std::optional<Record> read_record(int fd) {
+    // Reads exactly ONE complete outer TLS record (5-byte header + body) from
+    // `read_buffer` / `fd`, keeping any subsequent wire bytes untouched!
+    std::optional<std::vector<uint8_t>> read_one_raw_record(int fd, int timeout_ms) {
         for (;;) {
-            size_t offset = 0;
-            auto records = split_records(read_buffer.data(), read_buffer.size(), offset);
-            if (records.has_value() && !records->empty()) {
-                Record record = std::move(records->front());
-                read_buffer.erase(read_buffer.begin(),
-                                   read_buffer.begin() + std::min(offset, read_buffer.size()));
-                return record;
+            size_t avail = read_buffer.size() - read_head;
+            if (avail >= 5) {
+                const uint8_t* hdr = read_buffer.data() + read_head;
+                if (hdr[0] == 0x80 || hdr[1] != 0x03 || hdr[2] != 0x03) {
+                    return std::nullopt;
+                }
+                size_t rlen = (size_t(hdr[3]) << 8) | hdr[4];
+                if (rlen == 0 || rlen > 16640) return std::nullopt;
+                if (avail >= 5 + rlen) {
+                    std::vector<uint8_t> rec(hdr, hdr + 5 + rlen);
+                    read_head += 5 + rlen;
+                    if (read_head == read_buffer.size()) {
+                        read_buffer.clear();
+                        read_head = 0;
+                    } else if (read_head >= 32768) {
+                        read_buffer.erase(
+                            read_buffer.begin(),
+                            read_buffer.begin() + static_cast<ptrdiff_t>(read_head));
+                        read_head = 0;
+                    }
+                    return rec;
+                }
             }
-            if (!fd_read_some(fd, read_buffer)) return std::nullopt;
+            if (!fd_read_some_timeout(fd, read_buffer, timeout_ms)) {
+                return std::nullopt;
+            }
         }
     }
 };
@@ -188,209 +462,780 @@ SessionEngine::SessionEngine(std::array<uint8_t, 32> private_key, ClientHello he
 
 SessionEngine::~SessionEngine() = default;
 
-bool SessionEngine::run(int client_fd, int dest_fd) {
-    // 1. Read the dest flight: ServerHello .. Finished (application-data
-    //    records carrying handshake messages).
-    std::vector<uint8_t> dest_buffer;
-    std::optional<std::vector<uint8_t>> server_hello;
-    std::vector<size_t> hs_lengths(7, 0);  // EE=2, Cert=3, CertVerify=4, Finished=5, NST=6
+void SessionEngine::set_alpn(std::vector<std::string> preferred, bool require_if_offered) {
+    impl_->preferred_alpn = std::move(preferred);
+    impl_->require_alpn = require_if_offered;
+}
 
-    // The dest's first flight arrives as records; capture them until the
-    // local handshake can proceed: ServerHello first, then the encrypted
-    // application-data records whose lengths we mirror.
-    size_t first_app_seen = 0;
-    while (!server_hello.has_value() || first_app_seen < 3) {
-        if (!fd_read_some(dest_fd, dest_buffer)) return false;
-        size_t offset = 0;
-        auto records = split_records(dest_buffer.data(), dest_buffer.size(), offset);
-        if (!records.has_value()) continue;
-        for (auto& record : *records) {
-            if (!server_hello.has_value() && record.type == kRecordHandshake &&
-                record.payload.size() > 4 && record.payload[0] == kTypeServerHello) {
-                server_hello = record.payload;
-            } else if (server_hello.has_value() &&
-                       record.type == kRecordApplicationData) {
-                // Encrypted handshake records from the dest: capture lengths
-                // only (the contents stay sealed under the dest's keys).
-                if (first_app_seen < hs_lengths.size()) {
-                    hs_lengths[first_app_seen + 2] = record.payload.size() + 5;
+void SessionEngine::seed_client_wire(const uint8_t* data, size_t length) {
+    if (data != nullptr && length > 0) {
+        impl_->read_buffer.insert(impl_->read_buffer.end(), data, data + length);
+    }
+}
+
+const std::string& SessionEngine::negotiated_alpn() const {
+    return impl_->negotiated_alpn;
+}
+
+std::vector<uint8_t> SessionEngine::drain_unread_wire() {
+    std::vector<uint8_t> rest(
+        impl_->read_buffer.begin() + static_cast<ptrdiff_t>(impl_->read_head),
+        impl_->read_buffer.end());
+    impl_->read_buffer.clear();
+    impl_->read_head = 0;
+    return rest;
+}
+
+bool SessionEngine::run(int client_fd, int dest_fd) {
+    std::vector<uint8_t> captured;
+    return run_ex(client_fd, dest_fd, captured) == HandshakeOutcome::Ok;
+}
+
+HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
+                                       std::vector<uint8_t>& captured_dest) {
+    captured_dest.clear();
+
+    // 1. Read dest's first TLS 1.3 flight, capturing ServerHello, optional CCS,
+    //    encrypted handshake record length(s) (1 coalesced >512B OR 4 separate),
+    //    and optional trailing NewSessionTicket length.
+    std::vector<uint8_t> server_hello;
+    std::optional<ParsedServerHello> parsed_sh;
+    bool saw_ccs = false;
+    std::vector<size_t> enc_hs_lengths;
+    size_t ticket_length = 0;
+
+    size_t taken = 0;
+    size_t pending_rec_len = 0;
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(kHandshakeTimeoutMs);
+
+    bool shape_ready = false;
+    while (!shape_ready) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return HandshakeOutcome::Failed;
+        int rem_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+
+        int poll_ms = std::max(1, rem_ms);
+        bool compact_coalesced_candidate =
+            !server_hello.empty() && enc_hs_lengths.size() == 1 &&
+            enc_hs_lengths[0] >= 200 && pending_rec_len == 0 &&
+            captured_dest.size() == taken;
+        if (compact_coalesced_candidate) {
+            poll_ms = std::min(poll_ms, 25);
+        }
+
+        if (!fd_read_some_timeout(dest_fd, captured_dest, poll_ms)) {
+            if (compact_coalesced_candidate) {
+                shape_ready = true;
+                break;
+            }
+            return HandshakeOutcome::Failed;
+        }
+        if (captured_dest.size() - taken > 32 * 1024) {
+            return server_hello.empty() ? HandshakeOutcome::ForwardDest
+                                        : HandshakeOutcome::Failed;
+        }
+
+        for (;;) {
+            const uint8_t* rest = captured_dest.data() + taken;
+            size_t rest_len = captured_dest.size() - taken;
+
+            if (!server_hello.empty() && enc_hs_lengths.size() == 4 && rest_len == 0) {
+                shape_ready = true;
+                break;
+            }
+            if (pending_rec_len == 0) {
+                size_t min_hdr = (server_hello.empty() || (!saw_ccs && enc_hs_lengths.empty())) ? 6 : 5;
+                if (rest_len < min_hdr) break;
+                if (rest[1] != 0x03 || rest[2] != 0x03) {
+                    return server_hello.empty() ? HandshakeOutcome::ForwardDest
+                                                : HandshakeOutcome::Failed;
                 }
-                ++first_app_seen;
-            } else if (server_hello.has_value() &&
-                       record.type == kRecordChangeCipherSpec) {
-                // Mirror the CCS verbatim.
-                uint8_t ccs[] = {kRecordChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01};
-                if (!fd_write_all(client_fd, ccs, sizeof ccs)) return false;
+                size_t rlen = 5 + ((size_t(rest[3]) << 8) | rest[4]);
+                if (rlen > 16645) {
+                    return server_hello.empty() ? HandshakeOutcome::ForwardDest
+                                                : HandshakeOutcome::Failed;
+                }
+                if (server_hello.empty()) {
+                    if (rest[0] != kRecordHandshake || rest[5] != kHsServerHello) {
+                        return HandshakeOutcome::ForwardDest;
+                    }
+                } else if (!saw_ccs && enc_hs_lengths.empty() &&
+                           rest[0] == kRecordChangeCipherSpec) {
+                    if (rlen != 6 || rest[5] != 0x01) return HandshakeOutcome::Failed;
+                } else if (rest[0] != kRecordApplicationData) {
+                    return HandshakeOutcome::Failed;
+                }
+                pending_rec_len = rlen;
+            }
+
+            // In xtls/reality: if the first encrypted handshake record is > 512B,
+            // the target coalesced EE+Cert+CertVerify+Finished into one record!
+            if (!server_hello.empty() && enc_hs_lengths.empty() &&
+                rest[0] == kRecordApplicationData && pending_rec_len > 512) {
+                enc_hs_lengths.push_back(pending_rec_len);
+                shape_ready = true;
+                break;
+            }
+            // If 4 separate handshake records were already captured and a 5th
+            // record header (NewSessionTicket) arrived in the same flight, record its length!
+            if (!server_hello.empty() && enc_hs_lengths.size() == 4 && pending_rec_len > 0) {
+                ticket_length = pending_rec_len;
+                shape_ready = true;
+                break;
+            }
+
+            if (rest_len < pending_rec_len) break;
+
+            if (server_hello.empty()) {
+                server_hello.assign(rest + 5, rest + pending_rec_len);
+                parsed_sh = parse_server_hello(server_hello, impl_->hello.session_id);
+                if (!parsed_sh.has_value()) {
+                    return HandshakeOutcome::ForwardDest;
+                }
+            } else if (rest[0] == kRecordChangeCipherSpec) {
+                saw_ccs = true;
+            } else {
+                enc_hs_lengths.push_back(pending_rec_len);
+            }
+
+            taken += pending_rec_len;
+            pending_rec_len = 0;
+
+            if (enc_hs_lengths.size() == 4 && captured_dest.size() == taken) {
+                shape_ready = true;
+                break;
             }
         }
-        dest_buffer.erase(dest_buffer.begin(), dest_buffer.begin() + offset);
-        if (server_hello.has_value() && first_app_seen >= 3) break;
-        if (dest_buffer.size() > 256 * 1024) return false;
-    }
-    if (!server_hello.has_value()) return false;
-
-    // 2. Rewrite the ServerHello's X25519 share with our ephemeral key.
-    std::array<uint8_t, 32> ephemeral_priv{}, ephemeral_pub{}, peer_pub{};
-    X25519_keypair(ephemeral_pub.data(), ephemeral_priv.data());
-    std::memcpy(peer_pub.data(), impl_->hello.x25519_share.data(), 32);
-    auto shared = x25519_shared(ephemeral_priv, peer_pub);
-    if (!shared.has_value()) return false;
-    if (!rewrite_server_share(*server_hello, ephemeral_pub)) return false;
-
-    auto cipher = server_hello_cipher(*server_hello);
-    if (!cipher.has_value()) return false;
-    switch (*cipher) {
-        case kSuiteAes128Gcm:
-            impl_->hash = tls13::Hash::Sha256;
-            impl_->suite_key_length = 16;
-            break;
-        case kSuiteAes256Gcm:
-            impl_->hash = tls13::Hash::Sha256;
-            impl_->suite_key_length = 32;
-            break;
-        case kSuiteChacha:
-            // The Go engine supports it; this baseline handles AES suites.
-            return false;
-        default:
-            return false;
     }
 
-    // 3. Transcript and key schedule.
-    tls13::Transcript transcript(impl_->hash);
-    transcript.update(impl_->hello.raw.data(), impl_->hello.raw.size());
-    transcript.update(server_hello->data(), server_hello->size());
-    auto at_server_hello = transcript.sum();
+    if (!parsed_sh.has_value() || enc_hs_lengths.empty()) {
+        return HandshakeOutcome::Failed;
+    }
 
-    auto ks = tls13::KeySchedule::build(
-        impl_->hash, shared->data(), shared->size(), at_server_hello, at_server_hello);
+    // Check that our client actually offered the suite & key_share group dest picked.
+    bool suite_offered = std::find(impl_->hello.cipher_suites.begin(),
+                                   impl_->hello.cipher_suites.end(),
+                                   static_cast<uint16_t>(parsed_sh->suite)) !=
+                         impl_->hello.cipher_suites.end();
+    if (!suite_offered) return HandshakeOutcome::Failed;
 
-    // 4. Send the (rewritten) ServerHello in the clear.
-    std::vector<uint8_t> sh_record = {kRecordHandshake, 0x03, 0x03,
-                                      uint8_t(server_hello->size() >> 8),
-                                      uint8_t(server_hello->size())};
-    sh_record.insert(sh_record.end(), server_hello->begin(), server_hello->end());
-    if (!fd_write_all(client_fd, sh_record.data(), sh_record.size())) return false;
-
-    // Mirror the dest's CCS.
-    uint8_t ccs[] = {kRecordChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01};
-    if (!fd_write_all(client_fd, ccs, sizeof ccs)) return false;
-
-    // 5. Server handshake records: our own EE, Certificate, CertificateVerify,
-    //    Finished, encrypted with the handshake traffic secret and padded to
-    //    match the dest's record lengths.
-    tls13::RecordCipher handshake_writer(impl_->hash, traffic_key(ks.server_handshake_traffic, impl_->suite_key_length));
-    tls13::RecordCipher handshake_reader(impl_->hash, traffic_key(ks.client_handshake_traffic, impl_->suite_key_length));
-
-    auto send_handshake = [&](const std::vector<uint8_t>& message,
-                              size_t mirror_length) -> bool {
-        transcript.update(message.data(), message.size());
-        auto record = handshake_writer.seal(kRecordHandshake, message.data(),
-                                            message.size());
-        if (!record.has_value()) return false;
-        // Pad the record's ciphertext so its total length matches the
-        // dest's mirrored record length.
-        size_t target = mirror_length != 0 ? mirror_length : record->size();
-        if (target > record->size()) {
-            // Extend with zero padding inside the encrypted inner? No:
-            // padding must be inside the AEAD plaintext, so re-seal with a
-            // padded payload.
-            size_t pad = target - record->size();
-            std::vector<uint8_t> padded(message);
-            padded.resize(padded.size() + pad, 0);
-            record = handshake_writer.seal(kRecordHandshake, padded.data(), padded.size());
-            if (!record.has_value()) return false;
+    // 2. Compute TLS 1.3 ECDH / ML-KEM-768+X25519 shared secret and rewrite
+    //    ServerHello's key_share in place.
+    std::vector<uint8_t> tls_shared;
+    if (parsed_sh->group == 0x001d) {
+        const auto& cshare = !impl_->hello.standalone_x25519_share.empty()
+                                 ? impl_->hello.standalone_x25519_share
+                                 : impl_->hello.x25519_share;
+        if (cshare.size() != 32) return HandshakeOutcome::Failed;
+        std::array<uint8_t, 32> eph_priv{}, eph_pub{}, peer_pub{};
+        X25519_keypair(eph_pub.data(), eph_priv.data());
+        std::memcpy(peer_pub.data(), cshare.data(), 32);
+        auto xshared = x25519_shared(eph_priv, peer_pub);
+        if (!xshared.has_value()) return HandshakeOutcome::Failed;
+        tls_shared.assign(xshared->begin(), xshared->end());
+        std::memcpy(server_hello.data() + parsed_sh->share_offset, eph_pub.data(), 32);
+    } else if (parsed_sh->group == 0x11ec) {
+        if (impl_->hello.mlkem768_share.size() != 1216) return HandshakeOutcome::Failed;
+        CBS cbs;
+        CBS_init(&cbs, impl_->hello.mlkem768_share.data(), MLKEM768_PUBLIC_KEY_BYTES);
+        MLKEM768_public_key client_kem_pub;
+        if (MLKEM768_parse_public_key(&client_kem_pub, &cbs) != 1) {
+            return HandshakeOutcome::Failed;
         }
-        return fd_write_all(client_fd, record->data(), record->size());
+        uint8_t kem_ct[MLKEM768_CIPHERTEXT_BYTES];
+        uint8_t kem_ss[MLKEM_SHARED_SECRET_BYTES];
+        MLKEM768_encap(kem_ct, kem_ss, &client_kem_pub);
+
+        std::array<uint8_t, 32> eph_priv{}, eph_pub{}, peer_pub{};
+        X25519_keypair(eph_pub.data(), eph_priv.data());
+        std::memcpy(peer_pub.data(), impl_->hello.mlkem768_share.data() + 1184, 32);
+        auto xshared = x25519_shared(eph_priv, peer_pub);
+        if (!xshared.has_value()) return HandshakeOutcome::Failed;
+
+        tls_shared.reserve(64);
+        tls_shared.insert(tls_shared.end(), kem_ss, kem_ss + sizeof(kem_ss));
+        tls_shared.insert(tls_shared.end(), xshared->begin(), xshared->end());
+
+        std::memcpy(server_hello.data() + parsed_sh->share_offset, kem_ct, sizeof(kem_ct));
+        std::memcpy(server_hello.data() + parsed_sh->share_offset + sizeof(kem_ct),
+                    eph_pub.data(), 32);
+    } else {
+        return HandshakeOutcome::Failed;
+    }
+
+    // 3. Negotiate ALPN for EncryptedExtensions.
+    impl_->negotiated_alpn.clear();
+    if (!impl_->preferred_alpn.empty() && !impl_->hello.alpn_protocols.empty()) {
+        for (const auto& pref : impl_->preferred_alpn) {
+            if (std::find(impl_->hello.alpn_protocols.begin(),
+                          impl_->hello.alpn_protocols.end(),
+                          pref) != impl_->hello.alpn_protocols.end()) {
+                impl_->negotiated_alpn = pref;
+                break;
+            }
+        }
+        if (impl_->require_alpn && impl_->negotiated_alpn.empty()) {
+            return HandshakeOutcome::Failed;
+        }
+    }
+
+    // 4. Transcript & handshake key schedule.
+    tls13::Hash hash = tls13::suite_hash(parsed_sh->suite);
+    tls13::Transcript transcript(hash);
+    transcript.update(impl_->hello.raw.data(), impl_->hello.raw.size());
+    transcript.update(server_hello.data(), server_hello.size());
+    auto th_at_sh = transcript.sum();
+
+    auto ks_hs = tls13::KeySchedule::build(hash, tls_shared.data(), tls_shared.size(),
+                                           th_at_sh, th_at_sh);
+
+    // 5. Build EE, REALITY Ed25519 Certificate, CertificateVerify, and Finished.
+    std::array<uint8_t, 32> ed_pub{};
+    std::array<uint8_t, 64> ed_priv{};
+    ED25519_keypair(ed_pub.data(), ed_priv.data());
+    auto cert_der = build_reality_ed25519_cert(ed_pub, impl_->auth_key);
+    if (cert_der.empty()) return HandshakeOutcome::Failed;
+
+    auto msg_ee = build_encrypted_extensions(impl_->negotiated_alpn);
+    auto msg_cert = build_certificate_msg(cert_der);
+    transcript.update(msg_ee.data(), msg_ee.size());
+    transcript.update(msg_cert.data(), msg_cert.size());
+
+    auto cv_input = build_cert_verify_input(transcript.sum());
+    uint8_t ed_sig[64];
+    if (ED25519_sign(ed_sig, cv_input.data(), cv_input.size(), ed_priv.data()) != 1) {
+        return HandshakeOutcome::Failed;
+    }
+    std::vector<uint8_t> cv_body = {0x08, 0x07, 0x00, 0x40};
+    cv_body.insert(cv_body.end(), ed_sig, ed_sig + 64);
+    auto msg_cv = make_hs_msg(kHsCertificateVerify, cv_body.data(), cv_body.size());
+    transcript.update(msg_cv.data(), msg_cv.size());
+
+    auto srv_fin_verify =
+        tls13::finished_verify(hash, ks_hs.server_handshake_traffic, transcript.sum());
+    auto msg_fin = make_hs_msg(kHsFinished, srv_fin_verify.data(), srv_fin_verify.size());
+    transcript.update(msg_fin.data(), msg_fin.size());
+
+    auto th_at_sf = transcript.sum();
+    auto ks_full = tls13::KeySchedule::build(hash, tls_shared.data(), tls_shared.size(),
+                                             th_at_sh, th_at_sf);
+
+    // 6. Seal and send the full server flight (ServerHello + CCS + encrypted
+    //    handshake record(s) + optional empty NST stand-in).
+    std::vector<uint8_t> flight;
+    flight.reserve(2048);
+    flight.push_back(kRecordHandshake);
+    flight.push_back(0x03);
+    flight.push_back(0x03);
+    flight.push_back(static_cast<uint8_t>(server_hello.size() >> 8));
+    flight.push_back(static_cast<uint8_t>(server_hello.size()));
+    flight.insert(flight.end(), server_hello.begin(), server_hello.end());
+
+    if (saw_ccs || !impl_->hello.session_id.empty()) {
+        const uint8_t kCcs[] = {kRecordChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01};
+        flight.insert(flight.end(), kCcs, kCcs + sizeof(kCcs));
+    }
+
+    tls13::RecordCipher hs_writer(parsed_sh->suite, ks_full.server_handshake_traffic);
+    auto append_sealed_hs = [&](const std::vector<uint8_t>& msg, size_t target_total) -> bool {
+        size_t min_total = 5 + msg.size() + 1 + 16;
+        size_t pad = 0;
+        if (target_total > min_total && target_total <= 16645) {
+            pad = target_total - min_total;
+        }
+        auto rec = hs_writer.seal_padded(kRecordHandshake, msg.data(), msg.size(), pad);
+        if (!rec.has_value()) return false;
+        flight.insert(flight.end(), rec->begin(), rec->end());
+        return true;
     };
 
-    // EncryptedExtensions (empty).
-    if (!send_handshake(empty_encrypted_extensions(), hs_lengths[2])) return false;
-
-    // Certificate: the REALITY self-signed cert (Ed25519 placeholder for
-    // this baseline: a minimal DER with the HMAC stamp handled later).
-    // The Go engine clones `signedCert` and stamps HMAC-SHA512 at the
-    // signature tail. This baseline sends the certificate structure that
-    // the client's REALITY check expects: the message carries the cert
-    // bytes; the client verifies the HMAC against the AuthKey.
-    std::vector<uint8_t> cert_body;
-    {
-        // Certificate message: cert_request_context(1=0) + list len(3) +
-        // entry len(3) + der.
-        cert_body.push_back(0);
-        size_t der_size = impl_->cert.size();
-        cert_body.push_back(0);
-        cert_body.push_back(uint8_t((der_size + 3) >> 16));
-        cert_body.push_back(uint8_t((der_size + 3) >> 8));
-        cert_body.push_back(uint8_t(der_size + 3));
-        cert_body.push_back(uint8_t(der_size >> 16));
-        cert_body.push_back(uint8_t(der_size >> 8));
-        cert_body.push_back(uint8_t(der_size));
-        cert_body.insert(cert_body.end(), impl_->cert.begin(), impl_->cert.end());
+    if (enc_hs_lengths.size() == 1) {
+        std::vector<uint8_t> combined;
+        combined.reserve(msg_ee.size() + msg_cert.size() + msg_cv.size() + msg_fin.size());
+        combined.insert(combined.end(), msg_ee.begin(), msg_ee.end());
+        combined.insert(combined.end(), msg_cert.begin(), msg_cert.end());
+        combined.insert(combined.end(), msg_cv.begin(), msg_cv.end());
+        combined.insert(combined.end(), msg_fin.begin(), msg_fin.end());
+        if (!append_sealed_hs(combined, enc_hs_lengths[0])) {
+            return HandshakeOutcome::Failed;
+        }
+    } else {
+        const std::vector<uint8_t>* msgs[4] = {&msg_ee, &msg_cert, &msg_cv, &msg_fin};
+        for (size_t i = 0; i < 4; ++i) {
+            size_t target_len = (i < enc_hs_lengths.size()) ? enc_hs_lengths[i] : 0;
+            if (!append_sealed_hs(*msgs[i], target_len)) {
+                return HandshakeOutcome::Failed;
+            }
+        }
     }
-    if (!send_handshake(handshake_message(kTypeCertificate, cert_body), hs_lengths[3]))
-        return false;
 
-    // CertificateVerify: skipped in this baseline (the client accepts the
-    // REALITY cert without a signature chain).
+    impl_->app_writer = std::make_unique<tls13::RecordCipher>(
+        parsed_sh->suite, ks_full.server_application_traffic);
+    impl_->app_reader = std::make_unique<tls13::RecordCipher>(
+        parsed_sh->suite, ks_full.client_application_traffic);
 
-    // Finished: our verify_data over the transcript so far.
-    auto at_finished_input = transcript.sum();
-    auto verify = tls13::finished_verify(impl_->hash, ks.server_handshake_traffic,
-                                         at_finished_input);
-    if (!send_handshake(handshake_message(kTypeFinished, verify), hs_lengths[5]))
-        return false;
-
-    // 6. Application traffic secrets at the server-Finished snapshot.
-    auto at_server_finished = transcript.sum();
-    auto ks2 = tls13::KeySchedule::build(
-        impl_->hash, shared->data(), shared->size(), at_server_hello,
-        at_server_finished);
-    impl_->client_read = std::make_unique<tls13::RecordCipher>(
-        impl_->hash, traffic_key(ks2.client_application_traffic, impl_->suite_key_length));
-    impl_->client_write = std::make_unique<tls13::RecordCipher>(
-        impl_->hash, traffic_key(ks2.server_application_traffic, impl_->suite_key_length));
-    impl_->client_app_traffic = ks2.client_application_traffic;
-
-    // 7. Read the client's Finished (one encrypted handshake record).
-    auto client_record = impl_->read_record(client_fd);
-    if (!client_record.has_value() ||
-        client_record->type != kRecordApplicationData) {
-        return false;
+    if (ticket_length >= 22 && ticket_length <= 16645) {
+        auto standin = impl_->app_writer->seal_padded(kRecordApplicationData, nullptr, 0,
+                                                      ticket_length - 22);
+        if (standin.has_value()) {
+            flight.insert(flight.end(), standin->begin(), standin->end());
+        }
     }
-    uint8_t content_type = 0;
-    auto finished_inner = impl_->client_read->open(client_record->payload.data(),
-                                                   client_record->payload.size(),
-                                                   content_type);
-    if (!finished_inner.has_value() || content_type != kRecordHandshake ||
-        finished_inner->size() < 4 || (*finished_inner)[0] != kTypeFinished) {
-        return false;
-    }
-    // Verify against the client's handshake traffic secret.
-    std::vector<uint8_t> finished_body(finished_inner->begin() + 4,
-                                       finished_inner->end());
-    auto expected = tls13::finished_verify(impl_->hash,
-                                           ks.client_handshake_traffic,
-                                           at_server_finished);
-    if (finished_body != expected) return false;
 
-    return true;
+    if (!fd_write_all_timeout(client_fd, flight.data(), flight.size(),
+                              kHandshakeTimeoutMs)) {
+        return HandshakeOutcome::Failed;
+    }
+
+    // 7. Read client's Finished (encrypted with `client_handshake_traffic`!),
+    //    skipping up to 32 compatibility ChangeCipherSpec records.
+    tls13::RecordCipher hs_reader(parsed_sh->suite, ks_full.client_handshake_traffic);
+    auto expected_client_fin =
+        tls13::finished_verify(hash, ks_full.client_handshake_traffic, th_at_sf);
+
+    size_t ccs_seen = 0;
+    std::vector<uint8_t> hs_pending;
+    for (;;) {
+        auto raw_rec = impl_->read_one_raw_record(client_fd, kHandshakeTimeoutMs);
+        if (!raw_rec.has_value()) return HandshakeOutcome::Failed;
+
+        if ((*raw_rec)[0] == kRecordChangeCipherSpec) {
+            if (!hs_pending.empty() || raw_rec->size() != 6 || (*raw_rec)[5] != 0x01) {
+                return HandshakeOutcome::Failed;
+            }
+            if (++ccs_seen > kMaxUselessRecords) return HandshakeOutcome::Failed;
+            continue;
+        }
+        if ((*raw_rec)[0] != kRecordApplicationData) {
+            return HandshakeOutcome::Failed;
+        }
+        uint8_t inner_type = 0;
+        auto plain = hs_reader.open(raw_rec->data(), raw_rec->size(), inner_type);
+        if (!plain.has_value()) return HandshakeOutcome::Failed;
+        if (inner_type == kRecordChangeCipherSpec) {
+            if (!hs_pending.empty() || plain->size() != 1 || (*plain)[0] != 0x01) {
+                return HandshakeOutcome::Failed;
+            }
+            if (++ccs_seen > kMaxUselessRecords) return HandshakeOutcome::Failed;
+            continue;
+        }
+        if (inner_type != kRecordHandshake || plain->empty()) {
+            return HandshakeOutcome::Failed;
+        }
+        hs_pending.insert(hs_pending.end(), plain->begin(), plain->end());
+        if (hs_pending.size() > 65540) return HandshakeOutcome::Failed;
+        if (hs_pending[0] != kHsFinished) return HandshakeOutcome::Failed;
+        if (hs_pending.size() >= 4) {
+            size_t fin_len =
+                (size_t(hs_pending[1]) << 16) | (size_t(hs_pending[2]) << 8) | hs_pending[3];
+            if (fin_len != expected_client_fin.size()) return HandshakeOutcome::Failed;
+            if (hs_pending.size() > 4 + fin_len) return HandshakeOutcome::Failed;
+            if (hs_pending.size() == 4 + fin_len) {
+                if (CRYPTO_memcmp(hs_pending.data() + 4, expected_client_fin.data(),
+                                  fin_len) != 0) {
+                    return HandshakeOutcome::Failed;
+                }
+                break;
+            }
+        }
+    }
+
+    return HandshakeOutcome::Ok;
 }
 
 std::optional<std::vector<uint8_t>> SessionEngine::read_client(int client_fd) {
-    auto record = impl_->read_record(client_fd);
-    if (!record.has_value()) return std::nullopt;
-    uint8_t content_type = 0;
-    auto inner = impl_->client_read->open(record->payload.data(),
-                                          record->payload.size(), content_type);
-    if (!inner.has_value()) return std::nullopt;
-    if (content_type == 21) return std::nullopt;  // alert: close
-    return inner;
+    if (!impl_->app_reader || impl_->peer_closed) return std::nullopt;
+    for (;;) {
+        auto raw_rec = impl_->read_one_raw_record(client_fd, -1);
+        if (!raw_rec.has_value()) return std::nullopt;
+        if ((*raw_rec)[0] != kRecordApplicationData) return std::nullopt;
+
+        uint8_t content_type = 0;
+        auto inner = impl_->app_reader->open(raw_rec->data(), raw_rec->size(), content_type);
+        if (!inner.has_value()) return std::nullopt;
+
+        if (content_type == kRecordApplicationData) {
+            if (inner->empty()) {
+                if (++impl_->useless_records > kMaxUselessRecords) {
+                    return std::nullopt;
+                }
+                continue;
+            }
+            impl_->useless_records = 0;
+            return inner;
+        }
+        if (content_type == kRecordAlert) {
+            impl_->peer_closed = true;
+            return std::nullopt;
+        }
+        if (content_type == kRecordHandshake && !inner->empty() &&
+            (*inner)[0] == kHsNewSessionTicket) {
+            continue;
+        }
+        return std::nullopt;
+    }
 }
 
 bool SessionEngine::write_client(int client_fd, const uint8_t* payload, size_t length) {
-    auto record = impl_->client_write->seal(kRecordApplicationData, payload, length);
-    if (!record.has_value()) return false;
-    return fd_write_all(client_fd, record->data(), record->size());
+    if (!impl_->app_writer) return false;
+    std::lock_guard<std::mutex> lock(impl_->write_mutex);
+    if (length == 0) {
+        auto rec = impl_->app_writer->seal(kRecordApplicationData, nullptr, 0);
+        return rec.has_value() &&
+               fd_write_all_timeout(client_fd, rec->data(), rec->size(), -1);
+    }
+    std::vector<uint8_t> batch;
+    batch.reserve(length + ((length / 16384) + 1) * 22);
+    size_t offset = 0;
+    while (offset < length) {
+        size_t chunk = std::min<size_t>(16384, length - offset);
+        auto rec = impl_->app_writer->seal(kRecordApplicationData, payload + offset, chunk);
+        if (!rec.has_value()) return false;
+        batch.insert(batch.end(), rec->begin(), rec->end());
+        offset += chunk;
+    }
+    return fd_write_all_timeout(client_fd, batch.data(), batch.size(), -1);
+}
+
+// ====================================================== ClientSessionEngine ==
+
+struct ClientSessionEngine::Impl {
+    ClientHelloOffer offer;
+    std::string negotiated_alpn;
+
+    std::unique_ptr<tls13::RecordCipher> app_writer;
+    std::unique_ptr<tls13::RecordCipher> app_reader;
+    std::mutex write_mutex;
+
+    std::vector<uint8_t> read_buffer;
+    size_t read_head{0};
+    bool peer_closed{false};
+    size_t useless_records{0};
+
+    std::optional<std::vector<uint8_t>> read_one_raw_record(int fd, int timeout_ms) {
+        for (;;) {
+            size_t avail = read_buffer.size() - read_head;
+            if (avail >= 5) {
+                const uint8_t* hdr = read_buffer.data() + read_head;
+                if (hdr[0] == 0x80 || hdr[1] != 0x03 || (hdr[2] < 0x01 || hdr[2] > 0x03)) {
+                    return std::nullopt;
+                }
+                size_t rlen = (size_t(hdr[3]) << 8) | hdr[4];
+                if (rlen == 0 || rlen > 16640) return std::nullopt;
+                if (avail >= 5 + rlen) {
+                    std::vector<uint8_t> rec(hdr, hdr + 5 + rlen);
+                    read_head += 5 + rlen;
+                    if (read_head == read_buffer.size()) {
+                        read_buffer.clear();
+                        read_head = 0;
+                    } else if (read_head >= 32768) {
+                        read_buffer.erase(
+                            read_buffer.begin(),
+                            read_buffer.begin() + static_cast<ptrdiff_t>(read_head));
+                        read_head = 0;
+                    }
+                    return rec;
+                }
+            }
+            if (!fd_read_some_timeout(fd, read_buffer, timeout_ms)) {
+                return std::nullopt;
+            }
+        }
+    }
+};
+
+ClientSessionEngine::ClientSessionEngine(ClientHelloOffer offer)
+    : impl_(std::make_unique<Impl>()) {
+    impl_->offer = std::move(offer);
+}
+
+ClientSessionEngine::~ClientSessionEngine() = default;
+
+const std::string& ClientSessionEngine::negotiated_alpn() const {
+    return impl_->negotiated_alpn;
+}
+
+std::vector<uint8_t> ClientSessionEngine::drain_unread_wire() {
+    std::vector<uint8_t> rest(
+        impl_->read_buffer.begin() + static_cast<ptrdiff_t>(impl_->read_head),
+        impl_->read_buffer.end());
+    impl_->read_buffer.clear();
+    impl_->read_head = 0;
+    return rest;
+}
+
+bool ClientSessionEngine::handshake(int fd) {
+    if (impl_->offer.handshake.size() < 71) return false;
+    if (!fd_write_all_timeout(fd, impl_->offer.record.data(), impl_->offer.record.size(),
+                              kHandshakeTimeoutMs)) {
+        return false;
+    }
+
+    // 1. Read ServerHello (may span one or more plaintext Handshake records).
+    std::vector<uint8_t> sh_buf;
+    for (;;) {
+        auto rec = impl_->read_one_raw_record(fd, kHandshakeTimeoutMs);
+        if (!rec.has_value() || (*rec)[0] != kRecordHandshake) return false;
+        sh_buf.insert(sh_buf.end(), rec->begin() + 5, rec->end());
+        if (sh_buf.size() > 65535) return false;
+        if (sh_buf[0] != kHsServerHello) return false;
+        if (sh_buf.size() >= 4) {
+            size_t body_len =
+                (size_t(sh_buf[1]) << 16) | (size_t(sh_buf[2]) << 8) | sh_buf[3];
+            if (sh_buf.size() > 4 + body_len) return false;
+            if (sh_buf.size() == 4 + body_len) break;
+        }
+    }
+
+    std::vector<uint8_t> sent_sid(impl_->offer.handshake.begin() + 39,
+                                  impl_->offer.handshake.begin() + 71);
+    auto parsed_sh = parse_server_hello(sh_buf, sent_sid);
+    if (!parsed_sh.has_value()) return false;
+
+    // 2. Compute TLS 1.3 shared secret (X25519 or X25519MLKEM768).
+    std::vector<uint8_t> tls_shared;
+    if (parsed_sh->group == 0x001d && parsed_sh->share_length == 32) {
+        std::array<uint8_t, 32> srv_pub{};
+        std::memcpy(srv_pub.data(), sh_buf.data() + parsed_sh->share_offset, 32);
+        auto xss = x25519_shared(impl_->offer.x25519_private, srv_pub);
+        if (!xss.has_value()) return false;
+        tls_shared.assign(xss->begin(), xss->end());
+    } else if (parsed_sh->group == 0x11ec && parsed_sh->share_length == 1120) {
+        MLKEM768_private_key kem_priv;
+        if (MLKEM768_private_key_from_seed(&kem_priv, impl_->offer.mlkem768_seed.data(),
+                                           impl_->offer.mlkem768_seed.size()) != 1) {
+            return false;
+        }
+        uint8_t kem_ss[MLKEM_SHARED_SECRET_BYTES];
+        if (MLKEM768_decap(kem_ss, sh_buf.data() + parsed_sh->share_offset,
+                           MLKEM768_CIPHERTEXT_BYTES, &kem_priv) != 1) {
+            return false;
+        }
+        std::array<uint8_t, 32> srv_pub{};
+        std::memcpy(srv_pub.data(),
+                    sh_buf.data() + parsed_sh->share_offset + MLKEM768_CIPHERTEXT_BYTES,
+                    32);
+        auto xss = x25519_shared(impl_->offer.x25519_private, srv_pub);
+        if (!xss.has_value()) return false;
+        tls_shared.reserve(64);
+        tls_shared.insert(tls_shared.end(), kem_ss, kem_ss + sizeof(kem_ss));
+        tls_shared.insert(tls_shared.end(), xss->begin(), xss->end());
+    } else {
+        return false;
+    }
+
+    tls13::Hash hash = tls13::suite_hash(parsed_sh->suite);
+    tls13::Transcript transcript(hash);
+    transcript.update(impl_->offer.handshake.data(), impl_->offer.handshake.size());
+    transcript.update(sh_buf.data(), sh_buf.size());
+    auto th_at_sh = transcript.sum();
+
+    auto ks_hs = tls13::KeySchedule::build(hash, tls_shared.data(), tls_shared.size(),
+                                           th_at_sh, th_at_sh);
+    tls13::RecordCipher hs_reader(parsed_sh->suite, ks_hs.server_handshake_traffic);
+
+    // 3. Read server encrypted handshake messages: EE, Certificate,
+    //    CertificateVerify, Finished.
+    std::vector<uint8_t> hs_stream;
+    size_t ccs_seen = 0;
+    auto pull_hs_msg = [&](uint8_t expected_type) -> std::optional<std::vector<uint8_t>> {
+        for (;;) {
+            if (!hs_stream.empty() && hs_stream[0] != expected_type) {
+                return std::nullopt;
+            }
+            if (hs_stream.size() >= 4) {
+                size_t mlen = (size_t(hs_stream[1]) << 16) |
+                              (size_t(hs_stream[2]) << 8) | hs_stream[3];
+                if (mlen > 262144) return std::nullopt;
+                if (hs_stream.size() >= 4 + mlen) {
+                    std::vector<uint8_t> msg(hs_stream.begin(),
+                                             hs_stream.begin() + static_cast<ptrdiff_t>(4 + mlen));
+                    hs_stream.erase(hs_stream.begin(),
+                                    hs_stream.begin() + static_cast<ptrdiff_t>(4 + mlen));
+                    return msg;
+                }
+            }
+            auto rec = impl_->read_one_raw_record(fd, kHandshakeTimeoutMs);
+            if (!rec.has_value()) return std::nullopt;
+            if ((*rec)[0] == kRecordChangeCipherSpec) {
+                if (!hs_stream.empty() || rec->size() != 6 || (*rec)[5] != 0x01) {
+                    return std::nullopt;
+                }
+                if (++ccs_seen > kMaxUselessRecords) return std::nullopt;
+                continue;
+            }
+            if ((*rec)[0] != kRecordApplicationData) return std::nullopt;
+            uint8_t ctype = 0;
+            auto plain = hs_reader.open(rec->data(), rec->size(), ctype);
+            if (!plain.has_value()) return std::nullopt;
+            if (ctype == kRecordChangeCipherSpec) {
+                if (++ccs_seen > kMaxUselessRecords) return std::nullopt;
+                continue;
+            }
+            if (ctype != kRecordHandshake || plain->empty()) return std::nullopt;
+            hs_stream.insert(hs_stream.end(), plain->begin(), plain->end());
+        }
+    };
+
+    // 3a. EncryptedExtensions (parse optional ALPN).
+    auto msg_ee = pull_hs_msg(kHsEncryptedExtensions);
+    if (!msg_ee.has_value() || msg_ee->size() < 6) return false;
+    {
+        size_t ext_total = (size_t((*msg_ee)[4]) << 8) | (*msg_ee)[5];
+        if (6 + ext_total != msg_ee->size()) return false;
+        size_t pos = 6;
+        while (pos < msg_ee->size()) {
+            if (pos + 4 > msg_ee->size()) return false;
+            uint16_t etype =
+                static_cast<uint16_t>((uint16_t((*msg_ee)[pos]) << 8) | (*msg_ee)[pos + 1]);
+            uint16_t elen =
+                static_cast<uint16_t>((uint16_t((*msg_ee)[pos + 2]) << 8) | (*msg_ee)[pos + 3]);
+            pos += 4;
+            if (pos + elen > msg_ee->size()) return false;
+            if (etype == 0x0010) {
+                if (elen < 4) return false;
+                size_t list_len = (size_t((*msg_ee)[pos]) << 8) | (*msg_ee)[pos + 1];
+                uint8_t plen = (*msg_ee)[pos + 2];
+                if (list_len + 2 != elen || size_t(1) + plen != list_len) return false;
+                std::string sel(reinterpret_cast<const char*>(msg_ee->data() + pos + 3), plen);
+                if (std::find(impl_->offer.alpn_protocols.begin(),
+                              impl_->offer.alpn_protocols.end(),
+                              sel) == impl_->offer.alpn_protocols.end()) {
+                    return false;
+                }
+                impl_->negotiated_alpn = std::move(sel);
+            }
+            pos += elen;
+        }
+    }
+    transcript.update(msg_ee->data(), msg_ee->size());
+
+    // 3b. Certificate -> verify REALITY Ed25519 HMAC-SHA512 signature!
+    auto msg_cert = pull_hs_msg(kHsCertificate);
+    if (!msg_cert.has_value() || msg_cert->size() < 4 + 1 + 3 + 3 + 2) return false;
+    if ((*msg_cert)[4] != 0x00) return false;
+    size_t cert_list_len =
+        (size_t((*msg_cert)[5]) << 16) | (size_t((*msg_cert)[6]) << 8) | (*msg_cert)[7];
+    if (8 + cert_list_len != msg_cert->size() || cert_list_len < 5) return false;
+    size_t first_der_len =
+        (size_t((*msg_cert)[8]) << 16) | (size_t((*msg_cert)[9]) << 8) | (*msg_cert)[10];
+    if (11 + first_der_len + 2 > msg_cert->size()) return false;
+
+    auto server_ed_pub = verify_reality_ed25519_cert(msg_cert->data() + 11, first_der_len,
+                                                     impl_->offer.auth_key);
+    if (!server_ed_pub.has_value()) {
+        // Unauthenticated server (fell back to decoy dest)! Fail cleanly!
+        return false;
+    }
+    transcript.update(msg_cert->data(), msg_cert->size());
+
+    // 3c. CertificateVerify -> verify Ed25519 signature over server transcript.
+    auto th_at_cert = transcript.sum();
+    auto msg_cv = pull_hs_msg(kHsCertificateVerify);
+    if (!msg_cv.has_value() || msg_cv->size() != 4 + 4 + 64) return false;
+    if ((*msg_cv)[4] != 0x08 || (*msg_cv)[5] != 0x07 ||
+        (*msg_cv)[6] != 0x00 || (*msg_cv)[7] != 0x40) {
+        return false;
+    }
+    auto cv_input = build_cert_verify_input(th_at_cert);
+    if (ED25519_verify(cv_input.data(), cv_input.size(), msg_cv->data() + 8,
+                       server_ed_pub->data()) != 1) {
+        return false;
+    }
+    transcript.update(msg_cv->data(), msg_cv->size());
+
+    // 3d. Server Finished.
+    auto expected_srv_fin =
+        tls13::finished_verify(hash, ks_hs.server_handshake_traffic, transcript.sum());
+    auto msg_fin = pull_hs_msg(kHsFinished);
+    if (!msg_fin.has_value() || !hs_stream.empty() ||
+        msg_fin->size() != 4 + expected_srv_fin.size() ||
+        CRYPTO_memcmp(msg_fin->data() + 4, expected_srv_fin.data(),
+                      expected_srv_fin.size()) != 0) {
+        return false;
+    }
+    transcript.update(msg_fin->data(), msg_fin->size());
+    auto th_at_sf = transcript.sum();
+
+    // 4. Derive application traffic keys & send client CCS + Finished.
+    auto ks_full = tls13::KeySchedule::build(hash, tls_shared.data(), tls_shared.size(),
+                                             th_at_sh, th_at_sf);
+    impl_->app_reader = std::make_unique<tls13::RecordCipher>(
+        parsed_sh->suite, ks_full.server_application_traffic);
+    impl_->app_writer = std::make_unique<tls13::RecordCipher>(
+        parsed_sh->suite, ks_full.client_application_traffic);
+
+    tls13::RecordCipher hs_writer(parsed_sh->suite, ks_full.client_handshake_traffic);
+    auto cli_fin_verify =
+        tls13::finished_verify(hash, ks_full.client_handshake_traffic, th_at_sf);
+    auto cli_fin_msg =
+        make_hs_msg(kHsFinished, cli_fin_verify.data(), cli_fin_verify.size());
+    auto cli_fin_rec =
+        hs_writer.seal(kRecordHandshake, cli_fin_msg.data(), cli_fin_msg.size());
+    if (!cli_fin_rec.has_value()) return false;
+
+    std::vector<uint8_t> client_flight = {kRecordChangeCipherSpec, 0x03, 0x03,
+                                          0x00, 0x01, 0x01};
+    client_flight.insert(client_flight.end(), cli_fin_rec->begin(), cli_fin_rec->end());
+    return fd_write_all_timeout(fd, client_flight.data(), client_flight.size(),
+                                kHandshakeTimeoutMs);
+}
+
+std::optional<std::vector<uint8_t>> ClientSessionEngine::read_server(int fd) {
+    if (!impl_->app_reader || impl_->peer_closed) return std::nullopt;
+    for (;;) {
+        auto raw_rec = impl_->read_one_raw_record(fd, -1);
+        if (!raw_rec.has_value()) return std::nullopt;
+        if ((*raw_rec)[0] != kRecordApplicationData) return std::nullopt;
+
+        uint8_t content_type = 0;
+        auto inner = impl_->app_reader->open(raw_rec->data(), raw_rec->size(), content_type);
+        if (!inner.has_value()) return std::nullopt;
+
+        if (content_type == kRecordApplicationData) {
+            if (inner->empty()) {
+                // REALITY servers emit empty ApplicationData records standing in
+                // for target NewSessionTickets / post-handshake records!
+                if (++impl_->useless_records > kMaxUselessRecords) {
+                    return std::nullopt;
+                }
+                continue;
+            }
+            impl_->useless_records = 0;
+            return inner;
+        }
+        if (content_type == kRecordHandshake && !inner->empty() &&
+            (*inner)[0] == kHsNewSessionTicket) {
+            continue;
+        }
+        if (content_type == kRecordAlert) {
+            impl_->peer_closed = true;
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+}
+
+bool ClientSessionEngine::write_server(int fd, const uint8_t* payload, size_t length) {
+    if (!impl_->app_writer) return false;
+    std::lock_guard<std::mutex> lock(impl_->write_mutex);
+    if (length == 0) {
+        auto rec = impl_->app_writer->seal(kRecordApplicationData, nullptr, 0);
+        return rec.has_value() && fd_write_all_timeout(fd, rec->data(), rec->size(), -1);
+    }
+    std::vector<uint8_t> batch;
+    batch.reserve(length + ((length / 16384) + 1) * 22);
+    size_t offset = 0;
+    while (offset < length) {
+        size_t chunk = std::min<size_t>(16384, length - offset);
+        auto rec = impl_->app_writer->seal(kRecordApplicationData, payload + offset, chunk);
+        if (!rec.has_value()) return false;
+        batch.insert(batch.end(), rec->begin(), rec->end());
+        offset += chunk;
+    }
+    return fd_write_all_timeout(fd, batch.data(), batch.size(), -1);
 }
 
 }  // namespace kerlico::vless::reality

@@ -1,13 +1,16 @@
 #pragma once
 
-/// VLESS + REALITY + Vision inbound, following Xray-core:
-///   REALITY transport (transport/internet/reality): the server dials the
-///   real dest, mirrors its TLS handshake; an authenticated client (sealed
-///   session id) gets proxied, everything else falls through to dest.
-///   VLESS protocol (proxy/vless/encoding): version/uuid/addons/command/
-///   port/address; response version+addons.
-///   Vision (proxy/proxy.go): padding framing until TLS 1.3 is detected,
-///   then raw copy.
+/// VLESS inbound (`vless + tcp + XTLS-Vision + REALITY` and
+/// `vless + xhttp + REALITY`) and VLESS landing client dialer
+/// (`make_vless_landing`), aligned byte-for-byte with Xray-core v25/v26:
+///   - REALITY TLS 1.3 transport (X25519MLKEM768 + X25519, HMAC-SHA512 Ed25519
+///     cert authentication, transparent fallback to real `dest` on failure).
+///   - VLESS wire framing (UUID + UUIDv5 custom strings, addons protobuf,
+///     TCP & length-prefixed UDP commands, coalesced 2-byte response header).
+///   - XTLS-Vision (outer TLS 1.3 ApplicationData records until `kCommandDirect`
+///     triggers raw TCP splicing; `kCommandEnd` keeps outer TLS 1.3 active).
+///   - XHTTP over HTTP/2 + HPACK (`stream-one`, `stream-up`, `packet-up` with
+///     cross-connection `session_uuid` pairing and `seq` packet reordering).
 
 #include "../../core/domain.hpp"
 #include "../../outbound/outbound.hpp"
@@ -16,6 +19,7 @@
 #include <openssl/ssl.h>
 
 #include <array>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -28,29 +32,64 @@ namespace kerlico {
 
 struct VlessAccount {
     std::string email;
-    std::string id;         // UUID text
+    std::string id;         // UUID text (dashed/hex UUID or 1..30B custom string)
     std::string flow;       // "" or "xtls-rprx-vision"
 };
+
+struct VlessListenOptions {
+    std::string network{"tcp"};     // "tcp", "raw", "xhttp", "splithttp"
+    std::string xhttp_path{"/"};    // path prefix for xhttp
+    std::string xhttp_mode{"auto"}; // "auto", "stream-one", "stream-up", "packet-up"
+};
+
+using VlessServerOptions = VlessListenOptions;
 
 class VlessInbound {
 public:
     VlessInbound(std::string tag, Outbound& outbound, Stats& stats);
     ~VlessInbound();
 
-    // REALITY settings: the private key (base64url X25519), allowed
-    // server names (SNI), short ids (hex), and the fallback dest
+    // REALITY settings: the private key (base64url/base64 X25519), allowed
+    // server names (SNI), short ids (8 raw bytes), and the fallback dest
     // ("host:port") to mirror when authentication fails.
     bool listen(const std::string& address, uint16_t port,
                 const std::string& private_key_b64,
                 const std::set<std::string>& server_names,
                 const std::set<std::array<uint8_t, 8>>& short_ids,
                 const std::string& dest_host, uint16_t dest_port);
+
+    bool listen_ex(const std::string& address, uint16_t port,
+                   const std::string& private_key_b64,
+                   const std::set<std::string>& server_names,
+                   const std::set<std::array<uint8_t, 8>>& short_ids,
+                   const std::string& dest_host, uint16_t dest_port,
+                   const VlessListenOptions& options);
+
     bool add_user(const VlessAccount& account);
     bool remove_user(const std::string& email);
 
+    uint16_t bound_port() const;
+
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
+
+struct VlessLandingConfig {
+    std::string address;
+    uint16_t port{};
+    std::string uuid;                      // user id
+    std::string flow;                      // "xtls-rprx-vision" (for tcp) or "" (for xhttp)
+    std::string network{"tcp"};            // "tcp" or "xhttp"
+    std::string xhttp_path{"/"};
+    std::string xhttp_mode{"stream-one"};  // "stream-one", "stream-up", "packet-up", or "auto"
+    // REALITY client settings:
+    std::string server_name;               // SNI
+    std::string public_key;                // server X25519 public key (base64url/base64)
+    std::string short_id;                  // 0..16 hex chars (padded with trailing 0 bytes to 8B)
+    std::shared_ptr<DnsResolver> dns;
+};
+
+LandFn make_vless_landing(VlessLandingConfig config);
 
 }  // namespace kerlico

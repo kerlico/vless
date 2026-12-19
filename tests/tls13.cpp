@@ -1,6 +1,8 @@
-// TLS 1.3 key schedule tests against RFC 8446 §7.1:
-// expand_label HKDF label layout, the secret hierarchy, transcript
-// hashing, Finished verify_data, and record AEAD roundtrip.
+// TLS 1.3 key schedule tests against RFC 8446 §5.3, §7.1, §7.3:
+// expand_label HKDF label layout, secret hierarchy with Hash("") derived
+// context, transcript hashing, Finished verify_data, and RecordCipher AEAD
+// across 0x1301 (AES-128-GCM), 0x1302 (AES-256-GCM-SHA384), and 0x1303
+// (ChaCha20-Poly1305) including inner record zero-padding stripping.
 
 #include "../tls13.hpp"
 
@@ -25,8 +27,7 @@ int main() {
     SHA256(reinterpret_cast<const uint8_t*>("abc"), 3, expected.data());
     assert(sum == expected);
 
-    // expand_label produces the documented hkdf_label layout. Verify by
-    // comparing against a manual HKDF_expand with the same label bytes.
+    // expand_label produces the documented hkdf_label layout.
     std::vector<uint8_t> secret(32, 7);
     auto derived = expand_label(sha256, secret.data(), secret.size(),
                                 "derived", nullptr, 0, 32);
@@ -41,9 +42,9 @@ int main() {
 
     // Full key schedule from a shared secret.
     std::vector<uint8_t> shared(32, 0xAB);
-    std::vector<uint8_t> th_sh = transcript.sum();  // some snapshot
+    std::vector<uint8_t> th_sh = transcript.sum();
     Transcript t2(sha256);
-    std::vector<uint8_t> th_sf = t2.sum();  // empty transcript snapshot
+    std::vector<uint8_t> th_sf = t2.sum();
     auto ks = KeySchedule::build(sha256, shared.data(), shared.size(), th_sh, th_sf);
     assert(ks.early_secret.size() == 32);
     assert(ks.handshake_secret.size() == 32);
@@ -52,16 +53,16 @@ int main() {
     assert(ks.master_secret.size() == 32);
     assert(ks.client_application_traffic != ks.server_application_traffic);
 
-    // Determinism: same inputs, same outputs.
+    // Determinism.
     auto ks2 = KeySchedule::build(sha256, shared.data(), shared.size(), th_sh, th_sf);
     assert(ks2.handshake_secret == ks.handshake_secret);
     assert(ks2.client_application_traffic == ks.client_application_traffic);
 
-    // Finished verify_data: HMAC(finished_key, transcript).
+    // Finished verify_data.
     auto verify = finished_verify(sha256, ks.server_handshake_traffic, th_sf);
     assert(verify.size() == 32);
 
-    // Record cipher roundtrip with the sequence nonce.
+    // Raw-key RecordCipher roundtrip.
     RecordCipher writer(sha256, ks.server_application_traffic);
     RecordCipher reader(sha256, ks.server_application_traffic);
     const char* payload = "application data";
@@ -75,19 +76,29 @@ int main() {
     assert(content_type == 23);
     assert(*opened == std::vector<uint8_t>(payload, payload + std::strlen(payload)));
 
-    // A second reader (fresh sequence) fails on the first record's bytes
-    // after its peer already consumed them? No: this reader shares the write
-    // sequence start, so open works; instead verify tampering below.
-
-    // Tampered ciphertext fails.
     auto bad = *sealed;
     bad[bad.size() - 1] ^= 1;
     assert(!reader.open(bad.data(), bad.size(), content_type));
 
-    // AES-256 key variant works too.
-    std::vector<uint8_t> key32(32, 3);
-    RecordCipher big(sha256, key32);
-    assert(big.seal(23, nullptr, 0).has_value());
+    // RFC 8446 §7.3 CipherSuite RecordCipher roundtrip across all 3 TLS 1.3 suites + padding.
+    for (CipherSuite suite : {CipherSuite::Aes128GcmSha256,
+                              CipherSuite::Aes256GcmSha384,
+                              CipherSuite::Chacha20Poly1305Sha256}) {
+        Hash h = suite_hash(suite);
+        Transcript th(h);
+        th.update(reinterpret_cast<const uint8_t*>("hello"), 5);
+        auto snap = th.sum();
+        auto sched = KeySchedule::build(h, shared.data(), shared.size(), snap, snap);
+        RecordCipher sw(suite, sched.server_application_traffic);
+        RecordCipher sr(suite, sched.server_application_traffic);
+
+        auto padded = sw.seal_padded(22, reinterpret_cast<const uint8_t*>("hs"), 2, 77);
+        assert(padded.has_value() && padded->size() == 5 + 2 + 1 + 77 + 16);
+        uint8_t ct = 0;
+        auto dec = sr.open(padded->data(), padded->size(), ct);
+        assert(dec.has_value() && ct == 22 && dec->size() == 2 &&
+               (*dec)[0] == 'h' && (*dec)[1] == 's');
+    }
 
     std::printf("tls13 key schedule tests ok\n");
     return 0;

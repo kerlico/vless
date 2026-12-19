@@ -2,18 +2,20 @@
 
 #include <openssl/aead.h>
 #include <openssl/curve25519.h>
-#include <openssl/hkdf.h>
 #include <openssl/digest.h>
+#include <openssl/hkdf.h>
+#include <openssl/mlkem.h>
 #include <openssl/sha.h>
 
+#include <algorithm>
+#include <arpa/inet.h>
 #include <cstring>
+#include <sys/random.h>
 
 namespace kerlico::vless::reality {
 
 namespace {
 
-// Base64url/base64 decode (Xray keys use URL-safe alphabet without padding;
-// accept standard too).
 int b64_value(char c) {
     if (c >= 'A' && c <= 'Z') return c - 'A';
     if (c >= 'a' && c <= 'z') return c - 'a' + 26;
@@ -25,118 +27,244 @@ int b64_value(char c) {
 
 std::optional<std::vector<uint8_t>> b64_decode(const std::string& text) {
     std::vector<uint8_t> out;
-    int buffer = 0, bits = 0;
+    int buffer = 0;
+    int bits = 0;
     for (char c : text) {
-        if (c == '=' || c == '\n' || c == '\r') continue;
+        if (c == '=' || c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
         int value = b64_value(c);
         if (value < 0) return std::nullopt;
         buffer = (buffer << 6) | value;
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
-            out.push_back(uint8_t(buffer >> bits));
+            out.push_back(static_cast<uint8_t>((buffer >> bits) & 0xFF));
         }
     }
     return out;
 }
 
-// TLS extension walking on the ClientHello body (after the 4-byte handshake
-// header): random(32) + session_id + cipher_suites + compression + exts.
-struct HelloParts {
-    std::array<uint8_t, 32> random{};
-    std::vector<uint8_t> session_id;
-    std::string server_name;
-    std::vector<uint8_t> x25519_share;
-};
+int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
 
-std::optional<HelloParts> walk_hello(const uint8_t* body, size_t body_length) {
-    HelloParts parts;
+bool is_ip_literal(const std::string& host) {
+    if (host.empty()) return false;
+    in_addr v4{};
+    if (::inet_pton(AF_INET, host.c_str(), &v4) == 1) return true;
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, host.c_str(), &v6) == 1) return true;
+    return false;
+}
+
+// Walks the ClientHello handshake body (starting right after the 4-byte
+// handshake header: legacy_version(2) | random(32) | session_id | suites |
+// compression | extensions).
+bool walk_hello_body(const uint8_t* body, size_t body_length, ClientHello& out) {
     size_t at = 0;
     auto need = [&](size_t n) { return at + n <= body_length; };
-    if (!need(32 + 1)) return std::nullopt;
-    std::memcpy(parts.random.data(), body + at, 32);
+
+    // legacy_version (2 bytes: 0x03 0x03 for TLS 1.2/1.3, 0x03 0x01..0x03)
+    if (!need(2 + 32 + 1)) return false;
+    if (body[0] != 0x03 || body[1] < 0x01 || body[1] > 0x04) return false;
+    at += 2;
+
+    std::memcpy(out.random.data(), body + at, 32);
     at += 32;
+
     uint8_t session_length = body[at++];
-    if (!need(session_length)) return std::nullopt;
-    parts.session_id.assign(body + at, body + at + session_length);
+    if (session_length > 32 || !need(session_length)) return false;
+    out.session_id.assign(body + at, body + at + session_length);
     at += session_length;
 
-    // cipher suites
-    if (!need(2)) return std::nullopt;
+    // cipher_suites
+    if (!need(2)) return false;
     size_t cipher_length = (size_t(body[at]) << 8) | body[at + 1];
-    at += 2 + cipher_length;
-    if (!need(1)) return std::nullopt;
+    at += 2;
+    if (cipher_length == 0 || (cipher_length & 1) != 0 || !need(cipher_length)) {
+        return false;
+    }
+    out.cipher_suites.reserve(cipher_length / 2);
+    for (size_t i = 0; i < cipher_length; i += 2) {
+        out.cipher_suites.push_back(
+            static_cast<uint16_t>((uint16_t(body[at + i]) << 8) | body[at + i + 1]));
+    }
+    at += cipher_length;
+
+    // legacy_compression_methods
+    if (!need(1)) return false;
     uint8_t compression_length = body[at++];
-    if (!need(compression_length)) return std::nullopt;
+    if (compression_length == 0 || !need(compression_length)) return false;
     at += compression_length;
 
-    // extensions
-    if (!need(2)) return std::nullopt;
-    size_t extensions_end = at + 2 + ((size_t(body[at]) << 8) | body[at + 1]);
+    if (at == body_length) return true;
+    if (!need(2)) return false;
+    size_t ext_total = (size_t(body[at]) << 8) | body[at + 1];
     at += 2;
-    while (at + 4 <= extensions_end) {
-        uint16_t type = uint16_t((body[at] << 8) | body[at + 1]);
-        uint16_t length = uint16_t((body[at + 2] << 8) | body[at + 3]);
+    if (at + ext_total != body_length) return false;
+
+    std::vector<uint8_t> first_x25519;
+    std::vector<uint8_t> x25519_after_hybrid;
+    bool seen_hybrid = false;
+
+    size_t extensions_end = at + ext_total;
+    while (at < extensions_end) {
+        if (at + 4 > extensions_end) return false;
+        uint16_t type = static_cast<uint16_t>((uint16_t(body[at]) << 8) | body[at + 1]);
+        uint16_t length = static_cast<uint16_t>((uint16_t(body[at + 2]) << 8) | body[at + 3]);
         at += 4;
-        if (at + length > extensions_end) return std::nullopt;
+        if (at + length > extensions_end) return false;
         const uint8_t* ext = body + at;
         size_t ext_length = length;
-        if (type == 0) {  // server_name
-            if (ext_length >= 5) {
-                size_t list_len = (size_t(ext[0]) << 8) | ext[1];
-                if (list_len + 2 == ext_length && ext[2] == 0) {
-                    size_t name_len = (size_t(ext[3]) << 8) | ext[4];
-                    if (5 + name_len <= ext_length) {
-                        parts.server_name.assign(reinterpret_cast<const char*>(ext) + 5,
-                                                 name_len);
-                    }
+
+        if (type == 0x0000) {  // server_name
+            if (ext_length < 2) return false;
+            size_t list_len = (size_t(ext[0]) << 8) | ext[1];
+            if (list_len + 2 != ext_length) return false;
+            size_t pos = 2;
+            while (pos < ext_length) {
+                if (pos + 3 > ext_length) return false;
+                uint8_t name_type = ext[pos];
+                size_t name_len = (size_t(ext[pos + 1]) << 8) | ext[pos + 2];
+                pos += 3;
+                if (pos + name_len > ext_length) return false;
+                if (name_type == 0 && out.server_name.empty()) {
+                    out.server_name.assign(reinterpret_cast<const char*>(ext + pos), name_len);
                 }
+                pos += name_len;
             }
-        } else if (type == 51) {  // key_share (RFC 8446)
-            size_t inner = 2;  // client shares list length
-            if (ext_length >= 2) {
-                size_t list_end = 2 + ((size_t(ext[0]) << 8) | ext[1]);
-                while (inner + 4 <= list_end && inner + 4 <= ext_length) {
-                    uint16_t group = uint16_t((ext[inner] << 8) | ext[inner + 1]);
-                    uint16_t key_len = uint16_t((ext[inner + 2] << 8) | ext[inner + 3]);
-                    inner += 4;
-                    if (inner + key_len > ext_length) break;
-                    if (group == 0x001d && key_len == 32) {  // x25519
-                        parts.x25519_share.assign(ext + inner, ext + inner + key_len);
+        } else if (type == 0x0010) {  // ALPN
+            if (ext_length < 2) return false;
+            size_t list_len = (size_t(ext[0]) << 8) | ext[1];
+            if (list_len == 0 || list_len + 2 != ext_length) return false;
+            size_t pos = 2;
+            while (pos < ext_length) {
+                uint8_t plen = ext[pos++];
+                if (plen == 0 || pos + plen > ext_length) return false;
+                out.alpn_protocols.emplace_back(reinterpret_cast<const char*>(ext + pos), plen);
+                pos += plen;
+            }
+        } else if (type == 0x0033) {  // key_share (RFC 8446 §4.2.8)
+            if (ext_length < 2) return false;
+            size_t shares_len = (size_t(ext[0]) << 8) | ext[1];
+            if (2 + shares_len != ext_length) return false;
+            size_t inner = 2;
+            while (inner < ext_length) {
+                if (inner + 4 > ext_length) return false;
+                uint16_t group =
+                    static_cast<uint16_t>((uint16_t(ext[inner]) << 8) | ext[inner + 1]);
+                uint16_t key_len =
+                    static_cast<uint16_t>((uint16_t(ext[inner + 2]) << 8) | ext[inner + 3]);
+                inner += 4;
+                if (inner + key_len > ext_length) return false;
+                if (group == 0x11ec && key_len == 1216) {
+                    // X25519MLKEM768: [0..1184] = ML-KEM-768 pub, [1184..1216] = X25519 pub.
+                    if (out.mlkem768_share.empty()) {
+                        out.mlkem768_share.assign(ext + inner, ext + inner + 1216);
                     }
-                    inner += key_len;
+                    seen_hybrid = true;
+                } else if (group == 0x001d && key_len == 32) {
+                    if (first_x25519.empty()) {
+                        first_x25519.assign(ext + inner, ext + inner + 32);
+                    }
+                    if (seen_hybrid && x25519_after_hybrid.empty()) {
+                        x25519_after_hybrid.assign(ext + inner, ext + inner + 32);
+                    }
                 }
+                inner += key_len;
             }
         }
         at += length;
     }
-    return parts;
+
+    out.standalone_x25519_share = first_x25519;
+
+    // Select primary and fallback X25519 authentication shares:
+    //   1. Xray v26 / Chrome / Firefox ([0x11ec, 0x001d]): xtls/reality uses
+    //      the first 0x001d share following 0x11ec; keep 0x11ec[1184..1216] as
+    //      alt share if distinct.
+    //   2. Modern Chrome 131+ ([0x11ec] alone): use 0x11ec[1184..1216].
+    //   3. Xray v25 / sing-box / mihomo / Safari / iOS ([0x001d] alone): use 0x001d.
+    if (!out.mlkem768_share.empty() && !x25519_after_hybrid.empty()) {
+        out.x25519_share = x25519_after_hybrid;
+        std::vector<uint8_t> hybrid_tail(out.mlkem768_share.begin() + 1184,
+                                         out.mlkem768_share.end());
+        if (hybrid_tail != out.x25519_share) {
+            out.alt_x25519_share = std::move(hybrid_tail);
+        }
+    } else if (!out.mlkem768_share.empty()) {
+        out.x25519_share.assign(out.mlkem768_share.begin() + 1184,
+                                out.mlkem768_share.end());
+        if (!first_x25519.empty() && first_x25519 != out.x25519_share) {
+            out.alt_x25519_share = first_x25519;
+        }
+    } else if (!first_x25519.empty()) {
+        out.x25519_share = first_x25519;
+    }
+
+    return true;
+}
+
+void push_ext(std::vector<uint8_t>& exts, uint16_t type, const uint8_t* data, size_t len) {
+    exts.push_back(static_cast<uint8_t>(type >> 8));
+    exts.push_back(static_cast<uint8_t>(type));
+    exts.push_back(static_cast<uint8_t>(len >> 8));
+    exts.push_back(static_cast<uint8_t>(len));
+    if (data != nullptr && len > 0) {
+        exts.insert(exts.end(), data, data + len);
+    }
 }
 
 }  // namespace
 
+HelloParseStatus try_parse_client_hello(const uint8_t* data, size_t length,
+                                        ClientHello& out) {
+    out = ClientHello{};
+    if (length == 0) return HelloParseStatus::NeedMore;
+    if (data[0] != 0x16) return HelloParseStatus::Invalid;
+    if (length >= 2 && data[1] != 0x03) return HelloParseStatus::Invalid;
+    if (length >= 3 && (data[2] < 0x01 || data[2] > 0x03)) return HelloParseStatus::Invalid;
+
+    std::vector<uint8_t> hs;
+    size_t wire_pos = 0;
+    while (wire_pos < length) {
+        if (length - wire_pos < 5) return HelloParseStatus::NeedMore;
+        if (data[wire_pos] != 0x16 || data[wire_pos + 1] != 0x03 ||
+            data[wire_pos + 2] < 0x01 || data[wire_pos + 2] > 0x03) {
+            return HelloParseStatus::Invalid;
+        }
+        size_t rec_len = (size_t(data[wire_pos + 3]) << 8) | data[wire_pos + 4];
+        if (rec_len == 0 || rec_len > 16384) return HelloParseStatus::Invalid;
+        if (length - wire_pos < 5 + rec_len) return HelloParseStatus::NeedMore;
+
+        hs.insert(hs.end(), data + wire_pos + 5, data + wire_pos + 5 + rec_len);
+        wire_pos += 5 + rec_len;
+        if (hs.size() > 65535) return HelloParseStatus::Invalid;
+
+        if (!hs.empty() && hs[0] != 0x01) return HelloParseStatus::Invalid;
+        if (hs.size() >= 4) {
+            size_t body_len = (size_t(hs[1]) << 16) | (size_t(hs[2]) << 8) | hs[3];
+            if (body_len > 65531) return HelloParseStatus::Invalid;
+            if (hs.size() >= 4 + body_len) {
+                if (!walk_hello_body(hs.data() + 4, body_len, out)) {
+                    return HelloParseStatus::Invalid;
+                }
+                out.raw.assign(hs.begin(), hs.begin() + static_cast<ptrdiff_t>(4 + body_len));
+                out.wire_consumed = wire_pos;
+                return HelloParseStatus::Ok;
+            }
+        }
+    }
+    return HelloParseStatus::NeedMore;
+}
+
 std::optional<ClientHello> parse_client_hello(const uint8_t* data, size_t length) {
-    // A TLS record: type(1)=0x16, version(2), length(2), then the handshake.
-    if (length < 5) return std::nullopt;
-    if (data[0] != 0x16) return std::nullopt;
-    size_t record_length = (size_t(data[3]) << 8) | data[4];
-    if (length < 5 + record_length) return std::nullopt;  // need more data
-
-    const uint8_t* record = data + 5;
-    if (record_length < 4) return std::nullopt;
-    if (record[0] != 0x01) return std::nullopt;  // ClientHello
-    size_t body_length = (size_t(record[1]) << 16) | (size_t(record[2]) << 8) | record[3];
-    if (body_length + 4 > record_length) return std::nullopt;
-
-    auto parts = walk_hello(record + 4, body_length);
-    if (!parts.has_value()) return std::nullopt;
-
     ClientHello hello;
-    hello.raw.assign(record, record + 4 + body_length);
-    hello.random = parts->random;
-    hello.session_id = std::move(parts->session_id);
-    hello.server_name = std::move(parts->server_name);
-    hello.x25519_share = std::move(parts->x25519_share);
+    if (try_parse_client_hello(data, length, hello) != HelloParseStatus::Ok) {
+        return std::nullopt;
+    }
     return hello;
 }
 
@@ -144,6 +272,7 @@ std::optional<std::array<uint8_t, 32>> x25519_shared(
     const std::array<uint8_t, 32>& private_key,
     const std::array<uint8_t, 32>& peer_public) {
     std::array<uint8_t, 32> out{};
+    // BoringSSL X25519 returns 0 when the shared secret is all-zero (low-order point).
     if (X25519(out.data(), private_key.data(), peer_public.data()) != 1) {
         return std::nullopt;
     }
@@ -156,7 +285,7 @@ std::array<uint8_t, kAuthKeyLength> derive_auth_key(
     std::array<uint8_t, kAuthKeyLength> out{};
     static const uint8_t kInfo[] = "REALITY";
     HKDF(out.data(), out.size(), EVP_sha256(), shared_secret.data(),
-         shared_secret.size(), client_random_20, 20, kInfo, sizeof kInfo - 1);
+         shared_secret.size(), client_random_20, 20, kInfo, sizeof(kInfo) - 1);
     return out;
 }
 
@@ -165,18 +294,26 @@ std::optional<DecodedAuth> open_session_auth(
     const std::array<uint8_t, 32>& client_random,
     const std::vector<uint8_t>& sealed_session_id,
     const std::vector<uint8_t>& client_hello_raw) {
-    // The client seals a 16-byte plaintext (ver 3 + reserved 1 + time 4 +
-    // short_id 8) into the 32-byte session_id (16 ciphertext + 16 tag)
-    // with AES-256-GCM (the full 32-byte AuthKey), nonce = random[20:32].
-    // The AAD is the ClientHello message with the session-id area ZEROED:
-    // the client builds the raw with a zero session before sealing (its
-    // copy into Raw precedes the auth fields), so the server reproduces
-    // the same AAD by zeroing the sealed bytes out of the received raw.
+    // ClientHello layout:
+    //   [0]      handshake type (0x01)
+    //   [1..4]   u24 body length
+    //   [4..6]   legacy_version (0x03, 0x03)
+    //   [6..38]  random (32 bytes)
+    //   [38]     session_id length (32)
+    //   [39..71] session_id (32 bytes = 16B ciphertext + 16B tag)
+    //
+    // Plaintext layout (16 bytes, matching xtls/reality):
+    //   [0..3]   client version (3 bytes)
+    //   [3]      reserved / zero (1 byte)
+    //   [4..8]   unix timestamp (uint32 big-endian)
+    //   [8..16]  short_id (8 bytes)
     if (sealed_session_id.size() != 32) return std::nullopt;
-    if (client_hello_raw.size() < 4 + 32 + 1 + 32) return std::nullopt;
+    if (client_hello_raw.size() < 71 || client_hello_raw[38] != 32) {
+        return std::nullopt;
+    }
 
     std::vector<uint8_t> aad = client_hello_raw;
-    std::fill(aad.begin() + 37, aad.begin() + 37 + 32, 0);
+    std::fill(aad.begin() + 39, aad.begin() + 39 + 32, 0);
 
     std::vector<uint8_t> plain(16);
     EVP_AEAD_CTX ctx;
@@ -194,10 +331,43 @@ std::optional<DecodedAuth> open_session_auth(
 
     DecodedAuth decoded;
     std::memcpy(decoded.client_ver.data(), plain.data(), 3);
-    decoded.unix_time = (uint32_t(plain[3]) << 24) | (uint32_t(plain[4]) << 16) |
-                        (uint32_t(plain[5]) << 8) | plain[6];
-    std::memcpy(decoded.short_id.data(), plain.data() + 7, kShortIdLength);
+    decoded.unix_time = (uint32_t(plain[4]) << 24) | (uint32_t(plain[5]) << 16) |
+                        (uint32_t(plain[6]) << 8) | uint32_t(plain[7]);
+    std::memcpy(decoded.short_id.data(), plain.data() + 8, kShortIdLength);
     return decoded;
+}
+
+std::optional<std::array<uint8_t, 32>> seal_session_auth(
+    const std::array<uint8_t, kAuthKeyLength>& auth_key,
+    const std::array<uint8_t, 32>& client_random,
+    const DecodedAuth& auth,
+    const std::vector<uint8_t>& client_hello_zero_sid) {
+    if (client_hello_zero_sid.size() < 71 || client_hello_zero_sid[38] != 32) {
+        return std::nullopt;
+    }
+    uint8_t plain[16] = {0};
+    std::memcpy(plain, auth.client_ver.data(), 3);
+    plain[3] = 0;
+    plain[4] = static_cast<uint8_t>(auth.unix_time >> 24);
+    plain[5] = static_cast<uint8_t>(auth.unix_time >> 16);
+    plain[6] = static_cast<uint8_t>(auth.unix_time >> 8);
+    plain[7] = static_cast<uint8_t>(auth.unix_time);
+    std::memcpy(plain + 8, auth.short_id.data(), kShortIdLength);
+
+    std::array<uint8_t, 32> sealed{};
+    EVP_AEAD_CTX ctx;
+    if (EVP_AEAD_CTX_init(&ctx, EVP_aead_aes_256_gcm(), auth_key.data(),
+                          kAuthKeyLength, 0, nullptr) != 1) {
+        return std::nullopt;
+    }
+    size_t out_length = 0;
+    int ok = EVP_AEAD_CTX_seal(&ctx, sealed.data(), &out_length, sealed.size(),
+                               client_random.data() + 20, 12, plain, sizeof(plain),
+                               client_hello_zero_sid.data(),
+                               client_hello_zero_sid.size());
+    EVP_AEAD_CTX_cleanup(&ctx);
+    if (ok != 1 || out_length != 32) return std::nullopt;
+    return sealed;
 }
 
 std::optional<std::array<uint8_t, 32>> parse_private_key(const std::string& text) {
@@ -206,6 +376,209 @@ std::optional<std::array<uint8_t, 32>> parse_private_key(const std::string& text
     std::array<uint8_t, 32> out{};
     std::memcpy(out.data(), bytes->data(), 32);
     return out;
+}
+
+std::string encode_base64url(const uint8_t* data, size_t length) {
+    static const char* kAlphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < length; ++i) {
+        acc = (acc << 8) | data[i];
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out.push_back(kAlphabet[(acc >> bits) & 0x3Fu]);
+        }
+    }
+    if (bits > 0) {
+        out.push_back(kAlphabet[(acc << (6 - bits)) & 0x3Fu]);
+    }
+    return out;
+}
+
+std::optional<std::array<uint8_t, kShortIdLength>> parse_short_id(
+    const std::string& hex_text) {
+    if (hex_text.size() > 16 || (hex_text.size() & 1) != 0) {
+        return std::nullopt;
+    }
+    std::array<uint8_t, kShortIdLength> out{};
+    size_t nbytes = hex_text.size() / 2;
+    for (size_t i = 0; i < nbytes; ++i) {
+        int hi = hex_nibble(hex_text[2 * i]);
+        int lo = hex_nibble(hex_text[2 * i + 1]);
+        if (hi < 0 || lo < 0) return std::nullopt;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return out;
+}
+
+std::optional<ClientHelloOffer> build_client_offer(
+    const std::array<uint8_t, 32>& server_public_key,
+    const std::array<uint8_t, kShortIdLength>& short_id,
+    const std::string& server_name,
+    const std::vector<std::string>& alpn_protocols,
+    uint32_t unix_time,
+    std::array<uint8_t, 3> client_ver) {
+    ClientHelloOffer offer;
+    offer.alpn_protocols = alpn_protocols;
+
+    std::array<uint8_t, 32> x25519_pub{};
+    X25519_keypair(x25519_pub.data(), offer.x25519_private.data());
+
+    uint8_t mlkem_pub[MLKEM768_PUBLIC_KEY_BYTES];
+    MLKEM768_private_key mlkem_priv;
+    MLKEM768_generate_key(mlkem_pub, offer.mlkem768_seed.data(), &mlkem_priv);
+
+    auto shared = x25519_shared(offer.x25519_private, server_public_key);
+    if (!shared.has_value()) return std::nullopt;
+
+    std::array<uint8_t, 32> random{};
+    if (::getentropy(random.data(), random.size()) != 0) return std::nullopt;
+    offer.auth_key = derive_auth_key(*shared, random.data());
+
+    std::vector<uint8_t>& hs = offer.handshake;
+    hs.reserve(1600);
+    // Handshake header placeholder (0x01 + u24 len) + legacy_version (0x0303)
+    hs.insert(hs.end(), {0x01, 0x00, 0x00, 0x00, 0x03, 0x03});
+    hs.insert(hs.end(), random.begin(), random.end());
+    hs.push_back(32);
+    hs.insert(hs.end(), 32, 0);  // zeroed session_id placeholder at [39..71]
+
+    // Modern Chrome cipher suites list
+    const uint16_t kSuites[] = {
+        0x0a0a, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030,
+        0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+    };
+    uint16_t suites_bytes = static_cast<uint16_t>(sizeof(kSuites));
+    hs.push_back(static_cast<uint8_t>(suites_bytes >> 8));
+    hs.push_back(static_cast<uint8_t>(suites_bytes));
+    for (uint16_t s : kSuites) {
+        hs.push_back(static_cast<uint8_t>(s >> 8));
+        hs.push_back(static_cast<uint8_t>(s));
+    }
+    // legacy_compression_methods = {null}
+    hs.push_back(0x01);
+    hs.push_back(0x00);
+
+    std::vector<uint8_t> exts;
+    exts.reserve(1400);
+    const uint8_t kZeroByte[] = {0x00};
+    push_ext(exts, 0x0a0a, kZeroByte, 1);
+
+    if (!server_name.empty() && !is_ip_literal(server_name)) {
+        std::vector<uint8_t> sni;
+        uint16_t list_len = static_cast<uint16_t>(3 + server_name.size());
+        sni.push_back(static_cast<uint8_t>(list_len >> 8));
+        sni.push_back(static_cast<uint8_t>(list_len));
+        sni.push_back(0x00);
+        sni.push_back(static_cast<uint8_t>(server_name.size() >> 8));
+        sni.push_back(static_cast<uint8_t>(server_name.size()));
+        sni.insert(sni.end(), server_name.begin(), server_name.end());
+        push_ext(exts, 0x0000, sni.data(), sni.size());
+    }
+
+    push_ext(exts, 0x0017, nullptr, 0);  // extended_master_secret
+    push_ext(exts, 0xff01, kZeroByte, 1);  // renegotiation_info
+
+    const uint8_t kGroups[] = {0x00, 0x0a, 0x0a, 0x0a, 0x11, 0xec,
+                               0x00, 0x1d, 0x00, 0x17, 0x00, 0x18};
+    push_ext(exts, 0x000a, kGroups, sizeof(kGroups));
+
+    const uint8_t kEcFormats[] = {0x01, 0x00};
+    push_ext(exts, 0x000b, kEcFormats, sizeof(kEcFormats));
+    push_ext(exts, 0x0023, nullptr, 0);  // session_ticket
+
+    if (!alpn_protocols.empty()) {
+        std::vector<uint8_t> alpn_body = {0x00, 0x00};
+        for (const auto& proto : alpn_protocols) {
+            if (proto.empty() || proto.size() > 255) return std::nullopt;
+            alpn_body.push_back(static_cast<uint8_t>(proto.size()));
+            alpn_body.insert(alpn_body.end(), proto.begin(), proto.end());
+        }
+        uint16_t list_len = static_cast<uint16_t>(alpn_body.size() - 2);
+        alpn_body[0] = static_cast<uint8_t>(list_len >> 8);
+        alpn_body[1] = static_cast<uint8_t>(list_len);
+        push_ext(exts, 0x0010, alpn_body.data(), alpn_body.size());
+    }
+
+    const uint8_t kStatusReq[] = {0x01, 0x00, 0x00, 0x00, 0x00};
+    push_ext(exts, 0x0005, kStatusReq, sizeof(kStatusReq));
+
+    const uint8_t kSigAlgs[] = {0x00, 0x12, 0x04, 0x03, 0x08, 0x04, 0x04,
+                                0x01, 0x05, 0x03, 0x08, 0x05, 0x05, 0x01,
+                                0x08, 0x06, 0x06, 0x01, 0x08, 0x07};
+    push_ext(exts, 0x000d, kSigAlgs, sizeof(kSigAlgs));
+    push_ext(exts, 0x0012, nullptr, 0);  // SCT
+
+    // key_share: GREASE(0x0a0a, 1B) + X25519MLKEM768(0x11ec, 1216B) + X25519(0x001d, 32B)
+    {
+        std::vector<uint8_t> shares;
+        shares.reserve(2 + 5 + 4 + 1216 + 4 + 32);
+        shares.push_back(0);
+        shares.push_back(0);
+        // GREASE share
+        shares.insert(shares.end(), {0x0a, 0x0a, 0x00, 0x01, 0x00});
+        // 0x11ec hybrid share (1184B ML-KEM-768 + 32B X25519)
+        uint16_t hlen = 1216;
+        shares.insert(shares.end(),
+                      {0x11, 0xec, static_cast<uint8_t>(hlen >> 8),
+                       static_cast<uint8_t>(hlen)});
+        shares.insert(shares.end(), mlkem_pub, mlkem_pub + MLKEM768_PUBLIC_KEY_BYTES);
+        shares.insert(shares.end(), x25519_pub.begin(), x25519_pub.end());
+        // 0x001d classical X25519 share (32B)
+        shares.insert(shares.end(), {0x00, 0x1d, 0x00, 0x20});
+        shares.insert(shares.end(), x25519_pub.begin(), x25519_pub.end());
+
+        uint16_t list_len = static_cast<uint16_t>(shares.size() - 2);
+        shares[0] = static_cast<uint8_t>(list_len >> 8);
+        shares[1] = static_cast<uint8_t>(list_len);
+        push_ext(exts, 0x0033, shares.data(), shares.size());
+    }
+
+    const uint8_t kPskModes[] = {0x01, 0x01};
+    push_ext(exts, 0x002d, kPskModes, sizeof(kPskModes));
+
+    const uint8_t kSupVers[] = {0x06, 0x0a, 0x0a, 0x03, 0x04, 0x03, 0x03};
+    push_ext(exts, 0x002b, kSupVers, sizeof(kSupVers));
+
+    push_ext(exts, 0x1a1a, kZeroByte, 1);
+
+    size_t projected_rec_len = 5 + hs.size() + 2 + exts.size();
+    if (projected_rec_len < 512) {
+        size_t need = 512 - projected_rec_len;
+        size_t pad_body = need > 4 ? (need - 4) : 0;
+        std::vector<uint8_t> pad(pad_body, 0);
+        push_ext(exts, 0x0015, pad.data(), pad.size());
+    }
+
+    uint16_t exts_len = static_cast<uint16_t>(exts.size());
+    hs.push_back(static_cast<uint8_t>(exts_len >> 8));
+    hs.push_back(static_cast<uint8_t>(exts_len));
+    hs.insert(hs.end(), exts.begin(), exts.end());
+
+    uint32_t body_len = static_cast<uint32_t>(hs.size() - 4);
+    hs[1] = static_cast<uint8_t>((body_len >> 16) & 0xFF);
+    hs[2] = static_cast<uint8_t>((body_len >> 8) & 0xFF);
+    hs[3] = static_cast<uint8_t>(body_len & 0xFF);
+
+    DecodedAuth auth;
+    auth.client_ver = client_ver;
+    auth.unix_time = unix_time;
+    auth.short_id = short_id;
+    auto sealed_sid = seal_session_auth(offer.auth_key, random, auth, hs);
+    if (!sealed_sid.has_value()) return std::nullopt;
+    std::memcpy(hs.data() + 39, sealed_sid->data(), 32);
+
+    offer.record.reserve(5 + hs.size());
+    offer.record.push_back(0x16);
+    offer.record.push_back(0x03);
+    offer.record.push_back(0x01);
+    offer.record.push_back(static_cast<uint8_t>(hs.size() >> 8));
+    offer.record.push_back(static_cast<uint8_t>(hs.size()));
+    offer.record.insert(offer.record.end(), hs.begin(), hs.end());
+    return offer;
 }
 
 }  // namespace kerlico::vless::reality

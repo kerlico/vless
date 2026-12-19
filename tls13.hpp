@@ -1,20 +1,22 @@
 #pragma once
 
-/// TLS 1.3 key schedule for the REALITY session engine, following RFC 8446
-/// §7.1 and xtls/reality tls13/tls13.go:
-///   EarlySecret = Extract(nil)
-///   HandshakeSecret = Extract(shared, DeriveSecret(EarlySecret, "derived"))
-///   MasterSecret = Extract(nil, DeriveSecret(HandshakeSecret, "derived"))
-///   secret(X, label) = ExpandLabel(secret, "tls13 " + label, Hash(transcript))
+/// TLS 1.3 key schedule and record AEAD for the REALITY session engine,
+/// following RFC 8446 §5.3, §7.1, §7.3 and xtls/reality:
+///   EarlySecret = Extract(0^L, 0^L)
+///   HandshakeSecret = Extract(DeriveSecret(EarlySecret, "derived", ""), shared)
+///   MasterSecret = Extract(DeriveSecret(HandshakeSecret, "derived", ""), 0^L)
+///   secret(X, label) = ExpandLabel(secret, label, Hash(transcript))
 ///   Finished: key = ExpandLabel(traffic, "finished", {}); verify =
 ///             HMAC-SHA256/384(key, Hash(transcript))
-///
-/// AEAD: the suite's cipher with the traffic secret as key and the record
-/// sequence number as nonce (left-padded 4 bytes).
+///   Traffic keys:
+///     key = ExpandLabel(traffic_secret, "key", "", key_len)
+///     iv  = ExpandLabel(traffic_secret, "iv", "", 12)
+///     nonce = iv XOR (00000000 || sequence_be64)
 
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -22,7 +24,16 @@ namespace kerlico::vless::tls13 {
 
 enum class Hash : uint8_t { Sha256, Sha384 };
 
+enum class CipherSuite : uint16_t {
+    Aes128GcmSha256 = 0x1301,
+    Aes256GcmSha384 = 0x1302,
+    Chacha20Poly1305Sha256 = 0x1303,
+};
+
 size_t hash_size(Hash hash);
+Hash suite_hash(CipherSuite suite);
+size_t suite_key_size(CipherSuite suite);
+std::optional<CipherSuite> parse_cipher_suite(uint16_t id);
 
 // HKDF-Expand-Label from RFC 8446 §7.1.
 std::vector<uint8_t> expand_label(Hash hash, const uint8_t* secret,
@@ -48,10 +59,7 @@ public:
 
 private:
     Hash hash_;
-    // SHA-256 state is 8+8 words; SHA-384 differs; store opaque contexts.
-    std::vector<uint8_t> state_;
     void* internal_{nullptr};
-    std::vector<uint8_t> buffered_;
 };
 
 struct KeySchedule {
@@ -64,8 +72,8 @@ struct KeySchedule {
     std::vector<uint8_t> client_application_traffic;
     std::vector<uint8_t> server_application_traffic;
 
-    // Build the full schedule from the ECDH shared secret and the transcript
-    // snapshots at each stage (RFC 8446 §7.1 ordering).
+    // Build the full schedule from the ECDH/KEM shared secret and the
+    // transcript snapshots at each stage (RFC 8446 §7.1 ordering).
     static KeySchedule build(Hash hash, const uint8_t* shared, size_t shared_len,
                              const std::vector<uint8_t>& transcript_at_server_hello,
                              const std::vector<uint8_t>& transcript_at_server_finished);
@@ -76,26 +84,43 @@ std::vector<uint8_t> finished_verify(Hash hash,
                                      const std::vector<uint8_t>& traffic_secret,
                                      const std::vector<uint8_t>& transcript_hash);
 
-// Full TLS record AEAD with the TLS 1.3 scheme:
-//   record = type(1) version(2)=0x0303 length(2) || AEAD(inner)
-//   inner  = payload || content_type(1)
-//   nonce  = 4 zero bytes || sequence(8 BE); AAD = the 5-byte record header.
+// Full TLS 1.3 record AEAD:
+//   record = type(1)=23 | version(2)=0x0303 | length(2) | AEAD(inner)
+//   inner  = payload || content_type(1) || 0^padding
+//   nonce  = iv XOR (4 zero bytes || sequence(8 BE)); AAD = 5-byte record header.
 class RecordCipher {
 public:
-    // key_len is derived from the suite: 16 (AES-128) or 32 (AES-256).
-    RecordCipher(Hash hash, const std::vector<uint8_t>& key);
+    // RFC 8446 §7.3 traffic-secret constructor: derives `key` and `iv` via
+    // HKDF-Expand-Label for the negotiated TLS 1.3 cipher suite.
+    RecordCipher(CipherSuite suite, const std::vector<uint8_t>& traffic_secret,
+                 uint64_t initial_seq = 0);
+
+    // Raw-key constructor (zero IV) retained for low-level unit test vectors.
+    RecordCipher(Hash hash, const std::vector<uint8_t>& raw_key);
+
     ~RecordCipher();
     RecordCipher(const RecordCipher&) = delete;
     RecordCipher& operator=(const RecordCipher&) = delete;
 
-    // Builds one complete record (header + ciphertext + tag); the record
-    // sequence number advances internally.
+    // Builds one complete record (5-byte header + ciphertext + 16-byte tag);
+    // advances `write_sequence` internally.
     std::optional<std::vector<uint8_t>> seal(uint8_t content_type,
                                              const uint8_t* payload, size_t length);
-    // Parses one complete record; returns the inner payload and sets
-    // `content_type`.
+
+    // Builds one complete record with `zero_padding` trailing zero bytes after
+    // `content_type` inside the encrypted inner plaintext.
+    std::optional<std::vector<uint8_t>> seal_padded(uint8_t content_type,
+                                                    const uint8_t* payload,
+                                                    size_t length,
+                                                    size_t zero_padding);
+
+    // Parses one complete record (including its 5-byte header); strips inner
+    // trailing zero padding, sets `content_type`, and advances `read_sequence`.
     std::optional<std::vector<uint8_t>> open(const uint8_t* record, size_t length,
                                              uint8_t& content_type);
+
+    uint64_t write_sequence() const;
+    uint64_t read_sequence() const;
 
 private:
     struct Impl;

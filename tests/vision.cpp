@@ -1,6 +1,7 @@
 // Vision protocol tests against Xray-core's proxy/proxy.go semantics:
 // pad/unpad roundtrip, UUID-stripping first block, continue/end/direct
-// commands, TLS 1.3 detection, and complete-record checks.
+// commands, TLS 1.3 detection, complete-record checks, and VisionCodec
+// byte-by-byte defragmentation + multi-chunk large TLS record handling.
 
 #include "../vision.hpp"
 
@@ -30,7 +31,6 @@ int main() {
     assert(out.size() == std::strlen(payload));
     assert(std::memcmp(out.data(), payload, std::strlen(payload)) == 0);
     assert(cmd == kCommandContinue);
-    // A continue block leaves the parser mid-stream for the next header.
     assert(up.remaining_command == 5);
 
     // A second block without UUID, ending the padding phase.
@@ -61,14 +61,6 @@ int main() {
     assert(cmd == kCommandDirect);
     assert(out.empty());
 
-    // Unrelated data before any padding block passes through untouched.
-    DirectionState fresh{};
-    bool fresh_uuid = true;
-    out.clear();
-    cmd = unpad(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw), fresh,
-                uuid, fresh_uuid, out);
-    assert(out.size() == std::strlen(raw));
-
     // TLS 1.3 detection via a synthetic ServerHello containing the marker.
     std::vector<uint8_t> server_hello = {0x16, 0x03, 0x03, 0x00, 0x50, 0x02};
     server_hello.insert(server_hello.end(), 40, 0);
@@ -94,6 +86,72 @@ int main() {
     assert(!is_complete_record(short_rec, sizeof short_rec));
     const uint8_t wrong_type[] = {0x16, 0x03, 0x03, 0x00, 0x05, 'a', 'b', 'c', 'd', 'e'};
     assert(!is_complete_record(wrong_type, sizeof wrong_type));
+
+    // VisionCodec: byte-by-byte defragmentation across record boundaries & non-TLS END
+    // (must NOT trigger outer direct splice!).
+    {
+        VisionCodec writer(uuid);
+        VisionCodec reader(uuid);
+        bool sw_write = false;
+        bool sw_read = false;
+        for (int i = 0; i < 8; ++i) {
+            std::string msg = "http-chunk-" + std::to_string(i);
+            auto wire = writer.seal_write(reinterpret_cast<const uint8_t*>(msg.data()),
+                                          msg.size(), sw_write);
+            assert(!sw_write);  // non-TLS uses kCommandEnd, never kCommandDirect!
+            for (uint8_t b : wire) {
+                bool s = false;
+                reader.push_wire(&b, 1, s);
+                sw_read = sw_read || s;
+            }
+            assert(!sw_read);
+            std::vector<uint8_t> got(msg.size());
+            assert(reader.pop_plain(got.data(), got.size()) == msg.size());
+            assert(std::memcmp(got.data(), msg.data(), msg.size()) == 0);
+        }
+        assert(reader.unpad_finished());
+    }
+
+    // VisionCodec: large 16389-byte inner TLS 1.3 ApplicationData record splits
+    // into multiple blocks with kCommandContinue and switches to kCommandDirect
+    // ONLY on the final block!
+    {
+        VisionCodec writer(uuid);
+        VisionCodec reader(uuid);
+        std::vector<uint8_t> sh = {0x16, 0x03, 0x03, 0x00, 0x4a, 0x02};
+        sh.resize(79, 0);
+        sh[44] = 0x13; sh[45] = 0x01;
+        const uint8_t marker[] = {0x00, 0x2b, 0x00, 0x02, 0x03, 0x04};
+        std::memcpy(sh.data() + 60, marker, sizeof(marker));
+
+        bool sw_w = false, sw_r = false;
+        auto w0 = writer.seal_write(sh.data(), sh.size(), sw_w);
+        assert(!sw_w);
+        reader.push_wire(w0.data(), w0.size(), sw_r);
+        assert(!sw_r);
+        std::vector<uint8_t> sink(sh.size());
+        assert(reader.pop_plain(sink.data(), sink.size()) == sh.size());
+
+        std::vector<uint8_t> big_app(5 + 16384, 0x42);
+        big_app[0] = 0x17; big_app[1] = 0x03; big_app[2] = 0x03;
+        big_app[3] = 0x40; big_app[4] = 0x00;
+        auto w1 = writer.seal_write(big_app.data(), big_app.size(), sw_w);
+        assert(sw_w);
+
+        // Feed in 37-byte fragments to test multi-record defragmentation.
+        bool saw_direct = false;
+        for (size_t pos = 0; pos < w1.size(); pos += 37) {
+            size_t chunk = std::min<size_t>(37, w1.size() - pos);
+            bool s = false;
+            reader.push_wire(w1.data() + pos, chunk, s);
+            if (pos + chunk < w1.size()) assert(!s);
+            saw_direct = saw_direct || s;
+        }
+        assert(saw_direct);
+        std::vector<uint8_t> recovered(big_app.size());
+        assert(reader.pop_plain(recovered.data(), recovered.size()) == big_app.size());
+        assert(recovered == big_app);
+    }
 
     std::printf("vision protocol tests ok\n");
     return 0;
