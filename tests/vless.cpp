@@ -143,6 +143,37 @@ int main() {
     assert(try_parse_response(response.data(), 2, resp_used) == ParseStatus::Ok &&
            resp_used == 2);
 
+    // CommandMux (XUDP) request + MuxFrame NEW/KEEP roundtrip.
+    Request mux_req;
+    mux_req.user_id = *dashed;
+    mux_req.command = CommandMux;
+    mux_req.flow = "xtls-rprx-vision";
+    auto mux_wire = encode_request(mux_req);
+    assert(mux_wire.has_value());
+    consumed = 0;
+    auto mux_dec = parse_request(mux_wire->data(), mux_wire->size(), consumed);
+    assert(mux_dec.has_value() && mux_dec->command == CommandMux &&
+           mux_dec->flow == "xtls-rprx-vision" && consumed == mux_wire->size());
+
+    MuxFrame mf;
+    mf.id = 0;
+    mf.status = kMuxStatusNew;
+    mf.option = kMuxOptionData;
+    mf.network = kMuxNetUdp;
+    mf.port = 59181;
+    mf.host = "100.96.0.13";
+    mf.has_target = true;
+    mf.payload = {'x', 'u', 'd', 'p'};
+    auto mf_wire = encode_mux_frame(mf);
+    assert(mf_wire.has_value());
+    MuxFrame mf_out;
+    size_t mf_used = 0;
+    assert(try_decode_mux_frame(mf_wire->data(), mf_wire->size(), mf_out, mf_used) ==
+           ParseStatus::Ok);
+    assert(mf_used == mf_wire->size() && mf_out.id == 0 && mf_out.status == kMuxStatusNew &&
+           mf_out.network == kMuxNetUdp && mf_out.host == "100.96.0.13" &&
+           mf_out.port == 59181 && mf_out.payload == mf.payload);
+
     std::printf("vless encoding tests ok\n");
     return 0;
 }

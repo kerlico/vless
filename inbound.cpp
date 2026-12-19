@@ -421,6 +421,122 @@ private:
     bool response_pending_{true};
 };
 
+// ======================================= Mux.Cool / XUDP Sub-Streams =======
+
+class MuxSubStream : public InboundStream {
+public:
+    using SendFn = std::function<bool(const uint8_t* data, size_t len)>;
+    using EndFn = std::function<void()>;
+
+    MuxSubStream(bool is_udp, SendFn send_fn, EndFn end_fn = {})
+        : is_udp_(is_udp), send_fn_(std::move(send_fn)), end_fn_(std::move(end_fn)) {}
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        if (capacity == 0) return 0;
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return !queue_.empty() || remote_closed_ || local_closed_; });
+        if (local_closed_ || queue_.empty()) return 0;
+
+        if (is_udp_) {
+            auto pkt = std::move(queue_.front());
+            queue_.pop_front();
+            queued_bytes_ -= pkt.size();
+            size_t n = std::min(capacity, pkt.size());
+            if (n > 0) std::memcpy(buffer, pkt.data(), n);
+            return n;
+        }
+
+        auto& front = queue_.front();
+        size_t avail = front.size() - front_off_;
+        size_t n = std::min(capacity, avail);
+        std::memcpy(buffer, front.data() + front_off_, n);
+        front_off_ += n;
+        queued_bytes_ -= n;
+        if (front_off_ == front.size()) {
+            queue_.pop_front();
+            front_off_ = 0;
+        }
+        return n;
+    }
+
+    size_t write(const uint8_t* data, size_t length) override {
+        if (!is_udp_ && length == 0) return 0;
+        if (is_udp_ && length > vl::kMaxUdpPayload) return length;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (local_closed_) return 0;
+        }
+        if (!send_fn_ || !send_fn_(data, length)) {
+            close_from_peer();
+            return 0;
+        }
+        return length;
+    }
+
+    void close_write() override {
+        if (!is_udp_) {
+            notify_end_once();
+        }
+    }
+
+    void push(const uint8_t* data, size_t len) {
+        if (len == 0) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (remote_closed_ || local_closed_ || queued_bytes_ + len > (2u << 20)) return;
+            queue_.emplace_back(data, data + len);
+            queued_bytes_ += len;
+        }
+        cv_.notify_one();
+    }
+
+    void close_from_peer() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            remote_closed_ = true;
+            end_sent_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    void close_locally() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            local_closed_ = true;
+            queue_.clear();
+            front_off_ = 0;
+            queued_bytes_ = 0;
+        }
+        cv_.notify_all();
+        notify_end_once();
+    }
+
+private:
+    void notify_end_once() {
+        bool do_end = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!end_sent_ && !remote_closed_) {
+                end_sent_ = true;
+                do_end = true;
+            }
+        }
+        if (do_end && end_fn_) end_fn_();
+    }
+
+    bool is_udp_{false};
+    SendFn send_fn_;
+    EndFn end_fn_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::vector<uint8_t>> queue_;
+    size_t front_off_{0};
+    size_t queued_bytes_{0};
+    bool remote_closed_{false};
+    bool local_closed_{false};
+    bool end_sent_{false};
+};
+
 // ======================================= XHTTP Split Session Lane ==========
 
 struct XhttpSessionLane {
@@ -776,10 +892,17 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             return;
         }
 
-        bool is_udp = (request.command == vl::CommandUdp);
         const uint8_t* tail = req_buf.data() + consumed;
         size_t tail_len = req_buf.size() - consumed;
 
+        if (request.command == vl::CommandMux) {
+            auto carrier = std::make_shared<VlessServerGenericStream>(
+                std::move(reader), std::move(writer), /*is_udp=*/false, tail, tail_len);
+            serve_mux_carrier(std::move(carrier), email);
+            return;
+        }
+
+        bool is_udp = (request.command == vl::CommandUdp);
         auto stream = std::make_shared<VlessServerGenericStream>(
             std::move(reader), std::move(writer), is_udp, tail, tail_len);
 
@@ -791,6 +914,165 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             stream,
         };
         (void)outbound.dispatch_node(std::move(flow), stats);
+    }
+
+    void serve_mux_carrier(std::shared_ptr<InboundStream> carrier,
+                           const std::string& email) {
+        struct MuxSessionState {
+            bool is_udp{false};
+            std::string default_host;
+            uint16_t default_port{0};
+            std::shared_ptr<MuxSubStream> tcp_stream;
+            std::map<std::pair<std::string, uint16_t>, std::shared_ptr<MuxSubStream>> udp_legs;
+        };
+
+        auto write_mtx = std::make_shared<std::mutex>();
+        auto send_mux = [carrier, write_mtx](const vl::MuxFrame& f) -> bool {
+            auto wire = vl::encode_mux_frame(f);
+            if (!wire.has_value()) return false;
+            std::lock_guard<std::mutex> lock(*write_mtx);
+            return carrier->write(wire->data(), wire->size()) == wire->size();
+        };
+
+        std::map<uint16_t, std::shared_ptr<MuxSessionState>> sessions;
+        std::vector<uint8_t> buf;
+        buf.reserve(16384);
+        size_t cursor = 0;
+        auto self = shared_from_this();
+
+        auto spawn_udp_leg = [&](uint16_t sid,
+                                 const std::shared_ptr<MuxSessionState>& sess,
+                                 const std::string& dst_host, uint16_t dst_port)
+            -> std::shared_ptr<MuxSubStream> {
+            auto key = std::make_pair(ascii_lower(dst_host), dst_port);
+            auto it = sess->udp_legs.find(key);
+            if (it != sess->udp_legs.end()) return it->second;
+
+            auto sub = std::make_shared<MuxSubStream>(
+                /*is_udp=*/true,
+                [send_mux, sid, dst_host, dst_port](const uint8_t* d, size_t n) -> bool {
+                    vl::MuxFrame reply;
+                    reply.id = sid;
+                    reply.status = vl::kMuxStatusKeep;
+                    reply.option = vl::kMuxOptionData;
+                    reply.network = vl::kMuxNetUdp;
+                    reply.port = dst_port;
+                    reply.host = dst_host;
+                    reply.has_target = true;
+                    if (d != nullptr && n > 0) reply.payload.assign(d, d + n);
+                    return send_mux(reply);
+                });
+            sess->udp_legs[key] = sub;
+
+            Handoff flow{tag, email, Destination{dst_host, dst_port, Transport::Udp}, sub};
+            std::thread([self, flow = std::move(flow), sub]() mutable {
+                (void)self->outbound.dispatch_node(std::move(flow), self->stats);
+                sub->close_locally();
+            }).detach();
+            return sub;
+        };
+
+        uint8_t tmp[16384];
+        for (;;) {
+            vl::MuxFrame frame;
+            size_t used = 0;
+            auto st = vl::try_decode_mux_frame(buf.data() + cursor, buf.size() - cursor,
+                                               frame, used);
+            if (st == vl::ParseStatus::Invalid) break;
+            if (st == vl::ParseStatus::NeedMore) {
+                if (cursor > 0) {
+                    buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(cursor));
+                    cursor = 0;
+                }
+                if (buf.size() > (1u << 18)) break;
+                size_t n = carrier->read(tmp, sizeof(tmp));
+                if (n == 0) break;
+                buf.insert(buf.end(), tmp, tmp + n);
+                continue;
+            }
+            cursor += used;
+
+            if (frame.status == vl::kMuxStatusKeepAlive) continue;
+
+            if (frame.status == vl::kMuxStatusEnd) {
+                auto it = sessions.find(frame.id);
+                if (it != sessions.end()) {
+                    if (it->second->tcp_stream) it->second->tcp_stream->close_from_peer();
+                    for (auto& [_, leg] : it->second->udp_legs) leg->close_from_peer();
+                    sessions.erase(it);
+                }
+                continue;
+            }
+
+            if (frame.status == vl::kMuxStatusNew) {
+                if (!frame.has_target || frame.port == 0) continue;
+                auto sess = std::make_shared<MuxSessionState>();
+                sess->is_udp = (frame.network == vl::kMuxNetUdp);
+                sess->default_host = frame.host;
+                sess->default_port = frame.port;
+                sessions[frame.id] = sess;
+
+                if (!sess->is_udp) {
+                    uint16_t sid = frame.id;
+                    auto sub = std::make_shared<MuxSubStream>(
+                        /*is_udp=*/false,
+                        [send_mux, sid](const uint8_t* d, size_t n) -> bool {
+                            vl::MuxFrame reply;
+                            reply.id = sid;
+                            reply.status = vl::kMuxStatusKeep;
+                            reply.option = vl::kMuxOptionData;
+                            reply.payload.assign(d, d + n);
+                            return send_mux(reply);
+                        },
+                        [send_mux, sid]() {
+                            vl::MuxFrame fin;
+                            fin.id = sid;
+                            fin.status = vl::kMuxStatusEnd;
+                            (void)send_mux(fin);
+                        });
+                    if (!frame.payload.empty()) {
+                        sub->push(frame.payload.data(), frame.payload.size());
+                    }
+                    sess->tcp_stream = sub;
+                    Handoff flow{tag, email,
+                                 Destination{frame.host, frame.port, Transport::Tcp}, sub};
+                    std::thread([self, flow = std::move(flow), sub]() mutable {
+                        (void)self->outbound.dispatch_node(std::move(flow), self->stats);
+                        sub->close_locally();
+                    }).detach();
+                } else {
+                    auto leg = spawn_udp_leg(frame.id, sess, frame.host, frame.port);
+                    if ((frame.option & vl::kMuxOptionData) != 0 && !frame.payload.empty()) {
+                        leg->push(frame.payload.data(), frame.payload.size());
+                    }
+                }
+                continue;
+            }
+
+            if (frame.status == vl::kMuxStatusKeep) {
+                auto it = sessions.find(frame.id);
+                if (it == sessions.end()) continue;
+                auto& sess = it->second;
+                if (!sess->is_udp) {
+                    if (sess->tcp_stream && !frame.payload.empty()) {
+                        sess->tcp_stream->push(frame.payload.data(), frame.payload.size());
+                    }
+                } else {
+                    std::string dhost = frame.has_target ? frame.host : sess->default_host;
+                    uint16_t dport = frame.has_target ? frame.port : sess->default_port;
+                    if (dport == 0 || dhost.empty()) continue;
+                    auto leg = spawn_udp_leg(frame.id, sess, dhost, dport);
+                    if ((frame.option & vl::kMuxOptionData) != 0 && !frame.payload.empty()) {
+                        leg->push(frame.payload.data(), frame.payload.size());
+                    }
+                }
+            }
+        }
+
+        for (auto& [_, sess] : sessions) {
+            if (sess->tcp_stream) sess->tcp_stream->close_from_peer();
+            for (auto& [__, leg] : sess->udp_legs) leg->close_from_peer();
+        }
     }
 
     void serve_xhttp_stream(std::shared_ptr<xhttp::H2Stream> stream) {
@@ -1078,6 +1360,13 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                          Destination{request.host, request.port, Transport::Udp},
                          stream};
             (void)outbound.dispatch_node(std::move(flow), stats);
+            return;
+        }
+
+        if (request.command == vl::CommandMux) {
+            auto carrier = std::make_shared<VlessServerTcpStream>(
+                fd, engine, request.user_id, use_vision, tail, tail_len);
+            serve_mux_carrier(std::move(carrier), email);
             return;
         }
 
@@ -1598,6 +1887,76 @@ private:
     std::mutex write_mutex_;
 };
 
+// Client-side XUDP (`CommandMux = 0x03`) wrapper over a Vision TCP carrier,
+// required when dialing UDP to an Xray VLESS+XTLS-Vision server.
+class VlessClientXudpStream : public InboundStream {
+public:
+    VlessClientXudpStream(std::shared_ptr<InboundStream> carrier, Destination target)
+        : carrier_(std::move(carrier)), target_(std::move(target)) {}
+
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        if (capacity == 0 || !carrier_) return 0;
+        uint8_t tmp[16384];
+        for (;;) {
+            vl::MuxFrame frame;
+            size_t used = 0;
+            auto st = vl::try_decode_mux_frame(rx_buf_.data() + rx_pos_,
+                                               rx_buf_.size() - rx_pos_, frame, used);
+            if (st == vl::ParseStatus::Invalid) return 0;
+            if (st == vl::ParseStatus::NeedMore) {
+                if (rx_pos_ > 0) {
+                    rx_buf_.erase(rx_buf_.begin(),
+                                  rx_buf_.begin() + static_cast<ptrdiff_t>(rx_pos_));
+                    rx_pos_ = 0;
+                }
+                if (rx_buf_.size() > (1u << 18)) return 0;
+                size_t n = carrier_->read(tmp, sizeof(tmp));
+                if (n == 0) return 0;
+                rx_buf_.insert(rx_buf_.end(), tmp, tmp + n);
+                continue;
+            }
+            rx_pos_ += used;
+            if (frame.status == vl::kMuxStatusKeepAlive) continue;
+            if (frame.status == vl::kMuxStatusEnd) return 0;
+            if ((frame.option & vl::kMuxOptionData) != 0 && !frame.payload.empty()) {
+                size_t take = std::min(capacity, frame.payload.size());
+                std::memcpy(buffer, frame.payload.data(), take);
+                return take;
+            }
+        }
+    }
+
+    size_t write(const uint8_t* data, size_t length) override {
+        if (!carrier_) return 0;
+        if (length > 7526) return length;  // Xray XUDP limit: 8192 - 666
+        std::lock_guard<std::mutex> lock(tx_mutex_);
+        vl::MuxFrame f;
+        f.id = 0;
+        f.status = sent_new_ ? vl::kMuxStatusKeep : vl::kMuxStatusNew;
+        f.option = vl::kMuxOptionData;
+        f.network = vl::kMuxNetUdp;
+        f.port = target_.port;
+        f.host = target_.host;
+        f.has_target = true;
+        if (data != nullptr && length > 0) {
+            f.payload.assign(data, data + length);
+        }
+        auto wire = vl::encode_mux_frame(f);
+        if (!wire.has_value()) return 0;
+        if (carrier_->write(wire->data(), wire->size()) != wire->size()) return 0;
+        sent_new_ = true;
+        return length;
+    }
+
+private:
+    std::shared_ptr<InboundStream> carrier_;
+    Destination target_;
+    std::vector<uint8_t> rx_buf_;
+    size_t rx_pos_{0};
+    std::mutex tx_mutex_;
+    bool sent_new_{false};
+};
+
 }  // namespace
 
 LandFn make_vless_landing(VlessLandingConfig config) {
@@ -1626,16 +1985,16 @@ LandFn make_vless_landing(VlessLandingConfig config) {
         if (is_xhttp && !cfg.flow.empty()) return nullptr;
 
         bool is_udp = (destination.transport == Transport::Udp);
-        // UDP over Vision uses standalone CommandUdp with empty wire flow,
-        // matching Xray VLESS inbound's Vision UDP rule.
         if (is_udp && cfg.flow == "xtls-rprx-vision" && destination.port == 443) {
             return nullptr;  // UDP/443 requires -udp443 suffix under Vision
         }
-        bool wire_vision = is_tcp && !is_udp && cfg_vision;
+        // Under TCP Vision, Xray requires XUDP (`CommandMux = 0x03`) with Vision framing for UDP!
+        bool use_xudp_mux = is_tcp && is_udp && cfg_vision;
+        bool wire_vision = is_tcp && cfg_vision;
 
         vl::Request req;
         req.user_id = *user_uuid;
-        req.command = is_udp ? vl::CommandUdp : vl::CommandTcp;
+        req.command = use_xudp_mux ? vl::CommandMux : (is_udp ? vl::CommandUdp : vl::CommandTcp);
         req.host = destination.host;
         req.port = destination.port;
         req.flow = wire_vision ? "xtls-rprx-vision" : "";
@@ -1669,6 +2028,11 @@ LandFn make_vless_landing(VlessLandingConfig config) {
             if (!eng->write_server(fd, req_wire->data(), req_wire->size())) {
                 ::close(fd);
                 return nullptr;
+            }
+            if (use_xudp_mux) {
+                auto carrier = std::make_shared<VlessClientTcpStream>(
+                    fd, std::move(eng), *user_uuid, /*use_vision=*/true, /*is_udp=*/false);
+                return std::make_shared<VlessClientXudpStream>(std::move(carrier), destination);
             }
             return std::make_shared<VlessClientTcpStream>(fd, std::move(eng), *user_uuid,
                                                           wire_vision, is_udp);
@@ -1712,7 +2076,7 @@ LandFn make_vless_landing(VlessLandingConfig config) {
         if (xmode == "stream-one") {
             auto holder = open_h2_holder();
             if (!holder) return nullptr;
-            std::string path = base + "?x_padding=" + xhttp::generate_x_padding();
+            std::string path = slash_prefix + "?x_padding=" + xhttp::generate_x_padding();
             xhttp::HeaderList hdrs = {{"content-type", "application/grpc"}};
             auto stream =
                 holder->h2->open_stream("POST", "https", sni, path, hdrs, false);

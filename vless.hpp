@@ -81,4 +81,33 @@ std::optional<std::array<uint8_t, 16>> parse_uuid(const std::string& text);
 // intact for XTLS-Vision).
 std::array<uint8_t, 16> auth_uuid_key(std::array<uint8_t, 16> uuid);
 
+// --- Mux.Cool / XUDP (`CommandMux = 0x03`) frame helpers ---
+
+constexpr uint8_t kMuxStatusNew = 0x01;
+constexpr uint8_t kMuxStatusKeep = 0x02;
+constexpr uint8_t kMuxStatusEnd = 0x03;
+constexpr uint8_t kMuxStatusKeepAlive = 0x04;
+
+constexpr uint8_t kMuxOptionData = 0x01;
+constexpr uint8_t kMuxOptionError = 0x02;
+
+constexpr uint8_t kMuxNetTcp = 0x01;
+constexpr uint8_t kMuxNetUdp = 0x02;
+
+struct MuxFrame {
+    uint16_t id{0};
+    uint8_t status{0};
+    uint8_t option{0};
+    uint8_t network{0};  // 1=TCP, 2=UDP (when has_target is true)
+    uint16_t port{0};
+    std::string host;
+    bool has_target{false};
+    std::vector<uint8_t> payload;
+};
+
+ParseStatus try_decode_mux_frame(const uint8_t* data, size_t length,
+                                 MuxFrame& out, size_t& consumed);
+
+std::optional<std::vector<uint8_t>> encode_mux_frame(const MuxFrame& frame);
+
 }  // namespace kerlico::vless

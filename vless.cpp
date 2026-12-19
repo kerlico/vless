@@ -177,6 +177,12 @@ ParseStatus try_parse_request(const uint8_t* data, size_t length,
     at += addons_length;
 
     request.command = data[at++];
+    if (request.command == CommandMux) {
+        request.port = 0;
+        request.host.clear();
+        consumed = at;
+        return ParseStatus::Ok;
+    }
     if (request.command != CommandTcp && request.command != CommandUdp) {
         return ParseStatus::Invalid;
     }
@@ -239,10 +245,13 @@ std::optional<Request> parse_request(const uint8_t* data, size_t length,
 }
 
 std::optional<std::vector<uint8_t>> encode_request(const Request& request) {
-    if (request.command != CommandTcp && request.command != CommandUdp) {
+    if (request.command != CommandTcp && request.command != CommandUdp &&
+        request.command != CommandMux) {
         return std::nullopt;
     }
-    if (request.port == 0 || request.host.empty()) return std::nullopt;
+    if (request.command != CommandMux && (request.port == 0 || request.host.empty())) {
+        return std::nullopt;
+    }
     auto addons = encode_addons(request.flow, request.seed);
     if (!addons.has_value()) return std::nullopt;
 
@@ -253,6 +262,9 @@ std::optional<std::vector<uint8_t>> encode_request(const Request& request) {
     out.push_back(static_cast<uint8_t>(addons->size()));
     out.insert(out.end(), addons->begin(), addons->end());
     out.push_back(request.command);
+    if (request.command == CommandMux) {
+        return out;
+    }
     out.push_back(static_cast<uint8_t>(request.port >> 8));
     out.push_back(static_cast<uint8_t>(request.port & 0xFF));
 
@@ -299,6 +311,149 @@ ParseStatus try_parse_response(const uint8_t* data, size_t length,
     }
     consumed = 2 + size_t(addons_len);
     return ParseStatus::Ok;
+}
+
+ParseStatus try_decode_mux_frame(const uint8_t* data, size_t length,
+                                 MuxFrame& out, size_t& consumed) {
+    if (length < 2) return ParseStatus::NeedMore;
+    size_t meta_len = (size_t(data[0]) << 8) | data[1];
+    if (meta_len < 4 || meta_len > 512) return ParseStatus::Invalid;
+    if (length < 2 + meta_len) return ParseStatus::NeedMore;
+
+    const uint8_t* meta = data + 2;
+    MuxFrame frame;
+    frame.id = static_cast<uint16_t>((uint16_t(meta[0]) << 8) | meta[1]);
+    frame.status = meta[2];
+    frame.option = meta[3];
+
+    if (frame.status < kMuxStatusNew || frame.status > kMuxStatusKeepAlive) {
+        return ParseStatus::Invalid;
+    }
+
+    if (frame.status == kMuxStatusNew ||
+        (frame.status == kMuxStatusKeep && meta_len > 4)) {
+        if (meta_len < 8) return ParseStatus::Invalid;
+        frame.network = meta[4];
+        if (frame.network != kMuxNetTcp && frame.network != kMuxNetUdp) {
+            return ParseStatus::Invalid;
+        }
+        if (frame.status == kMuxStatusKeep && frame.network != kMuxNetUdp) {
+            return ParseStatus::Invalid;
+        }
+        frame.port = static_cast<uint16_t>((uint16_t(meta[5]) << 8) | meta[6]);
+        size_t at = 7;
+        switch (meta[at]) {
+            case kAddrTypeIpv4: {
+                if (meta_len < at + 1 + 4) return ParseStatus::Invalid;
+                char text[INET_ADDRSTRLEN];
+                if (::inet_ntop(AF_INET, meta + at + 1, text, sizeof(text)) == nullptr) {
+                    return ParseStatus::Invalid;
+                }
+                frame.host = text;
+                at += 5;
+                break;
+            }
+            case kAddrTypeDomain: {
+                if (meta_len < at + 2) return ParseStatus::Invalid;
+                uint8_t nlen = meta[at + 1];
+                if (nlen == 0 || meta_len < at + 2 + nlen) return ParseStatus::Invalid;
+                frame.host.assign(reinterpret_cast<const char*>(meta + at + 2), nlen);
+                at += 2 + size_t(nlen);
+                break;
+            }
+            case kAddrTypeIpv6: {
+                if (meta_len < at + 1 + 16) return ParseStatus::Invalid;
+                char text[INET6_ADDRSTRLEN];
+                if (::inet_ntop(AF_INET6, meta + at + 1, text, sizeof(text)) == nullptr) {
+                    return ParseStatus::Invalid;
+                }
+                frame.host = text;
+                at += 17;
+                break;
+            }
+            default:
+                return ParseStatus::Invalid;
+        }
+        // NEW UDP frames may append an 8-byte XUDP GlobalID after the address.
+        size_t extra = meta_len - at;
+        if (extra != 0 && !(frame.status == kMuxStatusNew &&
+                            frame.network == kMuxNetUdp && extra == 8)) {
+            return ParseStatus::Invalid;
+        }
+        frame.has_target = true;
+    }
+
+    size_t pos = 2 + meta_len;
+    if ((frame.option & kMuxOptionData) != 0) {
+        if (length < pos + 2) return ParseStatus::NeedMore;
+        size_t plen = (size_t(data[pos]) << 8) | data[pos + 1];
+        pos += 2;
+        if (length < pos + plen) return ParseStatus::NeedMore;
+        frame.payload.assign(data + pos, data + pos + plen);
+        pos += plen;
+    }
+
+    out = std::move(frame);
+    consumed = pos;
+    return ParseStatus::Ok;
+}
+
+std::optional<std::vector<uint8_t>> encode_mux_frame(const MuxFrame& frame) {
+    if (frame.payload.size() > 0xFFFF) return std::nullopt;
+    std::vector<uint8_t> meta;
+    meta.reserve(32 + frame.host.size());
+    meta.push_back(static_cast<uint8_t>(frame.id >> 8));
+    meta.push_back(static_cast<uint8_t>(frame.id & 0xFF));
+    meta.push_back(frame.status);
+    meta.push_back(frame.option);
+
+    if (frame.has_target &&
+        (frame.status == kMuxStatusNew ||
+         (frame.status == kMuxStatusKeep && frame.network == kMuxNetUdp))) {
+        if (frame.host.empty()) return std::nullopt;
+        meta.push_back(frame.network);
+        meta.push_back(static_cast<uint8_t>(frame.port >> 8));
+        meta.push_back(static_cast<uint8_t>(frame.port & 0xFF));
+
+        std::string clean = frame.host;
+        if (clean.size() >= 2 && clean.front() == '[' && clean.back() == ']') {
+            clean = clean.substr(1, clean.size() - 2);
+        }
+        in_addr v4{};
+        in6_addr v6{};
+        if (::inet_pton(AF_INET, clean.c_str(), &v4) == 1) {
+            meta.push_back(kAddrTypeIpv4);
+            const auto* b = reinterpret_cast<const uint8_t*>(&v4);
+            meta.insert(meta.end(), b, b + 4);
+        } else if (::inet_pton(AF_INET6, clean.c_str(), &v6) == 1) {
+            meta.push_back(kAddrTypeIpv6);
+            const auto* b = reinterpret_cast<const uint8_t*>(&v6);
+            meta.insert(meta.end(), b, b + 16);
+        } else {
+            if (clean.size() > 255) return std::nullopt;
+            meta.push_back(kAddrTypeDomain);
+            meta.push_back(static_cast<uint8_t>(clean.size()));
+            meta.insert(meta.end(), clean.begin(), clean.end());
+        }
+        if (frame.status == kMuxStatusNew && frame.network == kMuxNetUdp &&
+            (frame.option & kMuxOptionData) != 0) {
+            // 8 zero bytes = no GlobalID (matches Xray xudp.PacketWriter).
+            meta.insert(meta.end(), 8, 0);
+        }
+    }
+
+    if (meta.size() > 512) return std::nullopt;
+    std::vector<uint8_t> out;
+    out.reserve(2 + meta.size() + 2 + frame.payload.size());
+    out.push_back(static_cast<uint8_t>(meta.size() >> 8));
+    out.push_back(static_cast<uint8_t>(meta.size() & 0xFF));
+    out.insert(out.end(), meta.begin(), meta.end());
+    if ((frame.option & kMuxOptionData) != 0) {
+        out.push_back(static_cast<uint8_t>(frame.payload.size() >> 8));
+        out.push_back(static_cast<uint8_t>(frame.payload.size() & 0xFF));
+        out.insert(out.end(), frame.payload.begin(), frame.payload.end());
+    }
+    return out;
 }
 
 }  // namespace kerlico::vless
