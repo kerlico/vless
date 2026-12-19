@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 using namespace kerlico::vless::vision;
 
