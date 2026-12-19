@@ -172,46 +172,92 @@ std::vector<uint8_t> pad(uint8_t command, const uint8_t* content, size_t length,
 
 void filter_tls(const uint8_t* data, size_t length, TrafficState& state) {
     if (state.packets_to_filter <= 0 || data == nullptr || length == 0) return;
-    state.packets_to_filter -= 1;
-    if (length >= 6) {
-        if (std::memcmp(data, kTlsServerHandshakeStart, 3) == 0 &&
-            data[5] == 0x02) {  // ServerHello
-            int record_total = ((int(data[3]) << 8) | int(data[4])) + 5;
-            state.remaining_server_hello = record_total;
-            state.is_tls12_or_above = true;
-            state.is_tls = true;
-            if (length >= 79 && record_total >= 79) {
-                size_t sid_len = data[43];
-                size_t cipher_at = 43 + 1 + sid_len;
-                if (cipher_at + 2 <= length) {
-                    state.cipher = static_cast<uint16_t>((uint16_t(data[cipher_at]) << 8) |
-                                                         data[cipher_at + 1]);
-                }
+
+    auto inspect_server_hello = [&]() {
+        const auto& buf = state.server_hello_buf;
+        if (state.cipher == 0 && buf.size() >= 46) {
+            size_t sid_len = buf[43];
+            size_t cipher_at = 43 + 1 + sid_len;
+            if (cipher_at + 2 <= buf.size()) {
+                state.cipher = static_cast<uint16_t>((uint16_t(buf[cipher_at]) << 8) |
+                                                     buf[cipher_at + 1]);
             }
-        } else if (std::memcmp(data, kTlsClientHandshakeStart, 2) == 0 &&
-                   data[5] == 0x01) {  // ClientHello
-            state.is_tls = true;
         }
-    }
-    if (state.remaining_server_hello > 0) {
-        size_t end = std::min(static_cast<size_t>(state.remaining_server_hello), length);
-        state.remaining_server_hello -= static_cast<int>(length);
-        for (size_t i = 0; i + sizeof(kTls13SupportedVersions) <= end; ++i) {
-            if (std::memcmp(data + i, kTls13SupportedVersions,
-                            sizeof(kTls13SupportedVersions)) == 0) {
-                // Xray proxy/proxy.go: enable XTLS for all TLS 1.3 suites except
-                // TLS_AES_128_CCM_8_SHA256 (0x1305) which has an 8-byte tag.
-                if (state.cipher != 0x1305) {
-                    state.enable_xtls = true;
+        // Only decide TLS 1.3 once the ServerHello cipher field is in hand
+        // (or the full ServerHello record has arrived).
+        bool cipher_parsed = (buf.size() >= 46 && (44 + size_t(buf[43]) + 2 <= buf.size()));
+        if (cipher_parsed || state.remaining_server_hello <= 0) {
+            for (size_t i = 6; i + sizeof(kTls13SupportedVersions) <= buf.size(); ++i) {
+                if (std::memcmp(buf.data() + i, kTls13SupportedVersions,
+                                sizeof(kTls13SupportedVersions)) == 0) {
+                    // Xray proxy/proxy.go: enable XTLS for all TLS 1.3 suites except
+                    // TLS_AES_128_CCM_8_SHA256 (0x1305) which has an 8-byte tag.
+                    if (state.cipher != 0x1305) {
+                        state.enable_xtls = true;
+                    }
+                    state.packets_to_filter = 0;
+                    state.remaining_server_hello = 0;
+                    state.server_hello_buf.clear();
+                    state.server_hello_buf.shrink_to_fit();
+                    return;
                 }
-                state.packets_to_filter = 0;
-                return;
             }
         }
         if (state.remaining_server_hello <= 0) {
             state.packets_to_filter = 0;
+            state.remaining_server_hello = 0;
+            state.server_hello_buf.clear();
+            state.server_hello_buf.shrink_to_fit();
+        }
+    };
+
+    // Continuing a ServerHello split across multiple chunks.
+    if (state.remaining_server_hello > 0) {
+        size_t take = std::min(static_cast<size_t>(state.remaining_server_hello), length);
+        if (state.server_hello_buf.size() < 16389) {
+            size_t cap_take = std::min(take, 16389 - state.server_hello_buf.size());
+            state.server_hello_buf.insert(state.server_hello_buf.end(), data, data + cap_take);
+        }
+        state.remaining_server_hello -= static_cast<int>(take);
+        inspect_server_hello();
+        return;
+    }
+
+    // Handle < 6B fragments that could be a split TLS record header.
+    const uint8_t* ptr = data;
+    size_t len = length;
+    std::vector<uint8_t> combined;
+    if (!state.header_peek_buf.empty()) {
+        if (state.header_peek_buf.size() + length < 6) {
+            state.header_peek_buf.insert(state.header_peek_buf.end(), data, data + length);
             return;
         }
+        combined = std::move(state.header_peek_buf);
+        state.header_peek_buf.clear();
+        combined.insert(combined.end(), data, data + length);
+        ptr = combined.data();
+        len = combined.size();
+    } else if (length < 6) {
+        if (data[0] == 0x16) {
+            state.header_peek_buf.assign(data, data + length);
+            return;
+        }
+        state.packets_to_filter -= 1;
+        return;
+    }
+
+    state.packets_to_filter -= 1;
+    if (std::memcmp(ptr, kTlsServerHandshakeStart, 3) == 0 && ptr[5] == 0x02) {
+        int record_total = ((int(ptr[3]) << 8) | int(ptr[4])) + 5;
+        state.is_tls12_or_above = true;
+        state.is_tls = true;
+        size_t take = std::min<size_t>(static_cast<size_t>(record_total), len);
+        size_t cap_take = std::min<size_t>(take, 16389);
+        state.server_hello_buf.assign(ptr, ptr + cap_take);
+        state.remaining_server_hello = record_total - static_cast<int>(take);
+        inspect_server_hello();
+    } else if (std::memcmp(ptr, kTlsClientHandshakeStart, 2) == 0 && ptr[5] == 0x01) {
+        state.is_tls = true;
     }
 }
 
@@ -361,8 +407,10 @@ void VisionCodec::pump(bool& switch_outer_read_direct) {
 }
 
 std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length,
-                                             bool& switch_outer_write_direct) {
+                                             bool& switch_outer_write_direct,
+                                             std::vector<uint8_t>* direct_tail) {
     switch_outer_write_direct = false;
+    if (direct_tail != nullptr) direct_tail->clear();
     if (!writer_padding_) {
         return std::vector<uint8_t>(plain, plain + length);
     }
@@ -386,11 +434,8 @@ std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length
     int packets_left = 0;
     {
         std::lock_guard<std::mutex> lock(filter_mutex_);
-        for (size_t idx = 0; idx < num_chunks; ++idx) {
-            if (state_.packets_to_filter <= 0) break;
-            size_t off = idx * kMaxChunkContent;
-            size_t take = std::min(kMaxChunkContent, length - off);
-            filter_tls(plain + off, take, state_);
+        if (state_.packets_to_filter > 0) {
+            filter_tls(plain, length, state_);
         }
         is_tls = state_.is_tls;
         is_tls12 = state_.is_tls12_or_above;
@@ -398,6 +443,104 @@ std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length
         packets_left = state_.packets_to_filter;
     }
 
+    // Helper to seal `plain[0..seal_len]` into <= kMaxChunkContent blocks with
+    // `final_cmd` on the last chunk (`kCommandContinue` on all preceding chunks).
+    auto emit_range = [&](size_t seal_len, uint8_t final_cmd) -> std::vector<uint8_t> {
+        const size_t chunks = (seal_len + kMaxChunkContent - 1) / kMaxChunkContent;
+        std::vector<uint8_t> out;
+        out.reserve(seal_len + chunks * 280 + 16);
+        for (size_t idx = 0; idx < chunks; ++idx) {
+            size_t off = idx * kMaxChunkContent;
+            size_t take = std::min(kMaxChunkContent, seal_len - off);
+            uint8_t cmd = (idx + 1 == chunks) ? final_cmd : kCommandContinue;
+            bool include_uuid = !uuid_written_;
+            uuid_written_ = true;
+            bool long_pad = is_tls && (cmd == kCommandContinue);
+            pad_append(out, cmd, plain + off, take, include_uuid, state_.user_uuid, long_pad);
+        }
+        if (final_cmd != kCommandContinue) {
+            writer_padding_ = false;
+            switch_outer_write_direct = (final_cmd == kCommandDirect);
+            if (seal_len < length) {
+                if (final_cmd == kCommandDirect && direct_tail != nullptr) {
+                    direct_tail->assign(plain + seal_len, plain + length);
+                } else {
+                    out.insert(out.end(), plain + seal_len, plain + length);
+                }
+            }
+        }
+        return out;
+    };
+
+    // Stateful inner TLS record boundary tracking across chunks (fixes back-to-back
+    // 16 KiB TLS 1.3 ApplicationData records split across non-aligned buffers!).
+    if (is_tls && !writer_tls_desynced_) {
+        const bool entered_in_app =
+            writer_in_app_data_ ||
+            (writer_rec_hdr_len_ > 0 && writer_rec_hdr_[0] == 0x17);
+        const bool started_with_app =
+            entered_in_app ||
+            (writer_rec_rem_ == 0 && writer_rec_hdr_len_ == 0 && plain[0] == 0x17);
+
+        size_t pos = 0;
+        size_t last_app_boundary = 0;
+        while (pos < length) {
+            if (writer_rec_rem_ > 0) {
+                size_t take = std::min(writer_rec_rem_, length - pos);
+                writer_rec_rem_ -= take;
+                pos += take;
+                if (writer_rec_rem_ == 0) {
+                    if (writer_in_app_data_ && started_with_app) {
+                        last_app_boundary = pos;
+                    }
+                    writer_in_app_data_ = false;
+                }
+                continue;
+            }
+            while (writer_rec_hdr_len_ < 5 && pos < length) {
+                writer_rec_hdr_[writer_rec_hdr_len_++] = plain[pos++];
+            }
+            if (writer_rec_hdr_len_ < 5) {
+                break;
+            }
+            const uint8_t rtype = writer_rec_hdr_[0];
+            const uint8_t ver_hi = writer_rec_hdr_[1];
+            const uint8_t ver_lo = writer_rec_hdr_[2];
+            const size_t rlen =
+                (size_t(writer_rec_hdr_[3]) << 8) | writer_rec_hdr_[4];
+            writer_rec_hdr_len_ = 0;
+
+            bool valid_rec =
+                (rtype == 0x14 || rtype == 0x15 || rtype == 0x16 || rtype == 0x17) &&
+                ver_hi == 0x03 && (ver_lo >= 0x01 && ver_lo <= 0x03) &&
+                rlen <= 16640;
+            if (!valid_rec) {
+                writer_tls_desynced_ = true;
+                break;
+            }
+            writer_in_app_data_ = (rtype == 0x17 && ver_hi == 0x03 && ver_lo == 0x03);
+            writer_rec_rem_ = rlen;
+            if (writer_rec_rem_ == 0) {
+                if (writer_in_app_data_ && started_with_app) {
+                    last_app_boundary = pos;
+                }
+                writer_in_app_data_ = false;
+            }
+        }
+
+        if (last_app_boundary > 0) {
+            uint8_t term_cmd = enable_xtls ? kCommandDirect : kCommandEnd;
+            return emit_range(last_app_boundary, term_cmd);
+        }
+        if (!writer_tls_desynced_) {
+            if (!is_tls12 && packets_left <= 0) {
+                return emit_range(length, kCommandEnd);
+            }
+            return emit_range(length, kCommandContinue);
+        }
+    }
+
+    // Fallback stateless check (non-TLS or desynced inner stream).
     auto command_for = [&](const uint8_t* buf, size_t len) -> uint8_t {
         bool app = len >= 6 && buf[0] == 0x17 && buf[1] == 0x03 && buf[2] == 0x03 &&
                    is_complete_record(buf, len);
@@ -411,20 +554,17 @@ std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length
     };
 
     uint8_t whole_cmd = command_for(plain, length);
+    if (whole_cmd == kCommandDirect || whole_cmd == kCommandEnd) {
+        return emit_range(length, whole_cmd);
+    }
+
     std::vector<uint8_t> out;
     out.reserve(length + num_chunks * 280 + 16);
-
     for (size_t idx = 0; idx < num_chunks; ++idx) {
         size_t off = idx * kMaxChunkContent;
         size_t take = std::min(kMaxChunkContent, length - off);
         const uint8_t* cdata = plain + off;
-
-        uint8_t cmd = kCommandContinue;
-        if (whole_cmd == kCommandDirect) {
-            cmd = (idx + 1 == num_chunks) ? kCommandDirect : kCommandContinue;
-        } else {
-            cmd = command_for(cdata, take);
-        }
+        uint8_t cmd = command_for(cdata, take);
 
         bool include_uuid = !uuid_written_;
         uuid_written_ = true;
@@ -436,7 +576,11 @@ std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length
             switch_outer_write_direct = (cmd == kCommandDirect);
             size_t rest_off = off + take;
             if (rest_off < length) {
-                out.insert(out.end(), plain + rest_off, plain + length);
+                if (cmd == kCommandDirect && direct_tail != nullptr) {
+                    direct_tail->assign(plain + rest_off, plain + length);
+                } else {
+                    out.insert(out.end(), plain + rest_off, plain + length);
+                }
             }
             break;
         }

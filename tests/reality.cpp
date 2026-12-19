@@ -5,6 +5,7 @@
 
 #include "../reality.hpp"
 #include "../reality_engine.hpp"
+#include "../tls13.hpp"
 
 #include <openssl/curve25519.h>
 #include <openssl/x509.h>
@@ -13,7 +14,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <sys/random.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 
 using namespace kerlico::vless::reality;
 
@@ -23,7 +28,10 @@ std::vector<uint8_t> build_classical_client_hello(
     const std::array<uint8_t, 32>& random,
     const std::vector<uint8_t>& session_id,
     const std::string& server_name,
-    const std::array<uint8_t, 32>& x25519_pub) {
+    const std::array<uint8_t, 32>& x25519_pub,
+    bool include_tls13_ver = true,
+    bool tls12_only_ver = false,
+    bool duplicate_x25519_group = false) {
     // Handshake body: legacy_version(0x0303), random(32), session_id, suites,
     // compression, extensions.
     std::vector<uint8_t> body = {0x03, 0x03};
@@ -51,9 +59,19 @@ std::vector<uint8_t> build_classical_client_hello(
 
     std::vector<uint8_t> entry = {0x00, 0x1d, 0x00, 0x20};
     entry.insert(entry.end(), x25519_pub.begin(), x25519_pub.end());
+    if (duplicate_x25519_group) {
+        entry.insert(entry.end(), {0x00, 0x1d, 0x00, 0x20});
+        entry.insert(entry.end(), x25519_pub.begin(), x25519_pub.end());
+    }
     std::vector<uint8_t> shares = {uint8_t(entry.size() >> 8), uint8_t(entry.size())};
     shares.insert(shares.end(), entry.begin(), entry.end());
     add_ext(51, shares);
+
+    if (include_tls13_ver) {
+        add_ext(0x002b, {0x02, 0x03, 0x04});
+    } else if (tls12_only_ver) {
+        add_ext(0x002b, {0x02, 0x03, 0x03});
+    }
 
     body.push_back(uint8_t(extensions.size() >> 8));
     body.push_back(uint8_t(extensions.size()));
@@ -68,6 +86,174 @@ std::vector<uint8_t> build_classical_client_hello(
                                    uint8_t(message.size())};
     record.insert(record.end(), message.begin(), message.end());
     return record;
+}
+
+bool read_exact_fd(int fd, uint8_t* dst, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = ::recv(fd, dst + got, n - got, 0);
+        if (r <= 0) return false;
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+bool write_all_fd_test(int fd, const uint8_t* src, size_t n) {
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = ::send(fd, src + sent, n - sent, 0);
+        if (w <= 0) return false;
+        sent += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+std::vector<uint8_t> build_mock_dest_flight(const std::vector<uint8_t>& sid) {
+    std::array<uint8_t, 32> dummy_pub{};
+    dummy_pub[0] = 0x55;
+    std::vector<uint8_t> exts = {
+        0x00, 0x2b, 0x00, 0x02, 0x03, 0x04,        // supported_versions: TLS 1.3
+        0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20,  // key_share: X25519 (32B)
+    };
+    exts.insert(exts.end(), dummy_pub.begin(), dummy_pub.end());
+
+    std::vector<uint8_t> sh_body = {0x03, 0x03};
+    sh_body.insert(sh_body.end(), 32, 0x11);  // random
+    sh_body.push_back(static_cast<uint8_t>(sid.size()));
+    sh_body.insert(sh_body.end(), sid.begin(), sid.end());
+    sh_body.insert(sh_body.end(), {0x13, 0x01, 0x00});  // AES_128_GCM_SHA256 + null comp
+    sh_body.push_back(static_cast<uint8_t>(exts.size() >> 8));
+    sh_body.push_back(static_cast<uint8_t>(exts.size()));
+    sh_body.insert(sh_body.end(), exts.begin(), exts.end());
+
+    std::vector<uint8_t> sh_msg = {
+        0x02,
+        static_cast<uint8_t>((sh_body.size() >> 16) & 0xFF),
+        static_cast<uint8_t>((sh_body.size() >> 8) & 0xFF),
+        static_cast<uint8_t>(sh_body.size() & 0xFF),
+    };
+    sh_msg.insert(sh_msg.end(), sh_body.begin(), sh_body.end());
+
+    std::vector<uint8_t> flight;
+    flight.insert(flight.end(),
+                  {0x16, 0x03, 0x03, static_cast<uint8_t>(sh_msg.size() >> 8),
+                   static_cast<uint8_t>(sh_msg.size())});
+    flight.insert(flight.end(), sh_msg.begin(), sh_msg.end());
+    // CCS
+    flight.insert(flight.end(), {0x14, 0x03, 0x03, 0x00, 0x01, 0x01});
+    // Coalesced encrypted handshake record (>512B so SessionEngine detects shape immediately)
+    flight.insert(flight.end(), {0x17, 0x03, 0x03, 0x02, 0x58});
+    flight.insert(flight.end(), 600, 0xAA);
+    return flight;
+}
+
+void verify_bad_finished_alert(const std::array<uint8_t, 32>& server_priv,
+                               const std::array<uint8_t, 32>& server_pub,
+                               const std::array<uint8_t, 8>& short_id,
+                               uint32_t now, bool corrupt_aead) {
+    auto offer = build_client_offer(server_pub, short_id, "www.example.com", {"h2"}, now);
+    assert(offer.has_value());
+    auto parsed = parse_client_hello(offer->record.data(), offer->record.size());
+    assert(parsed.has_value());
+
+    int cli_sp[2], dst_sp[2];
+    assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, cli_sp) == 0);
+    assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, dst_sp) == 0);
+
+    auto dest_flight = build_mock_dest_flight(parsed->session_id);
+    assert(write_all_fd_test(dst_sp[1], dest_flight.data(), dest_flight.size()));
+
+    HandshakeOutcome outcome = HandshakeOutcome::Ok;
+    std::thread srv([&]() {
+        SessionEngine eng(server_priv, *parsed, offer->auth_key);
+        eng.set_alpn({"h2"}, false);
+        std::vector<uint8_t> cap;
+        outcome = eng.run_ex(cli_sp[0], dst_sp[0], cap);
+        ::shutdown(cli_sp[0], SHUT_RDWR);
+    });
+
+    // Read server flight: ServerHello + CCS + 1 coalesced encrypted handshake record.
+    uint8_t hdr[5];
+    assert(read_exact_fd(cli_sp[1], hdr, 5) && hdr[0] == 0x16);
+    size_t sh_len = (size_t(hdr[3]) << 8) | hdr[4];
+    std::vector<uint8_t> sh(sh_len);
+    assert(read_exact_fd(cli_sp[1], sh.data(), sh_len));
+
+    // Extract rewritten server X25519 share (last 32 bytes of our mock ServerHello).
+    assert(sh.size() >= 32);
+    std::array<uint8_t, 32> srv_eph_pub{};
+    std::memcpy(srv_eph_pub.data(), sh.data() + sh.size() - 32, 32);
+
+    // Read CCS
+    uint8_t ccs[6];
+    assert(read_exact_fd(cli_sp[1], ccs, 6) && ccs[0] == 0x14);
+
+    // Read coalesced encrypted handshake record
+    assert(read_exact_fd(cli_sp[1], hdr, 5) && hdr[0] == 0x17);
+    size_t enc_len = (size_t(hdr[3]) << 8) | hdr[4];
+    std::vector<uint8_t> enc_rec(5 + enc_len);
+    std::memcpy(enc_rec.data(), hdr, 5);
+    assert(read_exact_fd(cli_sp[1], enc_rec.data() + 5, enc_len));
+
+    // Derive server & client handshake traffic secrets.
+    auto tls_ss = x25519_shared(offer->x25519_private, srv_eph_pub);
+    assert(tls_ss.has_value());
+    kerlico::vless::tls13::Transcript tr(kerlico::vless::tls13::Hash::Sha256);
+    tr.update(offer->handshake.data(), offer->handshake.size());
+    tr.update(sh.data(), sh.size());
+    auto th_sh = tr.sum();
+    auto ks = kerlico::vless::tls13::KeySchedule::build(
+        kerlico::vless::tls13::Hash::Sha256, tls_ss->data(), tls_ss->size(), th_sh, th_sh);
+
+    // Open server handshake record (seq 0) so `srv_hs_reader` advances to seq 1!
+    kerlico::vless::tls13::RecordCipher srv_hs_reader(
+        kerlico::vless::tls13::CipherSuite::Aes128GcmSha256, ks.server_handshake_traffic);
+    uint8_t hs_ctype = 0;
+    auto hs_plain = srv_hs_reader.open(enc_rec.data(), enc_rec.size(), hs_ctype);
+    assert(hs_plain.has_value() && hs_ctype == 0x16);
+
+    // Send bad client Finished.
+    if (corrupt_aead) {
+        std::vector<uint8_t> bad_rec(5 + 36 + 1 + 16, 0xCC);
+        bad_rec[0] = 0x17;
+        bad_rec[1] = 0x03;
+        bad_rec[2] = 0x03;
+        bad_rec[3] = 0x00;
+        bad_rec[4] = 53;
+        assert(write_all_fd_test(cli_sp[1], bad_rec.data(), bad_rec.size()));
+    } else {
+        kerlico::vless::tls13::RecordCipher cli_hs_writer(
+            kerlico::vless::tls13::CipherSuite::Aes128GcmSha256, ks.client_handshake_traffic);
+        std::vector<uint8_t> bad_fin(36, 0xEE);
+        bad_fin[0] = 0x14;
+        bad_fin[1] = 0x00;
+        bad_fin[2] = 0x00;
+        bad_fin[3] = 0x20;
+        auto sealed_bad_fin = cli_hs_writer.seal(0x16, bad_fin.data(), bad_fin.size());
+        assert(sealed_bad_fin.has_value());
+        assert(write_all_fd_test(cli_sp[1], sealed_bad_fin->data(), sealed_bad_fin->size()));
+    }
+
+    // Server MUST emit a 24-byte encrypted TLS 1.3 Fatal Alert before closing!
+    uint8_t alert_wire[24];
+    assert(read_exact_fd(cli_sp[1], alert_wire, sizeof(alert_wire)));
+    assert(alert_wire[0] == 0x17 && alert_wire[1] == 0x03 && alert_wire[2] == 0x03 &&
+           alert_wire[3] == 0x00 && alert_wire[4] == 0x13);
+
+    uint8_t alert_ctype = 0;
+    auto alert_plain = srv_hs_reader.open(alert_wire, sizeof(alert_wire), alert_ctype);
+    assert(alert_plain.has_value());
+    assert(alert_ctype == 0x15);  // Alert
+    assert(alert_plain->size() == 2);
+    assert((*alert_plain)[0] == 0x02);  // fatal
+    assert((*alert_plain)[1] == (corrupt_aead ? 20 : 51));  // bad_record_mac / decrypt_error
+
+    srv.join();
+    assert(outcome == HandshakeOutcome::Failed);
+    ::close(cli_sp[0]);
+    ::close(cli_sp[1]);
+    ::close(dst_sp[0]);
+    ::close(dst_sp[1]);
 }
 
 }  // namespace
@@ -182,6 +368,56 @@ int main() {
            HelloParseStatus::Invalid);
     assert(try_parse_client_hello(offer->record.data(), offer->record.size() - 10,
                                   probe_out) == HelloParseStatus::NeedMore);
+
+    // P1: Distinct ephemeral X25519 keys in 0x11ec vs 0x001d + strict single share.
+    assert(offer->x25519_private != offer->mlkem768_x25519_private);
+    assert(parsed_offer->alt_x25519_share.empty());
+    assert(parsed_offer->x25519_share == parsed_offer->standalone_x25519_share);
+    std::vector<uint8_t> hybrid_x25519(parsed_offer->mlkem768_share.begin() + 1184,
+                                       parsed_offer->mlkem768_share.end());
+    assert(hybrid_x25519 != parsed_offer->standalone_x25519_share);
+
+    // P1: Randomized RFC 8701 GREASE values across offers (not static 0x0a0a).
+    std::set<uint16_t> seen_grease_ciphers;
+    for (int i = 0; i < 16; ++i) {
+        auto o = build_client_offer(server_pub, auth.short_id, "www.microsoft.com",
+                                    {"h2"}, now);
+        assert(o.has_value());
+        auto po = parse_client_hello(o->record.data(), o->record.size());
+        assert(po.has_value() && !po->cipher_suites.empty());
+        uint16_t g = po->cipher_suites[0];
+        assert((g & 0x0f0fu) == 0x0a0au && ((g >> 8) == (g & 0xFFu)));
+        seen_grease_ciphers.insert(g);
+    }
+    assert(seen_grease_ciphers.size() > 1);
+
+    // P1: Strict server ClientHello validation: reject missing supported_versions,
+    // TLS 1.2-only supported_versions, and duplicate key_share groups.
+    auto no_sv = build_classical_client_hello(random, std::vector<uint8_t>(32, 0),
+                                              "www.example.com", client_pub,
+                                              /*include_tls13_ver=*/false,
+                                              /*tls12_only_ver=*/false);
+    assert(!parse_client_hello(no_sv.data(), no_sv.size()).has_value());
+
+    auto tls12_sv = build_classical_client_hello(random, std::vector<uint8_t>(32, 0),
+                                                 "www.example.com", client_pub,
+                                                 /*include_tls13_ver=*/false,
+                                                 /*tls12_only_ver=*/true);
+    assert(!parse_client_hello(tls12_sv.data(), tls12_sv.size()).has_value());
+
+    auto dup_ks = build_classical_client_hello(random, std::vector<uint8_t>(32, 0),
+                                               "www.example.com", client_pub,
+                                               /*include_tls13_ver=*/true,
+                                               /*tls12_only_ver=*/false,
+                                               /*duplicate_x25519_group=*/true);
+    assert(!parse_client_hello(dup_ks.data(), dup_ks.size()).has_value());
+
+    // P0-5: 24-byte encrypted TLS 1.3 Fatal Alert on bad client Finished record
+    // (both AEAD bad_record_mac=20 and verify_data decrypt_error=51).
+    verify_bad_finished_alert(server_priv, server_pub, auth.short_id, now,
+                              /*corrupt_aead=*/true);
+    verify_bad_finished_alert(server_priv, server_pub, auth.short_id, now,
+                              /*corrupt_aead=*/false);
 
     std::printf("reality auth core tests ok\n");
     return 0;

@@ -2,6 +2,7 @@
 
 #include <openssl/sha.h>
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <array>
 #include <cstdio>
@@ -376,8 +377,16 @@ ParseStatus try_decode_mux_frame(const uint8_t* data, size_t length,
         }
         // NEW UDP frames may append an 8-byte XUDP GlobalID after the address.
         size_t extra = meta_len - at;
-        if (extra != 0 && !(frame.status == kMuxStatusNew &&
-                            frame.network == kMuxNetUdp && extra == 8)) {
+        if (extra == 8 && frame.status == kMuxStatusNew && frame.network == kMuxNetUdp) {
+            std::memcpy(frame.global_id.data(), meta + at, 8);
+            frame.has_global_id = false;
+            for (uint8_t b : frame.global_id) {
+                if (b != 0) {
+                    frame.has_global_id = true;
+                    break;
+                }
+            }
+        } else if (extra != 0) {
             return ParseStatus::Invalid;
         }
         frame.has_target = true;
@@ -436,9 +445,13 @@ std::optional<std::vector<uint8_t>> encode_mux_frame(const MuxFrame& frame) {
             meta.insert(meta.end(), clean.begin(), clean.end());
         }
         if (frame.status == kMuxStatusNew && frame.network == kMuxNetUdp &&
-            (frame.option & kMuxOptionData) != 0) {
-            // 8 zero bytes = no GlobalID (matches Xray xudp.PacketWriter).
-            meta.insert(meta.end(), 8, 0);
+            (frame.has_global_id || (frame.option & kMuxOptionData) != 0)) {
+            if (frame.has_global_id) {
+                meta.insert(meta.end(), frame.global_id.begin(), frame.global_id.end());
+            } else {
+                // 8 zero bytes = no GlobalID (matches Xray xudp.PacketWriter).
+                meta.insert(meta.end(), 8, 0);
+            }
         }
     }
 
@@ -452,6 +465,30 @@ std::optional<std::vector<uint8_t>> encode_mux_frame(const MuxFrame& frame) {
         out.push_back(static_cast<uint8_t>(frame.payload.size() >> 8));
         out.push_back(static_cast<uint8_t>(frame.payload.size() & 0xFF));
         out.insert(out.end(), frame.payload.begin(), frame.payload.end());
+    }
+    return out;
+}
+
+std::optional<std::vector<uint8_t>> encode_mux_tcp_chunks(uint16_t id,
+                                                          const uint8_t* data,
+                                                          size_t length) {
+    std::vector<uint8_t> out;
+    if (length == 0) return out;
+    if (data == nullptr) return std::nullopt;
+    size_t num_frames = (length + kMaxMuxFramePayload - 1) / kMaxMuxFramePayload;
+    out.reserve(length + num_frames * 8);
+    size_t off = 0;
+    while (off < length) {
+        size_t chunk = std::min(kMaxMuxFramePayload, length - off);
+        MuxFrame f;
+        f.id = id;
+        f.status = kMuxStatusKeep;
+        f.option = kMuxOptionData;
+        f.payload.assign(data + off, data + off + chunk);
+        auto enc = encode_mux_frame(f);
+        if (!enc.has_value()) return std::nullopt;
+        out.insert(out.end(), enc->begin(), enc->end());
+        off += chunk;
     }
     return out;
 }

@@ -93,6 +93,7 @@ constexpr uint8_t kMuxOptionError = 0x02;
 
 constexpr uint8_t kMuxNetTcp = 0x01;
 constexpr uint8_t kMuxNetUdp = 0x02;
+constexpr size_t kMaxMuxFramePayload = 0xFFFF;
 
 struct MuxFrame {
     uint16_t id{0};
@@ -102,6 +103,8 @@ struct MuxFrame {
     uint16_t port{0};
     std::string host;
     bool has_target{false};
+    std::array<uint8_t, 8> global_id{};  // XUDP 8-byte FullCone GlobalID
+    bool has_global_id{false};
     std::vector<uint8_t> payload;
 };
 
@@ -109,5 +112,11 @@ ParseStatus try_decode_mux_frame(const uint8_t* data, size_t length,
                                  MuxFrame& out, size_t& consumed);
 
 std::optional<std::vector<uint8_t>> encode_mux_frame(const MuxFrame& frame);
+
+// Encodes an arbitrary-length Mux TCP KEEP+DATA payload by chunking into
+// multiple <= 65535B Mux frames.
+std::optional<std::vector<uint8_t>> encode_mux_tcp_chunks(uint16_t id,
+                                                          const uint8_t* data,
+                                                          size_t length);
 
 }  // namespace kerlico::vless

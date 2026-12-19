@@ -172,7 +172,45 @@ int main() {
            ParseStatus::Ok);
     assert(mf_used == mf_wire->size() && mf_out.id == 0 && mf_out.status == kMuxStatusNew &&
            mf_out.network == kMuxNetUdp && mf_out.host == "100.96.0.13" &&
-           mf_out.port == 59181 && mf_out.payload == mf.payload);
+           mf_out.port == 59181 && mf_out.payload == mf.payload &&
+           !mf_out.has_global_id);
+
+    // P1: XUDP 8-byte GlobalID encode/decode roundtrip.
+    MuxFrame xudp_gid = mf;
+    xudp_gid.has_global_id = true;
+    xudp_gid.global_id = {0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45, 0x67};
+    auto gid_wire = encode_mux_frame(xudp_gid);
+    assert(gid_wire.has_value());
+    MuxFrame gid_out;
+    size_t gid_used = 0;
+    assert(try_decode_mux_frame(gid_wire->data(), gid_wire->size(), gid_out, gid_used) ==
+           ParseStatus::Ok);
+    assert(gid_used == gid_wire->size() && gid_out.has_global_id &&
+           gid_out.global_id == xudp_gid.global_id && gid_out.payload == xudp_gid.payload);
+
+    // P1: Mux TCP write > 65535B chunked into multiple <= 65535B frames.
+    std::vector<uint8_t> big_tcp(150000);
+    for (size_t i = 0; i < big_tcp.size(); ++i) {
+        big_tcp[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFF);
+    }
+    auto chunked = encode_mux_tcp_chunks(7, big_tcp.data(), big_tcp.size());
+    assert(chunked.has_value());
+    std::vector<uint8_t> reassembled;
+    size_t pos = 0;
+    size_t frame_count = 0;
+    while (pos < chunked->size()) {
+        MuxFrame f;
+        size_t u = 0;
+        assert(try_decode_mux_frame(chunked->data() + pos, chunked->size() - pos, f, u) ==
+               ParseStatus::Ok);
+        assert(f.id == 7 && f.status == kMuxStatusKeep && f.option == kMuxOptionData);
+        assert(f.payload.size() <= kMaxMuxFramePayload);
+        reassembled.insert(reassembled.end(), f.payload.begin(), f.payload.end());
+        pos += u;
+        ++frame_count;
+    }
+    assert(frame_count == 3);
+    assert(reassembled == big_tcp);
 
     std::printf("vless encoding tests ok\n");
     return 0;

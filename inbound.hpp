@@ -40,6 +40,7 @@ struct VlessListenOptions {
     std::string network{"tcp"};     // "tcp", "raw", "xhttp", "splithttp"
     std::string xhttp_path{"/"};    // path prefix for xhttp
     std::string xhttp_mode{"auto"}; // "auto", "stream-one", "stream-up", "packet-up"
+    int xhttp_pairing_timeout_ms{30000};  // initial GET/POST pairing timeout (ms)
 };
 
 using VlessServerOptions = VlessListenOptions;

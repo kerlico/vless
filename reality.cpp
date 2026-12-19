@@ -99,15 +99,16 @@ bool walk_hello_body(const uint8_t* body, size_t body_length, ClientHello& out) 
     if (compression_length == 0 || !need(compression_length)) return false;
     at += compression_length;
 
-    if (at == body_length) return true;
+    if (at == body_length) return false;  // TLS 1.3 requires extensions (supported_versions)
     if (!need(2)) return false;
     size_t ext_total = (size_t(body[at]) << 8) | body[at + 1];
     at += 2;
     if (at + ext_total != body_length) return false;
 
     std::vector<uint8_t> first_x25519;
-    std::vector<uint8_t> x25519_after_hybrid;
-    bool seen_hybrid = false;
+    bool has_tls13_version = false;
+    bool seen_supported_versions = false;
+    bool seen_key_share = false;
 
     size_t extensions_end = at + ext_total;
     while (at < extensions_end) {
@@ -146,10 +147,25 @@ bool walk_hello_body(const uint8_t* body, size_t body_length, ClientHello& out) 
                 out.alpn_protocols.emplace_back(reinterpret_cast<const char*>(ext + pos), plen);
                 pos += plen;
             }
+        } else if (type == 0x002b) {  // supported_versions (RFC 8446 §4.2.1)
+            if (seen_supported_versions || ext_length < 3) return false;
+            seen_supported_versions = true;
+            uint8_t versions_len = ext[0];
+            if (versions_len < 2 || (versions_len & 1) != 0 ||
+                size_t(1) + versions_len != ext_length) {
+                return false;
+            }
+            for (size_t pos = 1; pos < ext_length; pos += 2) {
+                if (ext[pos] == 0x03 && ext[pos + 1] == 0x04) {
+                    has_tls13_version = true;
+                }
+            }
         } else if (type == 0x0033) {  // key_share (RFC 8446 §4.2.8)
-            if (ext_length < 2) return false;
+            if (seen_key_share || ext_length < 2) return false;
+            seen_key_share = true;
             size_t shares_len = (size_t(ext[0]) << 8) | ext[1];
             if (2 + shares_len != ext_length) return false;
+            std::vector<uint16_t> seen_groups;
             size_t inner = 2;
             while (inner < ext_length) {
                 if (inner + 4 > ext_length) return false;
@@ -159,19 +175,20 @@ bool walk_hello_body(const uint8_t* body, size_t body_length, ClientHello& out) 
                     static_cast<uint16_t>((uint16_t(ext[inner + 2]) << 8) | ext[inner + 3]);
                 inner += 4;
                 if (inner + key_len > ext_length) return false;
-                if (group == 0x11ec && key_len == 1216) {
+                // RFC 8446 §4.2.8: clients MUST NOT offer multiple KeyShareEntry
+                // values for the same group.
+                if (std::find(seen_groups.begin(), seen_groups.end(), group) !=
+                    seen_groups.end()) {
+                    return false;
+                }
+                seen_groups.push_back(group);
+                if (group == 0x11ec) {
+                    if (key_len != 1216) return false;
                     // X25519MLKEM768: [0..1184] = ML-KEM-768 pub, [1184..1216] = X25519 pub.
-                    if (out.mlkem768_share.empty()) {
-                        out.mlkem768_share.assign(ext + inner, ext + inner + 1216);
-                    }
-                    seen_hybrid = true;
-                } else if (group == 0x001d && key_len == 32) {
-                    if (first_x25519.empty()) {
-                        first_x25519.assign(ext + inner, ext + inner + 32);
-                    }
-                    if (seen_hybrid && x25519_after_hybrid.empty()) {
-                        x25519_after_hybrid.assign(ext + inner, ext + inner + 32);
-                    }
+                    out.mlkem768_share.assign(ext + inner, ext + inner + 1216);
+                } else if (group == 0x001d) {
+                    if (key_len != 32) return false;
+                    first_x25519.assign(ext + inner, ext + inner + 32);
                 }
                 inner += key_len;
             }
@@ -179,29 +196,21 @@ bool walk_hello_body(const uint8_t* body, size_t body_length, ClientHello& out) 
         at += length;
     }
 
-    out.standalone_x25519_share = first_x25519;
+    if (!has_tls13_version) return false;
 
-    // Select primary and fallback X25519 authentication shares:
-    //   1. Xray v26 / Chrome / Firefox ([0x11ec, 0x001d]): xtls/reality uses
-    //      the first 0x001d share following 0x11ec; keep 0x11ec[1184..1216] as
-    //      alt share if distinct.
-    //   2. Modern Chrome 131+ ([0x11ec] alone): use 0x11ec[1184..1216].
-    //   3. Xray v25 / sing-box / mihomo / Safari / iOS ([0x001d] alone): use 0x001d.
-    if (!out.mlkem768_share.empty() && !x25519_after_hybrid.empty()) {
-        out.x25519_share = x25519_after_hybrid;
-        std::vector<uint8_t> hybrid_tail(out.mlkem768_share.begin() + 1184,
-                                         out.mlkem768_share.end());
-        if (hybrid_tail != out.x25519_share) {
-            out.alt_x25519_share = std::move(hybrid_tail);
-        }
+    out.standalone_x25519_share = first_x25519;
+    out.alt_x25519_share.clear();
+
+    // Strict single-preferred-share selection (XTLS/REALITY 8cdf7bf9c7):
+    //   1. If X25519 (0x001d) is offered (alone or alongside 0x11ec), use ONLY
+    //      the 0x001d share for REALITY authentication.
+    //   2. Otherwise, if X25519MLKEM768 (0x11ec) is offered alone, use its
+    //      trailing 32-byte X25519 component ([1184..1216]).
+    if (!first_x25519.empty()) {
+        out.x25519_share = first_x25519;
     } else if (!out.mlkem768_share.empty()) {
         out.x25519_share.assign(out.mlkem768_share.begin() + 1184,
                                 out.mlkem768_share.end());
-        if (!first_x25519.empty() && first_x25519 != out.x25519_share) {
-            out.alt_x25519_share = first_x25519;
-        }
-    } else if (!first_x25519.empty()) {
-        out.x25519_share = first_x25519;
     }
 
     return true;
@@ -427,6 +436,11 @@ std::optional<ClientHelloOffer> build_client_offer(
     std::array<uint8_t, 32> x25519_pub{};
     X25519_keypair(x25519_pub.data(), offer.x25519_private.data());
 
+    // Independent ephemeral X25519 keypair for the 0x11ec hybrid share so
+    // 0x11ec[1184..1216] never duplicates the 0x001d public key on the wire.
+    std::array<uint8_t, 32> hybrid_x25519_pub{};
+    X25519_keypair(hybrid_x25519_pub.data(), offer.mlkem768_x25519_private.data());
+
     uint8_t mlkem_pub[MLKEM768_PUBLIC_KEY_BYTES];
     MLKEM768_private_key mlkem_priv;
     MLKEM768_generate_key(mlkem_pub, offer.mlkem768_seed.data(), &mlkem_priv);
@@ -438,6 +452,22 @@ std::optional<ClientHelloOffer> build_client_offer(
     if (::getentropy(random.data(), random.size()) != 0) return std::nullopt;
     offer.auth_key = derive_auth_key(*shared, random.data());
 
+    // Randomize RFC 8701 GREASE values (0x?a?a) per connection.
+    uint8_t grease_rng[5]{};
+    if (::getentropy(grease_rng, sizeof(grease_rng)) != 0) return std::nullopt;
+    auto make_grease = [](uint8_t r) -> uint16_t {
+        uint8_t hi = static_cast<uint8_t>((r & 0xF0u) | 0x0Au);
+        return static_cast<uint16_t>((uint16_t(hi) << 8) | hi);
+    };
+    const uint16_t grease_cipher = make_grease(grease_rng[0]);
+    const uint16_t grease_ext1 = make_grease(grease_rng[1]);
+    uint16_t grease_ext2 = make_grease(grease_rng[2]);
+    if (grease_ext2 == grease_ext1) {
+        grease_ext2 = make_grease(static_cast<uint8_t>(grease_rng[2] + 0x10u));
+    }
+    const uint16_t grease_group = make_grease(grease_rng[3]);
+    const uint16_t grease_version = make_grease(grease_rng[4]);
+
     std::vector<uint8_t>& hs = offer.handshake;
     hs.reserve(1600);
     // Handshake header placeholder (0x01 + u24 len) + legacy_version (0x0303)
@@ -446,9 +476,9 @@ std::optional<ClientHelloOffer> build_client_offer(
     hs.push_back(32);
     hs.insert(hs.end(), 32, 0);  // zeroed session_id placeholder at [39..71]
 
-    // Modern Chrome cipher suites list
+    // Modern Chrome cipher suites list with randomized RFC 8701 GREASE
     const uint16_t kSuites[] = {
-        0x0a0a, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030,
+        grease_cipher, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030,
         0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
     };
     uint16_t suites_bytes = static_cast<uint16_t>(sizeof(kSuites));
@@ -465,7 +495,7 @@ std::optional<ClientHelloOffer> build_client_offer(
     std::vector<uint8_t> exts;
     exts.reserve(1400);
     const uint8_t kZeroByte[] = {0x00};
-    push_ext(exts, 0x0a0a, kZeroByte, 1);
+    push_ext(exts, grease_ext1, nullptr, 0);
 
     if (!server_name.empty() && !is_ip_literal(server_name)) {
         std::vector<uint8_t> sni;
@@ -482,8 +512,10 @@ std::optional<ClientHelloOffer> build_client_offer(
     push_ext(exts, 0x0017, nullptr, 0);  // extended_master_secret
     push_ext(exts, 0xff01, kZeroByte, 1);  // renegotiation_info
 
-    const uint8_t kGroups[] = {0x00, 0x0a, 0x0a, 0x0a, 0x11, 0xec,
-                               0x00, 0x1d, 0x00, 0x17, 0x00, 0x18};
+    const uint8_t kGroups[] = {0x00, 0x0a,
+                               static_cast<uint8_t>(grease_group >> 8),
+                               static_cast<uint8_t>(grease_group & 0xFF),
+                               0x11, 0xec, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18};
     push_ext(exts, 0x000a, kGroups, sizeof(kGroups));
 
     const uint8_t kEcFormats[] = {0x01, 0x00};
@@ -512,22 +544,24 @@ std::optional<ClientHelloOffer> build_client_offer(
     push_ext(exts, 0x000d, kSigAlgs, sizeof(kSigAlgs));
     push_ext(exts, 0x0012, nullptr, 0);  // SCT
 
-    // key_share: GREASE(0x0a0a, 1B) + X25519MLKEM768(0x11ec, 1216B) + X25519(0x001d, 32B)
+    // key_share: GREASE(grease_group, 1B) + X25519MLKEM768(0x11ec, 1216B) + X25519(0x001d, 32B)
     {
         std::vector<uint8_t> shares;
         shares.reserve(2 + 5 + 4 + 1216 + 4 + 32);
         shares.push_back(0);
         shares.push_back(0);
-        // GREASE share
-        shares.insert(shares.end(), {0x0a, 0x0a, 0x00, 0x01, 0x00});
-        // 0x11ec hybrid share (1184B ML-KEM-768 + 32B X25519)
+        // GREASE share matching supported_groups GREASE entry
+        shares.insert(shares.end(),
+                      {static_cast<uint8_t>(grease_group >> 8),
+                       static_cast<uint8_t>(grease_group & 0xFF), 0x00, 0x01, 0x00});
+        // 0x11ec hybrid share (1184B ML-KEM-768 + independent 32B X25519)
         uint16_t hlen = 1216;
         shares.insert(shares.end(),
                       {0x11, 0xec, static_cast<uint8_t>(hlen >> 8),
                        static_cast<uint8_t>(hlen)});
         shares.insert(shares.end(), mlkem_pub, mlkem_pub + MLKEM768_PUBLIC_KEY_BYTES);
-        shares.insert(shares.end(), x25519_pub.begin(), x25519_pub.end());
-        // 0x001d classical X25519 share (32B)
+        shares.insert(shares.end(), hybrid_x25519_pub.begin(), hybrid_x25519_pub.end());
+        // 0x001d classical X25519 share (32B, used for REALITY auth)
         shares.insert(shares.end(), {0x00, 0x1d, 0x00, 0x20});
         shares.insert(shares.end(), x25519_pub.begin(), x25519_pub.end());
 
@@ -540,10 +574,13 @@ std::optional<ClientHelloOffer> build_client_offer(
     const uint8_t kPskModes[] = {0x01, 0x01};
     push_ext(exts, 0x002d, kPskModes, sizeof(kPskModes));
 
-    const uint8_t kSupVers[] = {0x06, 0x0a, 0x0a, 0x03, 0x04, 0x03, 0x03};
+    const uint8_t kSupVers[] = {0x06,
+                                static_cast<uint8_t>(grease_version >> 8),
+                                static_cast<uint8_t>(grease_version & 0xFF),
+                                0x03, 0x04, 0x03, 0x03};
     push_ext(exts, 0x002b, kSupVers, sizeof(kSupVers));
 
-    push_ext(exts, 0x1a1a, kZeroByte, 1);
+    push_ext(exts, grease_ext2, kZeroByte, 1);
 
     size_t projected_rec_len = 5 + hs.size() + 2 + exts.size();
     if (projected_rec_len < 512) {

@@ -20,6 +20,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <tuple>
 #include <unistd.h>
 
 namespace kerlico {
@@ -32,10 +33,16 @@ namespace xhttp = ::kerlico::vless::xhttp;
 namespace {
 
 constexpr uint32_t kMaxTimeDiffSec = 60 * 60;  // REALITY default window (seconds)
-constexpr int kInitialReadTimeoutMs = 12000;
+constexpr int kInitialReadTimeoutMs = 5000;
+constexpr int kInitialInterChunkTimeoutMs = 2000;
 constexpr int kDialTimeoutMs = 10000;
-constexpr int kFallbackIdleMs = 300000;
-constexpr size_t kMaxBufferedPackets = 64;
+constexpr int kProbeTimeoutMs = 3000;
+constexpr int kFallbackIdleMs = 60000;
+constexpr int kFallbackHalfCloseGraceMs = 5000;
+constexpr size_t kMaxBufferedPackets = 30;
+constexpr size_t kMaxPacketUpPostBytes = 1024 * 1024;              // 1 MiB single POST cap (413)
+constexpr size_t kMaxPendingUnauthSessions = 256;
+constexpr size_t kMaxTotalUnauthBufferedBytes = 16 * 1024 * 1024;  // 16 MiB pre-auth cap
 
 int send_flags() {
 #ifdef MSG_NOSIGNAL
@@ -140,7 +147,8 @@ int connect_with_timeout(int family, const sockaddr* addr, socklen_t addr_len,
 }
 
 int dial_tcp_endpoint(const std::string& raw_host, uint16_t port,
-                      const std::shared_ptr<DnsResolver>& resolver) {
+                      const std::shared_ptr<DnsResolver>& resolver,
+                      int timeout_ms = kDialTimeoutMs) {
     if (port == 0 || raw_host.empty()) return -1;
     std::string host = strip_brackets(raw_host);
 
@@ -152,7 +160,7 @@ int dial_tcp_endpoint(const std::string& raw_host, uint16_t port,
             sin.sin_port = htons(port);
             sin.sin_addr = a4;
             return connect_with_timeout(AF_INET, reinterpret_cast<const sockaddr*>(&sin),
-                                        sizeof(sin), kDialTimeoutMs);
+                                        sizeof(sin), timeout_ms);
         }
         in6_addr a6{};
         if (::inet_pton(AF_INET6, ip.c_str(), &a6) == 1) {
@@ -161,7 +169,7 @@ int dial_tcp_endpoint(const std::string& raw_host, uint16_t port,
             sin6.sin6_port = htons(port);
             sin6.sin6_addr = a6;
             return connect_with_timeout(AF_INET6, reinterpret_cast<const sockaddr*>(&sin6),
-                                        sizeof(sin6), kDialTimeoutMs);
+                                        sizeof(sin6), timeout_ms);
         }
         return -1;
     };
@@ -344,6 +352,76 @@ public:
         }
     }
 
+    int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) override {
+        if (capacity == 0) return 0;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
+        for (;;) {
+            if (use_vision_ && vision_.has_plain()) {
+                size_t take = vision_.pop_plain(buffer, capacity);
+                refresh_has_pending();
+                return static_cast<int64_t>(take);
+            }
+            if (raw_pending_pos_ < raw_pending_.size()) {
+                size_t take = pop_raw_pending(buffer, capacity);
+                refresh_has_pending();
+                return static_cast<int64_t>(take);
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return -1;
+            int rem_ms = std::max(
+                1, static_cast<int>(
+                       std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                           .count()));
+
+            if (outer_read_direct_.load(std::memory_order_acquire)) {
+                pollfd pfd{fd_, POLLIN, 0};
+                int pr = ::poll(&pfd, 1, rem_ms);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    return 0;
+                }
+                if (pr == 0) return -1;
+                ssize_t n = ::recv(fd_, buffer, capacity, 0);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    return 0;
+                }
+                return static_cast<int64_t>(n);
+            }
+
+            int rc = engine_->read_client_into_timeout(fd_, read_record_scratch_, rem_ms);
+            if (rc == -1) return -1;
+            if (rc == 0) return 0;
+
+            if (!use_vision_) {
+                size_t take = std::min(capacity, read_record_scratch_.size());
+                std::memcpy(buffer, read_record_scratch_.data(), take);
+                if (read_record_scratch_.size() > take) {
+                    append_raw_pending(read_record_scratch_.data() + take,
+                                       read_record_scratch_.size() - take);
+                }
+                refresh_has_pending();
+                return static_cast<int64_t>(take);
+            }
+
+            bool switch_read = false;
+            vision_.push_wire(read_record_scratch_.data(), read_record_scratch_.size(),
+                              switch_read);
+            if (switch_read) {
+                auto unread = engine_->drain_unread_wire();
+                append_raw_pending(unread.data(), unread.size());
+                read_record_scratch_.clear();
+                read_record_scratch_.shrink_to_fit();
+                refresh_has_pending();
+                outer_read_direct_.store(true, std::memory_order_release);
+            } else {
+                refresh_has_pending();
+            }
+        }
+    }
+
     size_t write(const uint8_t* data, size_t length) override {
         if (length == 0) return 0;
         std::lock_guard<std::mutex> lock(write_mutex_);
@@ -358,9 +436,10 @@ public:
         }
 
         bool switch_write = false;
+        std::vector<uint8_t> direct_tail;
         std::vector<uint8_t> framed;
         if (use_vision_) {
-            framed = vision_.seal_write(data, length, switch_write);
+            framed = vision_.seal_write(data, length, switch_write, &direct_tail);
         } else {
             framed.reserve(2 + length);
         }
@@ -384,6 +463,10 @@ public:
         }
         if (switch_write) {
             outer_write_direct_.store(true, std::memory_order_release);
+            if (!direct_tail.empty() &&
+                !write_all_fd(fd_, direct_tail.data(), direct_tail.size())) {
+                return 0;
+            }
         }
         return length;
     }
@@ -467,17 +550,53 @@ private:
 // and XHTTP TCP streams (coalescing the 2-byte VLESS response on first write).
 
 using ReadChunkFn = std::function<bool(std::vector<uint8_t>& out)>;
+using ReadChunkTimeoutFn = std::function<int(std::vector<uint8_t>& out, int timeout_ms)>;
 using WriteBytesFn = std::function<bool(const uint8_t* data, size_t len)>;
 
 class VlessServerGenericStream : public InboundStream {
 public:
     VlessServerGenericStream(ReadChunkFn reader, WriteBytesFn writer, bool is_udp,
-                             const uint8_t* initial_data, size_t initial_len)
+                             const uint8_t* initial_data, size_t initial_len,
+                             ReadChunkTimeoutFn reader_timeout = {})
         : reader_(std::move(reader)),
+          reader_timeout_(std::move(reader_timeout)),
           writer_(std::move(writer)),
           is_udp_(is_udp) {
         if (initial_data != nullptr && initial_len > 0) {
             pending_.append(initial_data, initial_len);
+        }
+    }
+
+    int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) override {
+        if (is_udp_) return -2;
+        if (capacity == 0) return 0;
+        if (!pending_.empty()) {
+            return static_cast<int64_t>(pending_.pop(buffer, capacity));
+        }
+        if (!reader_timeout_) return -2;
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
+        for (;;) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return -1;
+            int rem_ms = std::max(
+                1, static_cast<int>(
+                       std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                           .count()));
+            chunk_scratch_.clear();
+            int rc = reader_timeout_(chunk_scratch_, rem_ms);
+            if (rc == -1) return -1;
+            if (rc == 0) return 0;
+            if (!chunk_scratch_.empty()) {
+                size_t take = std::min(capacity, chunk_scratch_.size());
+                std::memcpy(buffer, chunk_scratch_.data(), take);
+                if (chunk_scratch_.size() > take) {
+                    pending_.append(chunk_scratch_.data() + take,
+                                    chunk_scratch_.size() - take);
+                }
+                return static_cast<int64_t>(take);
+            }
         }
     }
 
@@ -568,6 +687,7 @@ public:
 
 private:
     ReadChunkFn reader_;
+    ReadChunkTimeoutFn reader_timeout_;
     WriteBytesFn writer_;
     bool is_udp_{false};
     ContiguousByteBuffer pending_;
@@ -584,34 +704,41 @@ public:
     using SendFn = std::function<bool(const uint8_t* data, size_t len)>;
     using EndFn = std::function<void()>;
 
-    MuxSubStream(bool is_udp, SendFn send_fn, EndFn end_fn = {})
-        : is_udp_(is_udp), send_fn_(std::move(send_fn)), end_fn_(std::move(end_fn)) {}
+    static constexpr size_t kDefaultMaxQueueBytes = 2u << 20;
+    static constexpr int kDefaultPushTimeoutMs = 5000;
+
+    MuxSubStream(bool is_udp, SendFn send_fn, EndFn end_fn = {},
+                 size_t max_queue_bytes = kDefaultMaxQueueBytes,
+                 int push_timeout_ms = kDefaultPushTimeoutMs)
+        : is_udp_(is_udp),
+          send_fn_(std::move(send_fn)),
+          end_fn_(std::move(end_fn)),
+          max_queue_bytes_(max_queue_bytes),
+          push_timeout_ms_(push_timeout_ms) {}
+
+    int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) override {
+        if (capacity == 0) return 0;
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!cv_.wait_for(lock, std::chrono::milliseconds(std::max(0, timeout_ms)), [&] {
+                return !queue_.empty() || remote_closed_ || local_closed_;
+            })) {
+            return -1;
+        }
+        if (local_closed_ || queue_.empty()) return 0;
+        size_t n = pop_locked(buffer, capacity);
+        lock.unlock();
+        space_cv_.notify_one();
+        return static_cast<int64_t>(n);
+    }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         if (capacity == 0) return 0;
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [&] { return !queue_.empty() || remote_closed_ || local_closed_; });
         if (local_closed_ || queue_.empty()) return 0;
-
-        if (is_udp_) {
-            auto pkt = std::move(queue_.front());
-            queue_.pop_front();
-            queued_bytes_ -= pkt.size();
-            size_t n = std::min(capacity, pkt.size());
-            if (n > 0) std::memcpy(buffer, pkt.data(), n);
-            return n;
-        }
-
-        auto& front = queue_.front();
-        size_t avail = front.size() - front_off_;
-        size_t n = std::min(capacity, avail);
-        std::memcpy(buffer, front.data() + front_off_, n);
-        front_off_ += n;
-        queued_bytes_ -= n;
-        if (front_off_ == front.size()) {
-            queue_.pop_front();
-            front_off_ = 0;
-        }
+        size_t n = pop_locked(buffer, capacity);
+        lock.unlock();
+        space_cv_.notify_one();
         return n;
     }
 
@@ -635,15 +762,48 @@ public:
         }
     }
 
-    void push(const uint8_t* data, size_t len) {
-        if (len == 0) return;
+    // Returns false if the substream is closed (or overflowed under TCP backpressure
+    // and was terminated cleanly so middle-of-stream TCP bytes are NEVER dropped).
+    bool push(const uint8_t* data, size_t len) {
+        if (len == 0) return true;
+        bool overflow_abort = false;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (remote_closed_ || local_closed_ || queued_bytes_ + len > (2u << 20)) return;
-            queue_.emplace_back(data, data + len);
-            queued_bytes_ += len;
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (remote_closed_ || local_closed_) return false;
+            if (is_udp_) {
+                if (queued_bytes_ + len > max_queue_bytes_) {
+                    return true;  // lossy UDP drop never stalls the Mux carrier
+                }
+            } else if (queued_bytes_ + len > max_queue_bytes_ && !queue_.empty()) {
+                space_cv_.wait_for(
+                    lock, std::chrono::milliseconds(push_timeout_ms_), [&] {
+                        return remote_closed_ || local_closed_ ||
+                               queued_bytes_ + len <= max_queue_bytes_ || queue_.empty();
+                    });
+                if (remote_closed_ || local_closed_) return false;
+                if (queued_bytes_ + len > max_queue_bytes_ && !queue_.empty()) {
+                    // Never silently drop TCP bytes: cleanly abort the wedged substream.
+                    remote_closed_ = true;
+                    local_closed_ = true;
+                    queue_.clear();
+                    front_off_ = 0;
+                    queued_bytes_ = 0;
+                    overflow_abort = true;
+                }
+            }
+            if (!overflow_abort) {
+                queue_.emplace_back(data, data + len);
+                queued_bytes_ += len;
+            }
+        }
+        if (overflow_abort) {
+            cv_.notify_all();
+            space_cv_.notify_all();
+            notify_end_once();
+            return false;
         }
         cv_.notify_one();
+        return true;
     }
 
     void close_from_peer() {
@@ -653,6 +813,7 @@ public:
             end_sent_ = true;
         }
         cv_.notify_all();
+        space_cv_.notify_all();
     }
 
     void close_locally() {
@@ -664,10 +825,34 @@ public:
             queued_bytes_ = 0;
         }
         cv_.notify_all();
+        space_cv_.notify_all();
         notify_end_once();
     }
 
 private:
+    size_t pop_locked(uint8_t* buffer, size_t capacity) {
+        if (is_udp_) {
+            auto pkt = std::move(queue_.front());
+            queue_.pop_front();
+            queued_bytes_ -= pkt.size();
+            size_t n = std::min(capacity, pkt.size());
+            if (n > 0) std::memcpy(buffer, pkt.data(), n);
+            return n;
+        }
+
+        auto& front = queue_.front();
+        size_t avail = front.size() - front_off_;
+        size_t n = std::min(capacity, avail);
+        std::memcpy(buffer, front.data() + front_off_, n);
+        front_off_ += n;
+        queued_bytes_ -= n;
+        if (front_off_ == front.size()) {
+            queue_.pop_front();
+            front_off_ = 0;
+        }
+        return n;
+    }
+
     void notify_end_once() {
         bool do_end = false;
         {
@@ -683,8 +868,11 @@ private:
     bool is_udp_{false};
     SendFn send_fn_;
     EndFn end_fn_;
+    size_t max_queue_bytes_{kDefaultMaxQueueBytes};
+    int push_timeout_ms_{kDefaultPushTimeoutMs};
     std::mutex mutex_;
     std::condition_variable cv_;
+    std::condition_variable space_cv_;
     std::deque<std::vector<uint8_t>> queue_;
     size_t front_off_{0};
     size_t queued_bytes_{0};
@@ -696,12 +884,29 @@ private:
 // ======================================= XHTTP Split Session Lane ==========
 
 struct XhttpSessionLane {
+    explicit XhttpSessionLane(std::shared_ptr<std::atomic<size_t>> budget = nullptr,
+                              int pairing_timeout_ms = 30000)
+        : pairing_timeout(std::chrono::milliseconds(std::max(1, pairing_timeout_ms))),
+          unauth_budget(std::move(budget)) {}
+
+    ~XhttpSessionLane() {
+        std::lock_guard<std::mutex> lock(mutex);
+        release_unauth_budget_locked();
+    }
+
     mutable std::mutex mutex;
     std::condition_variable cv;
 
     std::chrono::steady_clock::time_point created_at{std::chrono::steady_clock::now()};
+    std::chrono::steady_clock::time_point last_activity{std::chrono::steady_clock::now()};
+    std::chrono::milliseconds pairing_timeout{std::chrono::seconds(30)};
     bool download_claimed{false};
+    bool paired{false};
     bool closed{false};
+
+    // Global pre-auth byte budget tracking for buffered packet-up POST chunks.
+    std::shared_ptr<std::atomic<size_t>> unauth_budget;
+    size_t unauth_accounted_bytes{0};
 
     // Downlink (`GET /<path>/<session>`)
     std::shared_ptr<xhttp::H2Stream> down_stream;
@@ -712,10 +917,39 @@ struct XhttpSessionLane {
     uint64_t next_seq{0};
     std::map<uint64_t, std::vector<uint8_t>> packets;
 
+    void release_unauth_budget_locked() {
+        if (unauth_budget && unauth_accounted_bytes > 0) {
+            unauth_budget->fetch_sub(unauth_accounted_bytes, std::memory_order_relaxed);
+            unauth_accounted_bytes = 0;
+        }
+    }
+
+    bool reserve_unauth_bytes_locked(size_t n) {
+        if (!unauth_budget || n == 0) return true;
+        size_t cur = unauth_budget->load(std::memory_order_relaxed);
+        for (;;) {
+            if (cur + n > kMaxTotalUnauthBufferedBytes) return false;
+            if (unauth_budget->compare_exchange_weak(
+                    cur, cur + n, std::memory_order_relaxed)) {
+                unauth_accounted_bytes += n;
+                return true;
+            }
+        }
+    }
+
+    void release_unauth_bytes_locked(size_t n) {
+        if (!unauth_budget || n == 0 || unauth_accounted_bytes == 0) return;
+        size_t dec = std::min(n, unauth_accounted_bytes);
+        unauth_accounted_bytes -= dec;
+        unauth_budget->fetch_sub(dec, std::memory_order_relaxed);
+    }
+
     bool attach_stream_up(std::shared_ptr<xhttp::H2Stream> s) {
         std::lock_guard<std::mutex> lock(mutex);
         if (closed || up_stream != nullptr || packet_mode) return false;
         up_stream = std::move(s);
+        paired = true;
+        last_activity = std::chrono::steady_clock::now();
         cv.notify_all();
         return true;
     }
@@ -727,22 +961,39 @@ struct XhttpSessionLane {
         if (seq < next_seq || packets.count(seq) > 0) {
             return true;
         }
-        if (seq != next_seq && packets.size() >= kMaxBufferedPackets) {
+        if (packets.size() >= kMaxBufferedPackets) {
             return false;
         }
+        if (!download_claimed) {
+            if (!reserve_unauth_bytes_locked(payload.size())) {
+                return false;
+            }
+        }
+        if (seq == 0) {
+            paired = true;
+        }
+        last_activity = std::chrono::steady_clock::now();
         packets.emplace(seq, std::move(payload));
         cv.notify_all();
         return true;
     }
 
-    bool read_uplink_chunk(std::vector<uint8_t>& out) {
+    // Returns 1 on data, 0 on EOF/closed/pairing-timeout, -1 on sniff timeout.
+    int read_uplink_chunk_timeout(std::vector<uint8_t>& out, int timeout_ms) {
         out.clear();
+        const bool has_sniff_timeout = (timeout_ms >= 0);
+        const auto sniff_deadline =
+            has_sniff_timeout
+                ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms))
+                : std::chrono::steady_clock::time_point{};
+
         std::shared_ptr<xhttp::H2Stream> stream_reader;
         {
             std::unique_lock<std::mutex> lock(mutex);
             for (;;) {
-                if (closed) return false;
+                if (closed) return 0;
                 if (up_stream != nullptr) {
+                    paired = true;
                     stream_reader = up_stream;
                     break;
                 }
@@ -750,15 +1001,30 @@ struct XhttpSessionLane {
                 if (it != packets.end()) {
                     out = std::move(it->second);
                     packets.erase(it);
+                    release_unauth_bytes_locked(out.size());
                     next_seq += 1;
-                    if (!out.empty()) return true;
+                    paired = true;
+                    last_activity = std::chrono::steady_clock::now();
+                    if (!out.empty()) return 1;
                     continue;
                 }
-                if (!cv.wait_for(lock, std::chrono::seconds(30), [&]() {
-                        return closed || up_stream != nullptr ||
-                               packets.count(next_seq) > 0;
-                    })) {
-                    return false;
+                auto ready = [&]() {
+                    return closed || up_stream != nullptr ||
+                           packets.count(next_seq) > 0;
+                };
+                if (has_sniff_timeout) {
+                    if (!cv.wait_until(lock, sniff_deadline, ready)) {
+                        return -1;
+                    }
+                } else if (!paired) {
+                    // Apply pairing timeout ONLY while waiting for initial GET/POST pairing!
+                    if (!cv.wait_for(lock, pairing_timeout, ready)) {
+                        return 0;
+                    }
+                } else {
+                    // Once paired, wait indefinitely (just like Xray hub.go:368) so
+                    // active downloads / SSH / idle UDP sessions never abort at 30s!
+                    cv.wait(lock, ready);
                 }
             }
         }
@@ -766,15 +1032,43 @@ struct XhttpSessionLane {
         if (stream_reader != nullptr) {
             out.resize(32768);
             bool failed = false;
-            size_t n = stream_reader->read_body(out.data(), out.size(), failed);
-            if (failed || n == 0) {
-                out.clear();
-                return false;
+            int64_t n = 0;
+            if (has_sniff_timeout) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= sniff_deadline) {
+                    out.clear();
+                    return -1;
+                }
+                int rem_ms = std::max(
+                    1, static_cast<int>(
+                           std::chrono::duration_cast<std::chrono::milliseconds>(
+                               sniff_deadline - now)
+                               .count()));
+                n = stream_reader->read_body_timeout(out.data(), out.size(), rem_ms, failed);
+                if (n == -1) {
+                    out.clear();
+                    return -1;
+                }
+            } else {
+                n = static_cast<int64_t>(
+                    stream_reader->read_body(out.data(), out.size(), failed));
             }
-            out.resize(n);
-            return true;
+            if (failed || n <= 0) {
+                out.clear();
+                return 0;
+            }
+            out.resize(static_cast<size_t>(n));
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                last_activity = std::chrono::steady_clock::now();
+            }
+            return 1;
         }
-        return false;
+        return 0;
+    }
+
+    bool read_uplink_chunk(std::vector<uint8_t>& out) {
+        return read_uplink_chunk_timeout(out, -1) == 1;
     }
 
     bool write_downlink(const uint8_t* data, size_t len) {
@@ -782,6 +1076,7 @@ struct XhttpSessionLane {
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (closed || !down_stream) return false;
+            last_activity = std::chrono::steady_clock::now();
             ds = down_stream;
         }
         return ds->write_body(data, len, /*end_stream=*/false);
@@ -793,6 +1088,8 @@ struct XhttpSessionLane {
             std::lock_guard<std::mutex> lock(mutex);
             if (closed) return;
             closed = true;
+            packets.clear();
+            release_unauth_budget_locked();
             ds = down_stream;
         }
         cv.notify_all();
@@ -807,13 +1104,46 @@ struct XhttpSessionLane {
     }
 };
 
+struct TargetProbeCache {
+    std::mutex mutex;
+    reality::TargetPostHsProfile profile;
+    std::atomic<bool> stop{false};
+    int active_probe_fd{-1};
+};
+
+struct FullConeUdpLeg {
+    struct Sink {
+        uint64_t token{0};
+        std::function<bool(const uint8_t*, size_t)> send;
+    };
+    std::mutex sink_mutex;
+    std::vector<Sink> sinks;  // back() is the active reply sink
+    std::shared_ptr<MuxSubStream> sub;
+};
+
+struct FullConeKey {
+    std::string email;
+    std::array<uint8_t, 8> global_id{};
+    std::string host;
+    uint16_t port{0};
+
+    bool operator<(const FullConeKey& o) const {
+        return std::tie(email, global_id, host, port) <
+               std::tie(o.email, o.global_id, o.host, o.port);
+    }
+};
+
 }  // namespace
 
 // ======================================================= VlessInbound::Impl ==
 
 struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
     Impl(std::string tag_, Outbound& outbound_, Stats& stats_)
-        : tag(std::move(tag_)), outbound(outbound_), stats(stats_) {}
+        : tag(std::move(tag_)),
+          outbound(outbound_),
+          stats(stats_),
+          probe_cache(std::make_shared<TargetProbeCache>()),
+          xhttp_unauth_bytes(std::make_shared<std::atomic<size_t>>(0)) {}
 
     std::string tag;
     Outbound& outbound;
@@ -841,9 +1171,18 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
     VlessListenOptions options;
     bool is_xhttp{false};
 
+    // Cached startup post-handshake profile (CCS + NewSessionTicket lengths).
+    std::shared_ptr<TargetProbeCache> probe_cache;
+
     // Shared XHTTP split-session table across connections (`session_uuid` -> lane).
     std::mutex sessions_mutex;
     std::map<std::string, std::shared_ptr<XhttpSessionLane>> xhttp_sessions;
+    std::shared_ptr<std::atomic<size_t>> xhttp_unauth_bytes;
+
+    // Shared XUDP FullCone UDP legs keyed by (user, GlobalID, dst_host, dst_port).
+    std::mutex fullcone_mutex;
+    std::map<FullConeKey, std::shared_ptr<FullConeUdpLeg>> fullcone_legs;
+    std::atomic<uint64_t> next_fullcone_token{1};
 
     void register_fd(int fd) {
         std::lock_guard<std::mutex> lock(active_fds_mutex);
@@ -863,7 +1202,7 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
     }
 
     bool lookup_account(const vl::Request& req, std::string& out_email,
-                        bool& out_use_vision) {
+                        bool& out_use_vision, bool& out_allow_mux_tcp) {
         std::lock_guard<std::mutex> lock(users_mutex);
         auto it = accounts.find(vl::auth_uuid_key(req.user_id));
         if (it == accounts.end()) return false;
@@ -878,6 +1217,7 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             if (!req.flow.empty() || acc_vision) return false;
             out_email = acc.email;
             out_use_vision = false;
+            out_allow_mux_tcp = true;
             return true;
         }
 
@@ -888,6 +1228,24 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             if (!req.flow.empty()) return false;
             out_email = acc.email;
             out_use_vision = false;
+            out_allow_mux_tcp = false;
+            return true;
+        }
+
+        if (req.command == vl::CommandMux) {
+            if (acc_vision) {
+                // Vision + CommandMux: accept both Vision-framed XUDP and
+                // empty-flow XUDP (id=0), while rejecting smuggled TCP over Mux
+                // (upstream Xray-core b33b0bc89d).
+                out_email = acc.email;
+                out_use_vision = req_vision;
+                out_allow_mux_tcp = false;
+                return true;
+            }
+            if (!req.flow.empty()) return false;
+            out_email = acc.email;
+            out_use_vision = false;
+            out_allow_mux_tcp = true;
             return true;
         }
 
@@ -896,11 +1254,13 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             if (!req_vision) return false;
             out_email = acc.email;
             out_use_vision = true;
+            out_allow_mux_tcp = false;
             return true;
         }
         if (!req.flow.empty()) return false;
         out_email = acc.email;
         out_use_vision = false;
+        out_allow_mux_tcp = false;
         return true;
     }
 
@@ -910,19 +1270,38 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
         std::lock_guard<std::mutex> lock(sessions_mutex);
 
         auto now = std::chrono::steady_clock::now();
+        size_t pending_unauth = 0;
         for (auto it = xhttp_sessions.begin(); it != xhttp_sessions.end();) {
-            bool expired = !it->second->download_claimed &&
-                           (now - it->second->created_at > std::chrono::seconds(30));
-            if (it->second->closed || expired) {
+            bool expired = false;
+            bool is_closed = false;
+            bool is_unclaimed = false;
+            {
+                std::lock_guard<std::mutex> llock(it->second->mutex);
+                is_closed = it->second->closed;
+                is_unclaimed = !it->second->download_claimed;
+                expired = is_unclaimed &&
+                          (now - it->second->created_at > std::chrono::seconds(30));
+            }
+            if (is_closed || expired) {
+                it->second->close_session();
                 it = xhttp_sessions.erase(it);
             } else {
+                if (is_unclaimed) ++pending_unauth;
                 ++it;
             }
         }
 
-        auto& slot = xhttp_sessions[session_id];
-        if (!slot) {
-            slot = std::make_shared<XhttpSessionLane>();
+        auto it = xhttp_sessions.find(session_id);
+        std::shared_ptr<XhttpSessionLane> slot;
+        if (it == xhttp_sessions.end()) {
+            if (!claiming_download && pending_unauth >= kMaxPendingUnauthSessions) {
+                return nullptr;
+            }
+            slot = std::make_shared<XhttpSessionLane>(xhttp_unauth_bytes,
+                                                      options.xhttp_pairing_timeout_ms);
+            xhttp_sessions.emplace(session_id, slot);
+        } else {
+            slot = it->second;
         }
         if (claiming_download) {
             std::lock_guard<std::mutex> llock(slot->mutex);
@@ -969,69 +1348,104 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
     }
 
     void fallback_relay(int client_fd, int dest_fd) {
-        std::atomic<bool> done{false};
-        std::thread up([this, client_fd, dest_fd, &done]() {
-            uint8_t buf[32 * 1024];
-            while (!done.load(std::memory_order_relaxed) &&
-                   !stopping.load(std::memory_order_relaxed)) {
-                pollfd pfd{client_fd, POLLIN, 0};
-                int r = ::poll(&pfd, 1, kFallbackIdleMs);
-                if (r <= 0) break;
-                ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
-                if (n <= 0) break;
-                if (!write_all_fd(dest_fd, buf, static_cast<size_t>(n))) break;
-            }
-            done.store(true, std::memory_order_relaxed);
-            ::shutdown(dest_fd, SHUT_WR);
-        });
-
         uint8_t buf[32 * 1024];
-        while (!done.load(std::memory_order_relaxed) &&
-               !stopping.load(std::memory_order_relaxed)) {
-            pollfd pfd{dest_fd, POLLIN, 0};
-            int r = ::poll(&pfd, 1, kFallbackIdleMs);
-            if (r <= 0) break;
-            ssize_t n = ::recv(dest_fd, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            if (!write_all_fd(client_fd, buf, static_cast<size_t>(n))) break;
+        bool client_eof = false;
+        bool dest_eof = false;
+        auto now = std::chrono::steady_clock::now();
+        auto last_activity = now;
+        auto last_client_activity = now;
+        auto dest_eof_time = now;
+
+        while (!stopping.load(std::memory_order_relaxed) && !(client_eof && dest_eof)) {
+            now = std::chrono::steady_clock::now();
+            auto idle_rem =
+                std::chrono::milliseconds(kFallbackIdleMs) -
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_activity);
+            if (idle_rem.count() <= 0) break;
+
+            int wait_ms = static_cast<int>(std::min<int64_t>(idle_rem.count(), 1000));
+            if (dest_eof) {
+                auto ref_time = std::max(dest_eof_time, last_client_activity);
+                auto grace_rem =
+                    std::chrono::milliseconds(kFallbackHalfCloseGraceMs) -
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - ref_time);
+                if (grace_rem.count() <= 0) break;
+                wait_ms = static_cast<int>(std::min<int64_t>(wait_ms, grace_rem.count()));
+            }
+
+            pollfd pfds[2];
+            nfds_t nfds = 0;
+            int cli_idx = -1;
+            int dst_idx = -1;
+            if (!client_eof) {
+                cli_idx = static_cast<int>(nfds);
+                pfds[nfds++] = pollfd{client_fd, POLLIN, 0};
+            }
+            if (!dest_eof) {
+                dst_idx = static_cast<int>(nfds);
+                pfds[nfds++] = pollfd{dest_fd, POLLIN, 0};
+            }
+            if (nfds == 0) break;
+
+            int pr = ::poll(pfds, nfds, std::max(1, wait_ms));
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pr == 0) continue;
+
+            if (cli_idx >= 0 && (pfds[cli_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
+                if (n <= 0) {
+                    if (n < 0 && errno == EINTR) continue;
+                    client_eof = true;
+                    ::shutdown(dest_fd, SHUT_WR);
+                } else {
+                    if (!write_all_fd(dest_fd, buf, static_cast<size_t>(n))) break;
+                    last_activity = std::chrono::steady_clock::now();
+                    last_client_activity = last_activity;
+                }
+            }
+            if (dst_idx >= 0 && (pfds[dst_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                ssize_t n = ::recv(dest_fd, buf, sizeof(buf), 0);
+                if (n <= 0) {
+                    if (n < 0 && errno == EINTR) continue;
+                    dest_eof = true;
+                    dest_eof_time = std::chrono::steady_clock::now();
+                    ::shutdown(client_fd, SHUT_WR);
+                } else {
+                    if (!write_all_fd(client_fd, buf, static_cast<size_t>(n))) break;
+                    last_activity = std::chrono::steady_clock::now();
+                }
+            }
         }
-        done.store(true, std::memory_order_relaxed);
-        ::shutdown(client_fd, SHUT_WR);
-        up.join();
     }
 
     bool authenticate_reality(const reality::ClientHello& hello,
                               std::array<uint8_t, reality::kAuthKeyLength>& out_auth_key) {
         if (server_names.count(hello.server_name) == 0) return false;
         if (hello.session_id.size() != 32) return false;
-
-        auto try_share = [&](const std::vector<uint8_t>& share) -> bool {
-            if (share.size() != 32) return false;
-            std::array<uint8_t, 32> peer{};
-            std::memcpy(peer.data(), share.data(), 32);
-            auto shared = reality::x25519_shared(private_key, peer);
-            if (!shared.has_value()) return false;
-            auto candidate_key = reality::derive_auth_key(*shared, hello.random.data());
-            auto decoded = reality::open_session_auth(candidate_key, hello.random,
-                                                      hello.session_id, hello.raw);
-            if (!decoded.has_value()) return false;
-            uint32_t now = unix_now();
-            uint32_t diff = (now >= decoded->unix_time) ? (now - decoded->unix_time)
-                                                        : (decoded->unix_time - now);
-            if (diff > kMaxTimeDiffSec) return false;
-            if (short_ids.count(decoded->short_id) == 0) return false;
-            out_auth_key = candidate_key;
-            return true;
-        };
-
-        if (try_share(hello.x25519_share)) return true;
-        if (!hello.alt_x25519_share.empty() && try_share(hello.alt_x25519_share)) {
-            return true;
-        }
-        return false;
+        // Strict single-preferred-share validation (XTLS/REALITY 8cdf7bf9c7).
+        if (hello.x25519_share.size() != 32) return false;
+        std::array<uint8_t, 32> peer{};
+        std::memcpy(peer.data(), hello.x25519_share.data(), 32);
+        auto shared = reality::x25519_shared(private_key, peer);
+        if (!shared.has_value()) return false;
+        auto candidate_key = reality::derive_auth_key(*shared, hello.random.data());
+        auto decoded = reality::open_session_auth(candidate_key, hello.random,
+                                                  hello.session_id, hello.raw);
+        if (!decoded.has_value()) return false;
+        uint32_t now = unix_now();
+        uint32_t diff = (now >= decoded->unix_time) ? (now - decoded->unix_time)
+                                                    : (decoded->unix_time - now);
+        if (diff > kMaxTimeDiffSec) return false;
+        if (short_ids.count(decoded->short_id) == 0) return false;
+        out_auth_key = candidate_key;
+        return true;
     }
 
-    void dispatch_generic_vless(ReadChunkFn reader, WriteBytesFn writer) {
+    void dispatch_generic_vless(ReadChunkFn reader, WriteBytesFn writer,
+                                ReadChunkTimeoutFn reader_timeout = {}) {
         std::vector<uint8_t> req_buf;
         vl::Request request;
         size_t consumed = 0;
@@ -1047,7 +1461,8 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
 
         std::string email;
         bool use_vision = false;
-        if (!lookup_account(request, email, use_vision)) {
+        bool allow_mux_tcp = false;
+        if (!lookup_account(request, email, use_vision, allow_mux_tcp)) {
             return;
         }
 
@@ -1056,14 +1471,16 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
 
         if (request.command == vl::CommandMux) {
             auto carrier = std::make_shared<VlessServerGenericStream>(
-                std::move(reader), std::move(writer), /*is_udp=*/false, tail, tail_len);
-            serve_mux_carrier(std::move(carrier), email);
+                std::move(reader), std::move(writer), /*is_udp=*/false, tail, tail_len,
+                std::move(reader_timeout));
+            serve_mux_carrier(std::move(carrier), email, allow_mux_tcp);
             return;
         }
 
         bool is_udp = (request.command == vl::CommandUdp);
         auto stream = std::make_shared<VlessServerGenericStream>(
-            std::move(reader), std::move(writer), is_udp, tail, tail_len);
+            std::move(reader), std::move(writer), is_udp, tail, tail_len,
+            std::move(reader_timeout));
 
         Handoff flow{
             tag,
@@ -1076,13 +1493,22 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
     }
 
     void serve_mux_carrier(std::shared_ptr<InboundStream> carrier,
-                           const std::string& email) {
+                           const std::string& email, bool allow_tcp) {
+        struct AttachedUdpLeg {
+            bool is_fullcone{false};
+            FullConeKey fc_key{};
+            std::shared_ptr<FullConeUdpLeg> fc_leg;
+            uint64_t fc_token{0};
+            std::shared_ptr<MuxSubStream> sub;
+        };
         struct MuxSessionState {
             bool is_udp{false};
+            bool has_global_id{false};
+            std::array<uint8_t, 8> global_id{};
             std::string default_host;
             uint16_t default_port{0};
             std::shared_ptr<MuxSubStream> tcp_stream;
-            std::map<std::pair<std::string, uint16_t>, std::shared_ptr<MuxSubStream>> udp_legs;
+            std::map<std::pair<std::string, uint16_t>, AttachedUdpLeg> udp_legs;
         };
 
         auto write_mtx = std::make_shared<std::mutex>();
@@ -1099,29 +1525,128 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
         size_t cursor = 0;
         auto self = shared_from_this();
 
+        auto close_mux_session = [&](const std::shared_ptr<MuxSessionState>& sess) {
+            if (!sess) return;
+            if (sess->tcp_stream) sess->tcp_stream->close_from_peer();
+            for (auto& [_, attached] : sess->udp_legs) {
+                if (attached.is_fullcone && attached.fc_leg) {
+                    bool should_close = false;
+                    {
+                        std::lock_guard<std::mutex> flock(fullcone_mutex);
+                        {
+                            std::lock_guard<std::mutex> slock(attached.fc_leg->sink_mutex);
+                            auto& sinks = attached.fc_leg->sinks;
+                            sinks.erase(
+                                std::remove_if(sinks.begin(), sinks.end(),
+                                               [&](const FullConeUdpLeg::Sink& s) {
+                                                   return s.token == attached.fc_token;
+                                               }),
+                                sinks.end());
+                            should_close = sinks.empty();
+                        }
+                        if (should_close) {
+                            auto fit = fullcone_legs.find(attached.fc_key);
+                            if (fit != fullcone_legs.end() && fit->second == attached.fc_leg) {
+                                fullcone_legs.erase(fit);
+                            }
+                        }
+                    }
+                    if (should_close && attached.fc_leg->sub) {
+                        attached.fc_leg->sub->close_from_peer();
+                    }
+                } else if (attached.sub) {
+                    attached.sub->close_from_peer();
+                }
+            }
+            sess->udp_legs.clear();
+        };
+
         auto spawn_udp_leg = [&](uint16_t sid,
                                  const std::shared_ptr<MuxSessionState>& sess,
                                  const std::string& dst_host, uint16_t dst_port)
             -> std::shared_ptr<MuxSubStream> {
             auto key = std::make_pair(ascii_lower(dst_host), dst_port);
             auto it = sess->udp_legs.find(key);
-            if (it != sess->udp_legs.end()) return it->second;
+            if (it != sess->udp_legs.end()) return it->second.sub;
+
+            auto make_reply_fn = [send_mux, sid, dst_host, dst_port](
+                                     const uint8_t* d, size_t n) -> bool {
+                vl::MuxFrame reply;
+                reply.id = sid;
+                reply.status = vl::kMuxStatusKeep;
+                reply.option = vl::kMuxOptionData;
+                reply.network = vl::kMuxNetUdp;
+                reply.port = dst_port;
+                reply.host = dst_host;
+                reply.has_target = true;
+                if (d != nullptr && n > 0) reply.payload.assign(d, d + n);
+                return send_mux(reply);
+            };
+
+            if (sess->has_global_id) {
+                FullConeKey fc_key{email, sess->global_id, key.first, dst_port};
+                uint64_t token =
+                    next_fullcone_token.fetch_add(1, std::memory_order_relaxed);
+                std::shared_ptr<FullConeUdpLeg> fc_leg;
+                bool newly_created = false;
+                {
+                    std::lock_guard<std::mutex> flock(fullcone_mutex);
+                    auto fit = fullcone_legs.find(fc_key);
+                    if (fit != fullcone_legs.end()) {
+                        fc_leg = fit->second;
+                        std::lock_guard<std::mutex> slock(fc_leg->sink_mutex);
+                        fc_leg->sinks.push_back(
+                            FullConeUdpLeg::Sink{token, std::move(make_reply_fn)});
+                    } else {
+                        fc_leg = std::make_shared<FullConeUdpLeg>();
+                        fc_leg->sinks.push_back(
+                            FullConeUdpLeg::Sink{token, std::move(make_reply_fn)});
+                        fc_leg->sub = std::make_shared<MuxSubStream>(
+                            /*is_udp=*/true,
+                            [fc_leg](const uint8_t* d, size_t n) -> bool {
+                                std::function<bool(const uint8_t*, size_t)> active_send;
+                                {
+                                    std::lock_guard<std::mutex> slock(fc_leg->sink_mutex);
+                                    if (fc_leg->sinks.empty()) return false;
+                                    active_send = fc_leg->sinks.back().send;
+                                }
+                                return active_send && active_send(d, n);
+                            });
+                        fullcone_legs.emplace(fc_key, fc_leg);
+                        newly_created = true;
+                    }
+                }
+                if (newly_created) {
+                    Handoff flow{tag, email,
+                                 Destination{dst_host, dst_port, Transport::Udp},
+                                 fc_leg->sub};
+                    std::thread([self, fc_key, fc_leg, flow = std::move(flow)]() mutable {
+                        (void)self->outbound.dispatch_node(std::move(flow), self->stats);
+                        {
+                            std::lock_guard<std::mutex> flock(self->fullcone_mutex);
+                            auto fit = self->fullcone_legs.find(fc_key);
+                            if (fit != self->fullcone_legs.end() && fit->second == fc_leg) {
+                                self->fullcone_legs.erase(fit);
+                            }
+                        }
+                        if (fc_leg->sub) fc_leg->sub->close_locally();
+                    }).detach();
+                }
+                AttachedUdpLeg attached;
+                attached.is_fullcone = true;
+                attached.fc_key = std::move(fc_key);
+                attached.fc_leg = fc_leg;
+                attached.fc_token = token;
+                attached.sub = fc_leg->sub;
+                sess->udp_legs[key] = std::move(attached);
+                return fc_leg->sub;
+            }
 
             auto sub = std::make_shared<MuxSubStream>(
-                /*is_udp=*/true,
-                [send_mux, sid, dst_host, dst_port](const uint8_t* d, size_t n) -> bool {
-                    vl::MuxFrame reply;
-                    reply.id = sid;
-                    reply.status = vl::kMuxStatusKeep;
-                    reply.option = vl::kMuxOptionData;
-                    reply.network = vl::kMuxNetUdp;
-                    reply.port = dst_port;
-                    reply.host = dst_host;
-                    reply.has_target = true;
-                    if (d != nullptr && n > 0) reply.payload.assign(d, d + n);
-                    return send_mux(reply);
-                });
-            sess->udp_legs[key] = sub;
+                /*is_udp=*/true, std::move(make_reply_fn));
+            AttachedUdpLeg attached;
+            attached.sub = sub;
+            sess->udp_legs[key] = std::move(attached);
 
             Handoff flow{tag, email, Destination{dst_host, dst_port, Transport::Udp}, sub};
             std::thread([self, flow = std::move(flow), sub]() mutable {
@@ -1156,8 +1681,7 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             if (frame.status == vl::kMuxStatusEnd) {
                 auto it = sessions.find(frame.id);
                 if (it != sessions.end()) {
-                    if (it->second->tcp_stream) it->second->tcp_stream->close_from_peer();
-                    for (auto& [_, leg] : it->second->udp_legs) leg->close_from_peer();
+                    close_mux_session(it->second);
                     sessions.erase(it);
                 }
                 continue;
@@ -1165,8 +1689,28 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
 
             if (frame.status == vl::kMuxStatusNew) {
                 if (!frame.has_target || frame.port == 0) continue;
+                bool is_udp = (frame.network == vl::kMuxNetUdp);
+                if (!is_udp && !allow_tcp) {
+                    // Reject smuggled TCP over Vision + CommandMux (Xray b33b0bc89d).
+                    vl::MuxFrame err;
+                    err.id = frame.id;
+                    err.status = vl::kMuxStatusEnd;
+                    err.option = vl::kMuxOptionError;
+                    (void)send_mux(err);
+                    break;
+                }
+
+                // Duplicate SessionID (Xray#5110): close/replace the previous
+                // substream cleanly so its dispatch thread never leaks!
+                if (auto prev = sessions.find(frame.id); prev != sessions.end()) {
+                    close_mux_session(prev->second);
+                    sessions.erase(prev);
+                }
+
                 auto sess = std::make_shared<MuxSessionState>();
-                sess->is_udp = (frame.network == vl::kMuxNetUdp);
+                sess->is_udp = is_udp;
+                sess->has_global_id = frame.has_global_id;
+                sess->global_id = frame.global_id;
                 sess->default_host = frame.host;
                 sess->default_port = frame.port;
                 sessions[frame.id] = sess;
@@ -1176,12 +1720,20 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                     auto sub = std::make_shared<MuxSubStream>(
                         /*is_udp=*/false,
                         [send_mux, sid](const uint8_t* d, size_t n) -> bool {
-                            vl::MuxFrame reply;
-                            reply.id = sid;
-                            reply.status = vl::kMuxStatusKeep;
-                            reply.option = vl::kMuxOptionData;
-                            reply.payload.assign(d, d + n);
-                            return send_mux(reply);
+                            // Chunk writes > 65535B (e.g. 64 KiB relay slabs) into
+                            // multiple <= 65535B Mux frames instead of failing.
+                            size_t off = 0;
+                            while (off < n) {
+                                size_t chunk = std::min(vl::kMaxMuxFramePayload, n - off);
+                                vl::MuxFrame reply;
+                                reply.id = sid;
+                                reply.status = vl::kMuxStatusKeep;
+                                reply.option = vl::kMuxOptionData;
+                                reply.payload.assign(d + off, d + off + chunk);
+                                if (!send_mux(reply)) return false;
+                                off += chunk;
+                            }
+                            return true;
                         },
                         [send_mux, sid]() {
                             vl::MuxFrame fin;
@@ -1190,7 +1742,7 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                             (void)send_mux(fin);
                         });
                     if (!frame.payload.empty()) {
-                        sub->push(frame.payload.data(), frame.payload.size());
+                        (void)sub->push(frame.payload.data(), frame.payload.size());
                     }
                     sess->tcp_stream = sub;
                     Handoff flow{tag, email,
@@ -1202,7 +1754,7 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                 } else {
                     auto leg = spawn_udp_leg(frame.id, sess, frame.host, frame.port);
                     if ((frame.option & vl::kMuxOptionData) != 0 && !frame.payload.empty()) {
-                        leg->push(frame.payload.data(), frame.payload.size());
+                        (void)leg->push(frame.payload.data(), frame.payload.size());
                     }
                 }
                 continue;
@@ -1214,7 +1766,9 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                 auto& sess = it->second;
                 if (!sess->is_udp) {
                     if (sess->tcp_stream && !frame.payload.empty()) {
-                        sess->tcp_stream->push(frame.payload.data(), frame.payload.size());
+                        if (!sess->tcp_stream->push(frame.payload.data(), frame.payload.size())) {
+                            sessions.erase(it);
+                        }
                     }
                 } else {
                     std::string dhost = frame.has_target ? frame.host : sess->default_host;
@@ -1222,15 +1776,14 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                     if (dport == 0 || dhost.empty()) continue;
                     auto leg = spawn_udp_leg(frame.id, sess, dhost, dport);
                     if ((frame.option & vl::kMuxOptionData) != 0 && !frame.payload.empty()) {
-                        leg->push(frame.payload.data(), frame.payload.size());
+                        (void)leg->push(frame.payload.data(), frame.payload.size());
                     }
                 }
             }
         }
 
         for (auto& [_, sess] : sessions) {
-            if (sess->tcp_stream) sess->tcp_stream->close_from_peer();
-            for (auto& [__, leg] : sess->udp_legs) leg->close_from_peer();
+            close_mux_session(sess);
         }
     }
 
@@ -1268,10 +1821,28 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                     out.resize(n);
                     return true;
                 };
+                auto reader_timeout = [stream](std::vector<uint8_t>& out,
+                                               int timeout_ms) -> int {
+                    out.resize(32768);
+                    bool failed = false;
+                    int64_t n =
+                        stream->read_body_timeout(out.data(), out.size(), timeout_ms, failed);
+                    if (n == -1) {
+                        out.clear();
+                        return -1;
+                    }
+                    if (failed || n == 0) {
+                        out.clear();
+                        return 0;
+                    }
+                    out.resize(static_cast<size_t>(n));
+                    return 1;
+                };
                 auto writer = [stream](const uint8_t* data, size_t len) -> bool {
                     return stream->write_body(data, len, false);
                 };
-                dispatch_generic_vless(std::move(reader), std::move(writer));
+                dispatch_generic_vless(std::move(reader), std::move(writer),
+                                       std::move(reader_timeout));
                 (void)stream->close_write();
                 return;
             }
@@ -1291,13 +1862,24 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                     std::lock_guard<std::mutex> lock(lane->mutex);
                     lane->down_stream = stream;
                 }
+                // Wake `read_uplink_chunk` immediately if client resets GET or drops H2 conn.
+                stream->set_close_callback([wlane = std::weak_ptr<XhttpSessionLane>(lane)]() {
+                    if (auto l = wlane.lock()) {
+                        l->close_session();
+                    }
+                });
                 auto reader = [lane](std::vector<uint8_t>& out) -> bool {
                     return lane->read_uplink_chunk(out);
+                };
+                auto reader_timeout = [lane](std::vector<uint8_t>& out,
+                                             int timeout_ms) -> int {
+                    return lane->read_uplink_chunk_timeout(out, timeout_ms);
                 };
                 auto writer = [lane](const uint8_t* data, size_t len) -> bool {
                     return lane->write_downlink(data, len);
                 };
-                dispatch_generic_vless(std::move(reader), std::move(writer));
+                dispatch_generic_vless(std::move(reader), std::move(writer),
+                                       std::move(reader_timeout));
                 lane->close_session();
                 remove_xhttp_lane(sid, lane);
                 return;
@@ -1319,13 +1901,18 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             }
             case xhttp::RequestKindTag::PacketUp: {
                 const std::string& sid = cls.classified.session_id;
-                auto body = stream->read_all_body(16 * 1024 * 1024);
-                if (!body.has_value()) {
+                std::vector<uint8_t> body;
+                auto bstat = stream->read_all_body_ex(kMaxPacketUpPostBytes, body);
+                if (bstat == xhttp::ReadBodyStatus::TooLarge) {
+                    (void)stream->send_response_headers(413, resp_headers, true);
+                    return;
+                }
+                if (bstat != xhttp::ReadBodyStatus::Ok) {
                     (void)stream->send_response_headers(400, resp_headers, true);
                     return;
                 }
                 auto lane = get_xhttp_lane(sid, /*claiming_download=*/false);
-                if (!lane || !lane->push_packet(cls.classified.seq, std::move(*body))) {
+                if (!lane || !lane->push_packet(cls.classified.seq, std::move(body))) {
                     (void)stream->send_response_headers(409, resp_headers, true);
                     return;
                 }
@@ -1353,6 +1940,8 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
 
         // 1. Read client's initial bytes, checking for a REALITY ClientHello
         //    and falling back immediately to `dest` on non-TLS active probes.
+        //    Bound total ClientHello read tightly (5s total, 2s inter-chunk once
+        //    partial bytes arrive) so partial probes forward promptly to `dest`.
         std::vector<uint8_t> first_flight;
         reality::ClientHello hello;
         reality::HelloParseStatus parse_status = reality::HelloParseStatus::NeedMore;
@@ -1364,8 +1953,11 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             if (now >= deadline) break;
             int rem_ms = static_cast<int>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            int wait_ms = first_flight.empty()
+                              ? std::max(1, rem_ms)
+                              : std::max(1, std::min(rem_ms, kInitialInterChunkTimeoutMs));
             pollfd pfd{fd, POLLIN, 0};
-            int pr = ::poll(&pfd, 1, std::max(1, rem_ms));
+            int pr = ::poll(&pfd, 1, wait_ms);
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 break;
@@ -1423,6 +2015,12 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
         } else {
             engine->set_alpn({"h2", "http/1.1"}, /*require_if_offered=*/false);
         }
+        {
+            std::lock_guard<std::mutex> plock(probe_cache->mutex);
+            if (probe_cache->profile.probed) {
+                engine->set_target_post_hs(probe_cache->profile);
+            }
+        }
         if (wire_consumed < first_flight.size()) {
             engine->seed_client_wire(first_flight.data() + wire_consumed,
                                      first_flight.size() - wire_consumed);
@@ -1466,16 +2064,38 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                 active_h2_conns.push_back(h2_conn);
             }
 
+            // Reap finished H2 stream worker threads incrementally so long-lived
+            // packet-up connections never accumulate thousands of unjoined threads.
+            struct H2Worker {
+                std::shared_ptr<std::atomic<bool>> done;
+                std::thread thread;
+            };
             auto self = shared_from_this();
-            std::vector<std::thread> workers;
+            std::vector<H2Worker> workers;
+            auto reap_finished = [&]() {
+                for (auto it = workers.begin(); it != workers.end();) {
+                    if (it->done->load(std::memory_order_acquire)) {
+                        if (it->thread.joinable()) it->thread.join();
+                        it = workers.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            };
             while (!stopping.load(std::memory_order_relaxed)) {
                 auto stream = h2_conn->accept_stream();
+                reap_finished();
                 if (!stream) break;
-                workers.emplace_back([self, stream]() { self->serve_xhttp_stream(stream); });
+                auto done = std::make_shared<std::atomic<bool>>(false);
+                std::thread thr([self, stream = std::move(stream), done]() {
+                    self->serve_xhttp_stream(stream);
+                    done->store(true, std::memory_order_release);
+                });
+                workers.push_back(H2Worker{std::move(done), std::move(thr)});
             }
             h2_conn->shutdown();
-            for (auto& t : workers) {
-                if (t.joinable()) t.join();
+            for (auto& w : workers) {
+                if (w.thread.joinable()) w.thread.join();
             }
             return;
         }
@@ -1496,7 +2116,8 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
 
         std::string email;
         bool use_vision = false;
-        if (!lookup_account(request, email, use_vision)) {
+        bool allow_mux_tcp = false;
+        if (!lookup_account(request, email, use_vision, allow_mux_tcp)) {
             return;
         }
 
@@ -1522,7 +2143,7 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
         if (request.command == vl::CommandMux) {
             auto carrier = std::make_shared<VlessServerTcpStream>(
                 fd, engine, request.user_id, use_vision, tail, tail_len);
-            serve_mux_carrier(std::move(carrier), email);
+            serve_mux_carrier(std::move(carrier), email, allow_mux_tcp);
             return;
         }
 
@@ -1542,6 +2163,13 @@ VlessInbound::VlessInbound(std::string tag, Outbound& outbound, Stats& stats)
 
 VlessInbound::~VlessInbound() {
     impl_->stopping.store(true);
+    if (impl_->probe_cache) {
+        impl_->probe_cache->stop.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> plock(impl_->probe_cache->mutex);
+        if (impl_->probe_cache->active_probe_fd >= 0) {
+            ::shutdown(impl_->probe_cache->active_probe_fd, SHUT_RDWR);
+        }
+    }
     if (impl_->listen_fd >= 0) {
         ::shutdown(impl_->listen_fd, SHUT_RDWR);
         ::close(impl_->listen_fd);
@@ -1564,6 +2192,17 @@ VlessInbound::~VlessInbound() {
             lane->close_session();
         }
         impl_->xhttp_sessions.clear();
+    }
+    {
+        std::vector<std::shared_ptr<MuxSubStream>> subs;
+        {
+            std::lock_guard<std::mutex> flock(impl_->fullcone_mutex);
+            for (auto& [_, leg] : impl_->fullcone_legs) {
+                if (leg && leg->sub) subs.push_back(leg->sub);
+            }
+            impl_->fullcone_legs.clear();
+        }
+        for (auto& s : subs) s->close_from_peer();
     }
     if (impl_->accept_thread.joinable()) {
         impl_->accept_thread.join();
@@ -1707,6 +2346,42 @@ bool VlessInbound::listen_ex(const std::string& address, uint16_t port,
     impl_->stopping.store(false);
     auto self = impl_;
     impl_->accept_thread = std::thread([self]() { self->serve(); });
+
+    // Lightweight best-effort startup probe of target post-handshake records
+    // (CCS + NewSessionTicket lengths, XTLS/REALITY#17/#29/#43). Never blocks
+    // or fails startup if offline or using a mock target.
+    {
+        std::string probe_host = impl_->dest_host;
+        uint16_t probe_port = impl_->dest_port;
+        std::string probe_sni = *impl_->server_names.begin();
+        auto probe_dns = impl_->node_resolver();
+        auto cache = impl_->probe_cache;
+        std::thread([probe_host = std::move(probe_host), probe_port,
+                     probe_sni = std::move(probe_sni), probe_dns = std::move(probe_dns),
+                     cache = std::move(cache)]() {
+            if (cache->stop.load(std::memory_order_acquire)) return;
+            int pfd = dial_tcp_endpoint(probe_host, probe_port, probe_dns, kProbeTimeoutMs);
+            if (pfd < 0) return;
+            {
+                std::lock_guard<std::mutex> plock(cache->mutex);
+                if (cache->stop.load(std::memory_order_acquire)) {
+                    ::close(pfd);
+                    return;
+                }
+                cache->active_probe_fd = pfd;
+            }
+            auto profile = reality::probe_target_post_hs(pfd, probe_sni, kProbeTimeoutMs);
+            {
+                std::lock_guard<std::mutex> plock(cache->mutex);
+                cache->active_probe_fd = -1;
+                if (profile.probed && !cache->stop.load(std::memory_order_acquire)) {
+                    cache->profile = std::move(profile);
+                }
+            }
+            ::close(pfd);
+        }).detach();
+    }
+
     return true;
 }
 
@@ -1719,14 +2394,22 @@ class VlessClientTcpStream : public InboundStream {
 public:
     VlessClientTcpStream(int fd, std::shared_ptr<reality::ClientSessionEngine> engine,
                          const std::array<uint8_t, 16>& user_uuid, bool use_vision,
-                         bool is_udp)
+                         bool is_udp, std::vector<uint8_t> pending_req_header = {})
         : fd_(fd),
           engine_(std::move(engine)),
           vision_(user_uuid),
           use_vision_(use_vision),
-          is_udp_(is_udp) {}
+          is_udp_(is_udp),
+          pending_req_header_(std::move(pending_req_header)),
+          req_header_pending_(!pending_req_header_.empty()) {}
 
     ~VlessClientTcpStream() override {
+        {
+            std::lock_guard<std::mutex> lock(write_mutex_);
+            write_closed_ = true;
+            req_header_pending_.store(false, std::memory_order_release);
+        }
+        header_cv_.notify_all();
         if (fd_ >= 0) {
             ::shutdown(fd_, SHUT_RDWR);
             ::close(fd_);
@@ -1746,6 +2429,7 @@ public:
 
     int splice_write_fd() const override {
         if (!is_udp_ && fd_ >= 0 &&
+            !req_header_pending_.load(std::memory_order_acquire) &&
             outer_write_direct_.load(std::memory_order_acquire)) {
             return fd_;
         }
@@ -1754,6 +2438,20 @@ public:
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         if (capacity == 0) return 0;
+
+        // If Vision deferred the VLESS request header to coalesce with the first
+        // client write, give client-first protocols a brief 150ms window to
+        // coalesce, then flush for server-first protocols so they never deadlock.
+        if (req_header_pending_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(write_mutex_);
+            header_cv_.wait_for(lock, std::chrono::milliseconds(150), [&]() {
+                return !req_header_pending_.load(std::memory_order_acquire) ||
+                       write_closed_;
+            });
+            if (req_header_pending_.load(std::memory_order_acquire) && !write_closed_) {
+                if (!flush_pending_header_locked()) return 0;
+            }
+        }
 
         if (is_udp_) {
             return read_udp_datagram(buffer, capacity);
@@ -1860,16 +2558,45 @@ public:
         }
 
         if (!use_vision_ || !vision_.writer_is_padding()) {
+            if (!pending_req_header_.empty()) {
+                std::vector<uint8_t> combined;
+                combined.reserve(pending_req_header_.size() + length);
+                combined.insert(combined.end(), pending_req_header_.begin(),
+                                pending_req_header_.end());
+                combined.insert(combined.end(), data, data + length);
+                bool ok = engine_->write_server(fd_, combined.data(), combined.size());
+                pending_req_header_.clear();
+                pending_req_header_.shrink_to_fit();
+                req_header_pending_.store(false, std::memory_order_release);
+                header_cv_.notify_all();
+                return ok ? length : 0;
+            }
             return engine_->write_server(fd_, data, length) ? length : 0;
         }
 
         bool switch_write = false;
-        std::vector<uint8_t> framed = vision_.seal_write(data, length, switch_write);
+        std::vector<uint8_t> direct_tail;
+        std::vector<uint8_t> framed =
+            vision_.seal_write(data, length, switch_write, &direct_tail);
+        if (!pending_req_header_.empty()) {
+            // Coalesce VLESS request header + first Vision-padded block (900-1400B)
+            // into one outer TLS 1.3 record (Xray-core proxy.go:355).
+            framed.insert(framed.begin(), pending_req_header_.begin(),
+                          pending_req_header_.end());
+            pending_req_header_.clear();
+            pending_req_header_.shrink_to_fit();
+            req_header_pending_.store(false, std::memory_order_release);
+            header_cv_.notify_all();
+        }
         if (!engine_->write_server(fd_, framed.data(), framed.size())) {
             return 0;
         }
         if (switch_write) {
             outer_write_direct_.store(true, std::memory_order_release);
+            if (!direct_tail.empty() &&
+                !write_all_fd(fd_, direct_tail.data(), direct_tail.size())) {
+                return 0;
+            }
         }
         return length;
     }
@@ -1877,13 +2604,34 @@ public:
     void close_write() override {
         std::lock_guard<std::mutex> lock(write_mutex_);
         if (write_closed_) return;
+        if (!pending_req_header_.empty()) {
+            (void)flush_pending_header_locked();
+        }
         write_closed_ = true;
+        header_cv_.notify_all();
         if (!is_udp_ && fd_ >= 0) {
             ::shutdown(fd_, SHUT_WR);
         }
     }
 
 private:
+    bool flush_pending_header_locked() {
+        if (pending_req_header_.empty()) {
+            req_header_pending_.store(false, std::memory_order_release);
+            return true;
+        }
+        std::vector<uint8_t> combined = std::move(pending_req_header_);
+        pending_req_header_.clear();
+        pending_req_header_.shrink_to_fit();
+        if (use_vision_ && vision_.writer_is_padding()) {
+            bool sw = false;
+            auto pad_blk = vision_.seal_write(nullptr, 0, sw);
+            combined.insert(combined.end(), pad_blk.begin(), pad_blk.end());
+        }
+        req_header_pending_.store(false, std::memory_order_release);
+        header_cv_.notify_all();
+        return engine_->write_server(fd_, combined.data(), combined.size());
+    }
     void refresh_has_pending() noexcept {
         const bool pending = (use_vision_ && vision_.has_plain()) ||
                              (raw_pending_pos_ < raw_pending_.size()) ||
@@ -2038,6 +2786,9 @@ private:
     std::atomic<bool> outer_read_direct_{false};
 
     std::mutex write_mutex_;
+    std::condition_variable header_cv_;
+    std::vector<uint8_t> pending_req_header_;
+    std::atomic<bool> req_header_pending_{false};
     std::vector<uint8_t> udp_write_scratch_;
     std::atomic<bool> outer_write_direct_{false};
     bool write_closed_{false};
@@ -2325,17 +3076,26 @@ LandFn make_vless_landing(VlessLandingConfig config) {
         if (is_tcp) {
             auto [fd, eng] = open_reality_conn({"h2", "http/1.1"});
             if (fd < 0 || !eng) return nullptr;
+            if (wire_vision) {
+                // Defer the ~65B VLESS request header to coalesce with the first
+                // Vision-padded write() block (900-1400B) in one outer TLS record.
+                if (use_xudp_mux) {
+                    auto carrier = std::make_shared<VlessClientTcpStream>(
+                        fd, std::move(eng), *user_uuid, /*use_vision=*/true,
+                        /*is_udp=*/false, std::move(*req_wire));
+                    return std::make_shared<VlessClientXudpStream>(std::move(carrier),
+                                                                   destination);
+                }
+                return std::make_shared<VlessClientTcpStream>(
+                    fd, std::move(eng), *user_uuid, /*use_vision=*/true, is_udp,
+                    std::move(*req_wire));
+            }
             if (!eng->write_server(fd, req_wire->data(), req_wire->size())) {
                 ::close(fd);
                 return nullptr;
             }
-            if (use_xudp_mux) {
-                auto carrier = std::make_shared<VlessClientTcpStream>(
-                    fd, std::move(eng), *user_uuid, /*use_vision=*/true, /*is_udp=*/false);
-                return std::make_shared<VlessClientXudpStream>(std::move(carrier), destination);
-            }
             return std::make_shared<VlessClientTcpStream>(fd, std::move(eng), *user_uuid,
-                                                          wire_vision, is_udp);
+                                                          /*use_vision=*/false, is_udp);
         }
 
         // XHTTP over REALITY + HTTP/2:

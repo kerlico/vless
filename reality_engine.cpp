@@ -6,6 +6,7 @@
 #include <openssl/digest.h>
 #include <openssl/hmac.h>
 #include <openssl/mlkem.h>
+#include <openssl/ssl.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <mutex>
 #include <poll.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -56,7 +58,15 @@ int send_flags() {
 #endif
 }
 
-bool fd_recv_append(int fd, std::vector<uint8_t>& out, size_t max_read, int timeout_ms) {
+enum class RecvStatus : uint8_t {
+    Ok,
+    Timeout,
+    Closed,
+    Malformed,
+};
+
+RecvStatus fd_recv_append_ex(int fd, std::vector<uint8_t>& out, size_t max_read,
+                             int timeout_ms) {
     if (out.capacity() < out.size() + max_read) {
         out.reserve(std::max(out.capacity() * 2, out.size() + max_read));
     }
@@ -69,26 +79,30 @@ bool fd_recv_append(int fd, std::vector<uint8_t>& out, size_t max_read, int time
             if (r < 0) {
                 if (errno == EINTR) continue;
                 out.resize(old_size);
-                return false;
+                return RecvStatus::Closed;
             }
             if (r == 0) {
                 out.resize(old_size);
-                return false;
+                return RecvStatus::Timeout;
             }
         }
         ssize_t n = ::recv(fd, out.data() + old_size, max_read, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             out.resize(old_size);
-            return false;
+            return RecvStatus::Closed;
         }
         if (n == 0) {
             out.resize(old_size);
-            return false;
+            return RecvStatus::Closed;
         }
         out.resize(old_size + static_cast<size_t>(n));
-        return true;
+        return RecvStatus::Ok;
     }
+}
+
+bool fd_recv_append(int fd, std::vector<uint8_t>& out, size_t max_read, int timeout_ms) {
+    return fd_recv_append_ex(fd, out, max_read, timeout_ms) == RecvStatus::Ok;
 }
 
 bool fd_write_all_timeout(int fd, const uint8_t* data, size_t length, int timeout_ms) {
@@ -281,7 +295,219 @@ bool read_der_tlv(CBS& cbs, unsigned tag, CBS& out) {
     return CBS_get_asn1(&cbs, &out, tag) == 1;
 }
 
+// Appends a syntactically valid encrypted TLS 1.3 NewSessionTicket handshake
+// record (or empty padded ApplicationData record when target_wire_len < 48)
+// whose exact wire length equals `target_wire_len`.
+void append_dummy_post_hs_record(tls13::RecordCipher& app_writer,
+                                 size_t target_wire_len,
+                                 std::vector<uint8_t>& out) {
+    if (target_wire_len < 22 || target_wire_len > 16645) return;
+    if (target_wire_len >= 48 && target_wire_len <= 16406) {
+        // RFC 8446 §4.6.1 NewSessionTicket:
+        //   0x04 | body_len(3) | lifetime(4) | age_add(4) |
+        //   nonce_len(1)=8 | nonce(8) | ticket_len(2) | ticket(tlen) | ext_len(2)=0
+        // Wire length = 5 + (25 + tlen) + 1 (0x16) + 16 (tag) = 47 + tlen.
+        const size_t tlen = target_wire_len - 47;
+        const size_t body_len = 21 + tlen;
+        std::vector<uint8_t> msg(4 + body_len, 0);
+        msg[0] = kHsNewSessionTicket;
+        msg[1] = static_cast<uint8_t>((body_len >> 16) & 0xFF);
+        msg[2] = static_cast<uint8_t>((body_len >> 8) & 0xFF);
+        msg[3] = static_cast<uint8_t>(body_len & 0xFF);
+        // ticket_lifetime = 7200s
+        msg[4] = 0x00;
+        msg[5] = 0x00;
+        msg[6] = 0x1c;
+        msg[7] = 0x20;
+        // ticket_age_add (4 random bytes)
+        (void)::getentropy(msg.data() + 8, 4);
+        // ticket_nonce (length 8 + 8 random bytes)
+        msg[12] = 8;
+        (void)::getentropy(msg.data() + 13, 8);
+        // ticket (u16 length + random ticket bytes)
+        msg[21] = static_cast<uint8_t>((tlen >> 8) & 0xFF);
+        msg[22] = static_cast<uint8_t>(tlen & 0xFF);
+        size_t filled = 0;
+        while (filled < tlen) {
+            size_t chunk = std::min<size_t>(256, tlen - filled);
+            if (::getentropy(msg.data() + 23 + filled, chunk) != 0) break;
+            filled += chunk;
+        }
+        // extensions length = 0x0000 (already zeroed at tail)
+        (void)app_writer.seal_append(kRecordHandshake, msg.data(), msg.size(), 0, out);
+        return;
+    }
+    (void)app_writer.seal_append(kRecordApplicationData, nullptr, 0,
+                                 target_wire_len - 22, out);
+}
+
+struct ProbeBioState {
+    int fd{-1};
+    std::chrono::steady_clock::time_point deadline;
+    bool saw_server_hello{false};
+    bool client_sent_finished{false};
+    bool saw_ccs{false};
+    std::vector<size_t> post_hs_lens;
+
+    uint8_t rec_hdr[5]{};
+    size_t rec_hdr_pos{0};
+    size_t rec_body_rem{0};
+    uint8_t cur_rec_type{0};
+    bool need_first_body_byte{false};
+
+    void feed_server_bytes(const uint8_t* data, size_t len) {
+        size_t i = 0;
+        while (i < len) {
+            if (rec_body_rem > 0) {
+                if (need_first_body_byte) {
+                    if (cur_rec_type == kRecordHandshake && data[i] == kHsServerHello) {
+                        saw_server_hello = true;
+                    }
+                    need_first_body_byte = false;
+                }
+                size_t take = std::min(rec_body_rem, len - i);
+                rec_body_rem -= take;
+                i += take;
+                continue;
+            }
+            rec_hdr[rec_hdr_pos++] = data[i++];
+            if (rec_hdr_pos == 5) {
+                rec_hdr_pos = 0;
+                cur_rec_type = rec_hdr[0];
+                size_t rlen = (size_t(rec_hdr[3]) << 8) | rec_hdr[4];
+                rec_body_rem = rlen;
+                need_first_body_byte = (rlen > 0);
+                if (cur_rec_type == kRecordChangeCipherSpec) {
+                    saw_ccs = true;
+                } else if (client_sent_finished &&
+                           cur_rec_type == kRecordApplicationData &&
+                           post_hs_lens.size() < 4) {
+                    size_t wire_len = 5 + rlen;
+                    if (wire_len >= 22 && wire_len <= 16645) {
+                        post_hs_lens.push_back(wire_len);
+                    }
+                }
+            }
+        }
+    }
+};
+
+BIO_METHOD* probe_bio_method() {
+    static BIO_METHOD* method = []() {
+        BIO_METHOD* m = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "RealityProbeBio");
+        BIO_meth_set_read(m, [](BIO* bio, char* out, int outl) -> int {
+            if (out == nullptr || outl <= 0) return 0;
+            auto* st = static_cast<ProbeBioState*>(BIO_get_data(bio));
+            BIO_clear_retry_flags(bio);
+            for (;;) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= st->deadline) return -1;
+                int rem_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(st->deadline - now)
+                        .count());
+                pollfd pfd{st->fd, POLLIN, 0};
+                int pr = ::poll(&pfd, 1, std::max(1, rem_ms));
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    return -1;
+                }
+                if (pr == 0) return -1;
+                ssize_t n = ::recv(st->fd, out, static_cast<size_t>(outl), 0);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    return -1;
+                }
+                if (n == 0) return 0;
+                st->feed_server_bytes(reinterpret_cast<const uint8_t*>(out),
+                                      static_cast<size_t>(n));
+                return static_cast<int>(n);
+            }
+        });
+        BIO_meth_set_write(m, [](BIO* bio, const char* in, int inl) -> int {
+            if (in == nullptr || inl <= 0) return 0;
+            auto* st = static_cast<ProbeBioState*>(BIO_get_data(bio));
+            BIO_clear_retry_flags(bio);
+            if (st->saw_server_hello) {
+                st->client_sent_finished = true;
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (now >= st->deadline) return -1;
+            int rem_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(st->deadline - now)
+                    .count());
+            return fd_write_all_timeout(st->fd, reinterpret_cast<const uint8_t*>(in),
+                                        static_cast<size_t>(inl), std::max(1, rem_ms))
+                       ? inl
+                       : -1;
+        });
+        BIO_meth_set_ctrl(m, [](BIO*, int cmd, long, void*) -> long {
+            return cmd == BIO_CTRL_FLUSH ? 1 : 0;
+        });
+        BIO_meth_set_create(m, [](BIO* bio) -> int {
+            BIO_set_init(bio, 1);
+            return 1;
+        });
+        BIO_meth_set_destroy(m, [](BIO*) -> int { return 1; });
+        return m;
+    }();
+    return method;
+}
+
 }  // namespace
+
+TargetPostHsProfile probe_target_post_hs(int dest_fd, const std::string& server_name,
+                                         int timeout_ms) {
+    TargetPostHsProfile profile;
+    if (dest_fd < 0 || timeout_ms <= 0) return profile;
+
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    if (ctx == nullptr) return profile;
+    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+
+    SSL* ssl = SSL_new(ctx);
+    if (ssl == nullptr) {
+        SSL_CTX_free(ctx);
+        return profile;
+    }
+
+    ProbeBioState state;
+    state.fd = dest_fd;
+    state.deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+    BIO* bio = BIO_new(probe_bio_method());
+    if (bio == nullptr) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return profile;
+    }
+    BIO_set_data(bio, &state);
+    SSL_set_bio(ssl, bio, bio);
+    if (!server_name.empty()) {
+        SSL_set_tlsext_host_name(ssl, server_name.c_str());
+    }
+
+    if (SSL_connect(ssl) == 1) {
+        profile.probed = true;
+        // Wait briefly for post-handshake NewSessionTicket records emitted
+        // immediately after client Finished.
+        auto post_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        if (post_deadline < state.deadline) {
+            state.deadline = post_deadline;
+        }
+        uint8_t dummy[64];
+        (void)SSL_read(ssl, dummy, sizeof(dummy));
+        profile.saw_ccs = state.saw_ccs;
+        profile.post_hs_record_lens = std::move(state.post_hs_lens);
+    }
+
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    return profile;
+}
 
 std::vector<uint8_t> build_reality_ed25519_cert(
     const std::array<uint8_t, 32>& ed25519_pub,
@@ -431,6 +657,7 @@ struct SessionEngine::Impl {
     std::vector<std::string> preferred_alpn;
     bool require_alpn{false};
     std::string negotiated_alpn;
+    TargetPostHsProfile target_post_hs;
 
     std::unique_ptr<tls13::RecordCipher> app_writer;
     std::unique_ptr<tls13::RecordCipher> app_reader;
@@ -449,25 +676,30 @@ struct SessionEngine::Impl {
     // Slices exactly ONE complete outer TLS record (5-byte header + body) in
     // place from `client_wire_` / `fd` (reading up to 32 KiB per `::recv()`),
     // keeping any subsequent wire bytes untouched at `[wire_head_ .. size())`!
-    bool next_raw_record(int fd, int timeout_ms, RawRecordSpan& out) {
+    RecvStatus next_raw_record_ex(int fd, int timeout_ms, RawRecordSpan& out) {
         if (wire_head_ >= client_wire_.size()) {
             client_wire_.clear();
             wire_head_ = 0;
         }
+        const bool has_deadline = (timeout_ms >= 0);
+        const auto deadline =
+            has_deadline
+                ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms))
+                : std::chrono::steady_clock::time_point{};
         for (;;) {
             size_t avail = client_wire_.size() - wire_head_;
             if (avail >= 5) {
                 const uint8_t* hdr = client_wire_.data() + wire_head_;
                 if (hdr[0] == 0x80 || hdr[1] != 0x03 || hdr[2] != 0x03) {
-                    return false;
+                    return RecvStatus::Malformed;
                 }
                 size_t rlen = (size_t(hdr[3]) << 8) | hdr[4];
-                if (rlen == 0 || rlen > 16640) return false;
+                if (rlen == 0 || rlen > 16640) return RecvStatus::Malformed;
                 if (avail >= 5 + rlen) {
                     out.data = hdr;
                     out.length = 5 + rlen;
                     wire_head_ += 5 + rlen;
-                    return true;
+                    return RecvStatus::Ok;
                 }
             }
             if (wire_head_ > 0) {
@@ -478,10 +710,24 @@ struct SessionEngine::Impl {
                 client_wire_.resize(avail);
                 wire_head_ = 0;
             }
-            if (!fd_recv_append(fd, client_wire_, kWireReadChunk, timeout_ms)) {
-                return false;
+            int slice_ms = -1;
+            if (has_deadline) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return RecvStatus::Timeout;
+                slice_ms = std::max(
+                    1, static_cast<int>(
+                           std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                               .count()));
+            }
+            RecvStatus st = fd_recv_append_ex(fd, client_wire_, kWireReadChunk, slice_ms);
+            if (st != RecvStatus::Ok) {
+                return st;
             }
         }
+    }
+
+    bool next_raw_record(int fd, int timeout_ms, RawRecordSpan& out) {
+        return next_raw_record_ex(fd, timeout_ms, out) == RecvStatus::Ok;
     }
 };
 
@@ -504,6 +750,10 @@ void SessionEngine::seed_client_wire(const uint8_t* data, size_t length) {
     if (data != nullptr && length > 0) {
         impl_->client_wire_.insert(impl_->client_wire_.end(), data, data + length);
     }
+}
+
+void SessionEngine::set_target_post_hs(const TargetPostHsProfile& profile) {
+    impl_->target_post_hs = profile;
 }
 
 const std::string& SessionEngine::negotiated_alpn() const {
@@ -553,12 +803,17 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
 
         int poll_ms = std::max(1, rem_ms);
+        // Immediate coalesced detection (>512B) runs below in the record loop.
+        // Only treat a single record <=512B as a compact coalesced flight (e.g.
+        // self-signed ECDSA BoringSSL test server ~450B) if it is >= 384B (well
+        // above any standalone EncryptedExtensions record) and no 2nd record
+        // arrives within a 50ms coalesce window.
         bool compact_coalesced_candidate =
             !server_hello.empty() && enc_hs_lengths.size() == 1 &&
-            enc_hs_lengths[0] >= 200 && pending_rec_len == 0 &&
+            enc_hs_lengths[0] >= 384 && pending_rec_len == 0 &&
             captured_dest.size() == taken;
         if (compact_coalesced_candidate) {
-            poll_ms = std::min(poll_ms, 25);
+            poll_ms = std::min(poll_ms, 50);
         }
 
         if (!fd_recv_append(dest_fd, captured_dest, 16 * 1024, poll_ms)) {
@@ -774,7 +1029,7 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
     flight.push_back(static_cast<uint8_t>(server_hello.size()));
     flight.insert(flight.end(), server_hello.begin(), server_hello.end());
 
-    if (saw_ccs || !impl_->hello.session_id.empty()) {
+    if (saw_ccs || impl_->target_post_hs.saw_ccs || !impl_->hello.session_id.empty()) {
         const uint8_t kCcs[] = {kRecordChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01};
         flight.insert(flight.end(), kCcs, kCcs + sizeof(kCcs));
     }
@@ -818,10 +1073,12 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
         parsed_sh->suite, ks_full.client_application_traffic);
 
     if (ticket_length >= 22 && ticket_length <= 16645) {
-        auto standin = impl_->app_writer->seal_padded(kRecordApplicationData, nullptr, 0,
-                                                      ticket_length - 22);
-        if (standin.has_value()) {
-            flight.insert(flight.end(), standin->begin(), standin->end());
+        append_dummy_post_hs_record(*impl_->app_writer, ticket_length, flight);
+    } else if (!impl_->target_post_hs.post_hs_record_lens.empty()) {
+        size_t count = 0;
+        for (size_t post_len : impl_->target_post_hs.post_hs_record_lens) {
+            if (++count > 4) break;
+            append_dummy_post_hs_record(*impl_->app_writer, post_len, flight);
         }
     }
 
@@ -832,6 +1089,17 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
 
     // 7. Read client's Finished (encrypted with `client_handshake_traffic`!),
     //    skipping up to 32 compatibility ChangeCipherSpec records.
+    //    On decryption/verification/framing errors, emit a 24-byte encrypted
+    //    TLS 1.3 Fatal Alert using `server_handshake_traffic` before closing
+    //    (XTLS/Xray-core#6121, XTLS/REALITY#47).
+    auto send_hs_fatal_alert = [&](uint8_t desc) {
+        const uint8_t alert[2] = {0x02, desc};  // level=fatal(2), description
+        auto rec = hs_writer.seal(kRecordAlert, alert, sizeof(alert));
+        if (rec.has_value()) {
+            (void)fd_write_all_timeout(client_fd, rec->data(), rec->size(), 2000);
+        }
+    };
+
     tls13::RecordCipher hs_reader(parsed_sh->suite, ks_full.client_handshake_traffic);
     auto expected_client_fin =
         tls13::finished_verify(hash, ks_full.client_handshake_traffic, th_at_sf);
@@ -841,45 +1109,70 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
     std::vector<uint8_t> plain_scratch;
     for (;;) {
         RawRecordSpan raw_rec;
-        if (!impl_->next_raw_record(client_fd, kHandshakeTimeoutMs, raw_rec)) {
+        RecvStatus rst = impl_->next_raw_record_ex(client_fd, kHandshakeTimeoutMs, raw_rec);
+        if (rst != RecvStatus::Ok) {
+            if (rst == RecvStatus::Malformed) {
+                send_hs_fatal_alert(10);  // unexpected_message
+            }
             return HandshakeOutcome::Failed;
         }
 
         if (raw_rec.data[0] == kRecordChangeCipherSpec) {
             if (!hs_pending.empty() || raw_rec.length != 6 || raw_rec.data[5] != 0x01) {
+                send_hs_fatal_alert(10);  // unexpected_message
                 return HandshakeOutcome::Failed;
             }
-            if (++ccs_seen > kMaxUselessRecords) return HandshakeOutcome::Failed;
+            if (++ccs_seen > kMaxUselessRecords) {
+                send_hs_fatal_alert(10);  // unexpected_message
+                return HandshakeOutcome::Failed;
+            }
             continue;
         }
         if (raw_rec.data[0] != kRecordApplicationData) {
+            if (raw_rec.data[0] != kRecordAlert) {
+                send_hs_fatal_alert(10);  // unexpected_message
+            }
             return HandshakeOutcome::Failed;
         }
         uint8_t inner_type = 0;
         if (!hs_reader.open_into(raw_rec.data, raw_rec.length, inner_type, plain_scratch)) {
+            send_hs_fatal_alert(20);  // bad_record_mac
             return HandshakeOutcome::Failed;
         }
         if (inner_type == kRecordChangeCipherSpec) {
             if (!hs_pending.empty() || plain_scratch.size() != 1 || plain_scratch[0] != 0x01) {
+                send_hs_fatal_alert(10);  // unexpected_message
                 return HandshakeOutcome::Failed;
             }
-            if (++ccs_seen > kMaxUselessRecords) return HandshakeOutcome::Failed;
+            if (++ccs_seen > kMaxUselessRecords) {
+                send_hs_fatal_alert(10);  // unexpected_message
+                return HandshakeOutcome::Failed;
+            }
             continue;
         }
+        if (inner_type == kRecordAlert) {
+            return HandshakeOutcome::Failed;
+        }
         if (inner_type != kRecordHandshake || plain_scratch.empty()) {
+            send_hs_fatal_alert(10);  // unexpected_message
             return HandshakeOutcome::Failed;
         }
         hs_pending.insert(hs_pending.end(), plain_scratch.begin(), plain_scratch.end());
-        if (hs_pending.size() > 65540) return HandshakeOutcome::Failed;
-        if (hs_pending[0] != kHsFinished) return HandshakeOutcome::Failed;
+        if (hs_pending.size() > 65540 || hs_pending[0] != kHsFinished) {
+            send_hs_fatal_alert(10);  // unexpected_message
+            return HandshakeOutcome::Failed;
+        }
         if (hs_pending.size() >= 4) {
             size_t fin_len =
                 (size_t(hs_pending[1]) << 16) | (size_t(hs_pending[2]) << 8) | hs_pending[3];
-            if (fin_len != expected_client_fin.size()) return HandshakeOutcome::Failed;
-            if (hs_pending.size() > 4 + fin_len) return HandshakeOutcome::Failed;
+            if (fin_len != expected_client_fin.size() || hs_pending.size() > 4 + fin_len) {
+                send_hs_fatal_alert(50);  // decode_error
+                return HandshakeOutcome::Failed;
+            }
             if (hs_pending.size() == 4 + fin_len) {
                 if (CRYPTO_memcmp(hs_pending.data() + 4, expected_client_fin.data(),
                                   fin_len) != 0) {
+                    send_hs_fatal_alert(51);  // decrypt_error
                     return HandshakeOutcome::Failed;
                 }
                 if (impl_->wire_head_ >= impl_->client_wire_.size()) {
@@ -894,17 +1187,34 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
     return HandshakeOutcome::Ok;
 }
 
-bool SessionEngine::read_client_into(int client_fd, std::vector<uint8_t>& out) {
+int SessionEngine::read_client_into_timeout(int client_fd, std::vector<uint8_t>& out,
+                                            int timeout_ms) {
     out.clear();
-    if (!impl_->app_reader || impl_->peer_closed) return false;
+    if (!impl_->app_reader || impl_->peer_closed) return 0;
+    const bool has_deadline = (timeout_ms >= 0);
+    const auto deadline =
+        has_deadline
+            ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms))
+            : std::chrono::steady_clock::time_point{};
     for (;;) {
+        int rem_ms = -1;
+        if (has_deadline) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return -1;
+            rem_ms = std::max(
+                1, static_cast<int>(
+                       std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                           .count()));
+        }
         RawRecordSpan raw_rec;
-        if (!impl_->next_raw_record(client_fd, -1, raw_rec)) return false;
-        if (raw_rec.data[0] != kRecordApplicationData) return false;
+        RecvStatus rst = impl_->next_raw_record_ex(client_fd, rem_ms, raw_rec);
+        if (rst == RecvStatus::Timeout) return -1;
+        if (rst != RecvStatus::Ok) return 0;
+        if (raw_rec.data[0] != kRecordApplicationData) return 0;
 
         uint8_t content_type = 0;
         if (!impl_->app_reader->open_into(raw_rec.data, raw_rec.length, content_type, out)) {
-            return false;
+            return 0;
         }
         if (impl_->wire_head_ >= impl_->client_wire_.size()) {
             impl_->client_wire_.clear();
@@ -914,17 +1224,17 @@ bool SessionEngine::read_client_into(int client_fd, std::vector<uint8_t>& out) {
         if (content_type == kRecordApplicationData) {
             if (out.empty()) {
                 if (++impl_->useless_records > kMaxUselessRecords) {
-                    return false;
+                    return 0;
                 }
                 continue;
             }
             impl_->useless_records = 0;
-            return true;
+            return 1;
         }
         if (content_type == kRecordAlert) {
             out.clear();
             impl_->peer_closed = true;
-            return false;
+            return 0;
         }
         if (content_type == kRecordHandshake && !out.empty() &&
             out[0] == kHsNewSessionTicket) {
@@ -932,8 +1242,12 @@ bool SessionEngine::read_client_into(int client_fd, std::vector<uint8_t>& out) {
             continue;
         }
         out.clear();
-        return false;
+        return 0;
     }
+}
+
+bool SessionEngine::read_client_into(int client_fd, std::vector<uint8_t>& out) {
+    return read_client_into_timeout(client_fd, out, -1) == 1;
 }
 
 std::optional<std::vector<uint8_t>> SessionEngine::read_client(int client_fd) {
@@ -1107,7 +1421,7 @@ bool ClientSessionEngine::handshake(int fd) {
         std::memcpy(srv_pub.data(),
                     sh_buf.data() + parsed_sh->share_offset + MLKEM768_CIPHERTEXT_BYTES,
                     32);
-        auto xss = x25519_shared(impl_->offer.x25519_private, srv_pub);
+        auto xss = x25519_shared(impl_->offer.mlkem768_x25519_private, srv_pub);
         if (!xss.has_value()) return false;
         tls_shared.reserve(64);
         tls_shared.insert(tls_shared.end(), kem_ss, kem_ss + sizeof(kem_ss));

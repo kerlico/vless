@@ -52,6 +52,8 @@ struct TrafficState {
     bool is_tls{false};
     int remaining_server_hello{-1};
     uint16_t cipher{0};
+    std::vector<uint8_t> server_hello_buf;  // reassembles fragmented ServerHello records
+    std::vector<uint8_t> header_peek_buf;   // buffers < 6B split initial TLS record headers
     DirectionState uplink;    // client -> server direction
     DirectionState downlink;  // server -> client direction
 
@@ -105,8 +107,13 @@ public:
     // Note: ALL returned bytes MUST be sent through the outer TLS 1.3 layer;
     // when `switch_outer_write_direct` is set to true, subsequent writes
     // AFTER this buffer bypass outer TLS 1.3 record framing!
+    // If `direct_tail` is non-null and `kCommandDirect` triggers at an interior
+    // inner-TLS-record boundary, the remaining raw bytes after that boundary are
+    // placed in `*direct_tail` so the caller sends them directly over raw TCP
+    // right after switching `outer_write_direct`.
     std::vector<uint8_t> seal_write(const uint8_t* plain, size_t length,
-                                    bool& switch_outer_write_direct);
+                                    bool& switch_outer_write_direct,
+                                    std::vector<uint8_t>* direct_tail = nullptr);
 
 private:
     void pump(bool& switch_outer_read_direct);
@@ -128,6 +135,11 @@ private:
     // Writer state (accessed only by the downlink/write thread).
     bool writer_padding_{true};
     bool uuid_written_{false};
+    bool writer_tls_desynced_{false};
+    bool writer_in_app_data_{false};
+    uint8_t writer_rec_hdr_[5]{};
+    size_t writer_rec_hdr_len_{0};
+    size_t writer_rec_rem_{0};
 };
 
 }  // namespace kerlico::vless::vision

@@ -63,6 +63,18 @@ std::optional<std::array<uint8_t, 32>> verify_reality_ed25519_cert(
     const uint8_t* der, size_t der_len,
     const std::array<uint8_t, kAuthKeyLength>& auth_key);
 
+struct TargetPostHsProfile {
+    bool probed{false};
+    bool saw_ccs{false};
+    std::vector<size_t> post_hs_record_lens;  // wire lengths (5 + payload) of post-handshake NSTs
+};
+
+// Best-effort TLS 1.3 probe over an already-connected target socket (does not
+// close `dest_fd`) to detect target CCS presence and post-handshake
+// NewSessionTicket record lengths within `timeout_ms`.
+TargetPostHsProfile probe_target_post_hs(int dest_fd, const std::string& server_name,
+                                         int timeout_ms = 3000);
+
 class SessionEngine {
 public:
     SessionEngine(std::array<uint8_t, 32> private_key, ClientHello hello,
@@ -76,6 +88,10 @@ public:
     // Pre-seeds any wire bytes already read behind the ClientHello record.
     void seed_client_wire(const uint8_t* data, size_t length);
 
+    // Supplies cached post-handshake target profile (CCS + NST record lengths)
+    // so dummy post-handshake records mirror the real target after server Finished.
+    void set_target_post_hs(const TargetPostHsProfile& profile);
+
     // Drives the REALITY server handshake against `client_fd` and `dest_fd`.
     HandshakeOutcome run_ex(int client_fd, int dest_fd,
                             std::vector<uint8_t>& captured_dest);
@@ -88,6 +104,9 @@ public:
     // `kCommandDirect` transition!). Returns nullopt on EOF/close_notify/error.
     std::optional<std::vector<uint8_t>> read_client(int client_fd);
     bool read_client_into(int client_fd, std::vector<uint8_t>& out);
+    // Timed read for protocol sniffing: returns 1 on data, 0 on EOF/error,
+    // or -1 on timeout (preserving any unread/partial wire bytes).
+    int read_client_into_timeout(int client_fd, std::vector<uint8_t>& out, int timeout_ms);
 
     // Encrypts `payload` into TLS 1.3 ApplicationData record(s) (<= 16384B each)
     // and writes them atomically to `client_fd`. Thread-safe with `read_client`.

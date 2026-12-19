@@ -31,9 +31,19 @@ using HeaderList = std::vector<std::pair<std::string, std::string>>;
 
 class H2Connection;
 
+enum class ReadBodyStatus : uint8_t {
+    Ok,
+    TooLarge,
+    Failed,
+};
+
+struct H2StreamState;
+
 class H2Stream {
 public:
     H2Stream(std::shared_ptr<H2Connection> conn, uint32_t stream_id);
+    H2Stream(std::shared_ptr<H2Connection> conn, uint32_t stream_id,
+             std::shared_ptr<H2StreamState> state);
     ~H2Stream();
 
     uint32_t id() const { return stream_id_; }
@@ -52,8 +62,17 @@ public:
     // returns 0 on RST_STREAM or sudden connection drop before END_STREAM.
     size_t read_body(uint8_t* buffer, size_t capacity, bool& failed);
 
+    // Timed body read for protocol sniffing: returns >0 bytes read, 0 on EOF/error
+    // (sets `failed` on error), or -1 on timeout (`timeout_ms >= 0`).
+    int64_t read_body_timeout(uint8_t* buffer, size_t capacity, int timeout_ms,
+                              bool& failed);
+
     // Reads the complete body up to `max_bytes` until END_STREAM.
     std::optional<std::vector<uint8_t>> read_all_body(size_t max_bytes);
+
+    // Reads the complete body up to `max_bytes`, distinguishing TooLarge (413)
+    // from stream/connection errors (400).
+    ReadBodyStatus read_all_body_ex(size_t max_bytes, std::vector<uint8_t>& out);
 
     // Writes `DATA` frame(s), respecting connection & stream flow-control windows.
     bool write_body(const uint8_t* data, size_t length, bool end_stream = false);
@@ -64,9 +83,14 @@ public:
     // Resets the stream (`RST_STREAM` CANCEL) if still open.
     void cancel();
 
+    // Registers a callback invoked once if the peer resets this stream or the
+    // underlying H2 connection closes.
+    void set_close_callback(std::function<void()> cb);
+
 private:
     std::shared_ptr<H2Connection> conn_;
     uint32_t stream_id_;
+    std::shared_ptr<H2StreamState> state_;
 };
 
 class H2Connection : public std::enable_shared_from_this<H2Connection> {
@@ -89,6 +113,7 @@ public:
                                           bool end_stream);
 
     bool is_open() const;
+    size_t active_stream_count() const;
     void shutdown();
 
 private:

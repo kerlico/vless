@@ -102,7 +102,8 @@ struct ClientHelloOffer {
     std::vector<uint8_t> record;                    // full TLS record to write on wire
     std::vector<uint8_t> handshake;                 // ClientHello message (for transcript)
     std::array<uint8_t, kAuthKeyLength> auth_key{};
-    std::array<uint8_t, 32> x25519_private{};
+    std::array<uint8_t, 32> x25519_private{};           // ephemeral private key for 0x001d & auth
+    std::array<uint8_t, 32> mlkem768_x25519_private{};  // independent X25519 key for 0x11ec
     std::array<uint8_t, 64> mlkem768_seed{};
     std::vector<std::string> alpn_protocols;
 };

@@ -153,6 +153,130 @@ int main() {
         assert(recovered == big_app);
     }
 
+    // P1: Inner TLS 1.2 >8 KiB ApplicationData record MUST emit kCommandEnd on
+    // its final chunk (not kCommandContinue forever!) without triggering direct splice.
+    {
+        VisionCodec writer(uuid);
+        VisionCodec reader(uuid);
+        std::vector<uint8_t> sh12 = {0x16, 0x03, 0x03, 0x00, 0x4a, 0x02};
+        sh12.resize(79, 0);
+        sh12[44] = 0xc0; sh12[45] = 0x2f;  // TLS 1.2 cipher, no 0x002b TLS 1.3 ext
+
+        bool sw_w = false, sw_r = false;
+        auto w0 = writer.seal_write(sh12.data(), sh12.size(), sw_w);
+        assert(!sw_w && writer.writer_is_padding());
+        reader.push_wire(w0.data(), w0.size(), sw_r);
+        assert(!sw_r);
+        std::vector<uint8_t> sink(sh12.size());
+        assert(reader.pop_plain(sink.data(), sink.size()) == sh12.size());
+
+        // 12 KiB inner TLS 1.2 ApplicationData record (> kMaxChunkContent = 8171)
+        std::vector<uint8_t> big_tls12(5 + 12288, 0x5A);
+        big_tls12[0] = 0x17; big_tls12[1] = 0x03; big_tls12[2] = 0x03;
+        big_tls12[3] = 0x30; big_tls12[4] = 0x00;
+        auto w1 = writer.seal_write(big_tls12.data(), big_tls12.size(), sw_w);
+        assert(!sw_w);                   // TLS 1.2 uses kCommandEnd, NOT kCommandDirect!
+        assert(!writer.writer_is_padding());
+        reader.push_wire(w1.data(), w1.size(), sw_r);
+        assert(!sw_r);
+        assert(reader.unpad_finished());
+        std::vector<uint8_t> rec12(big_tls12.size());
+        assert(reader.pop_plain(rec12.data(), rec12.size()) == big_tls12.size());
+        assert(rec12 == big_tls12);
+    }
+
+    // P1: Back-to-back 16 KiB inner TLS 1.3 ApplicationData records split across
+    // non-aligned 16384B chunks MUST trigger kCommandDirect + direct_tail!
+    {
+        VisionCodec writer(uuid);
+        VisionCodec reader(uuid);
+        std::vector<uint8_t> sh = {0x16, 0x03, 0x03, 0x00, 0x4a, 0x02};
+        sh.resize(79, 0);
+        sh[44] = 0x13; sh[45] = 0x01;
+        const uint8_t marker[] = {0x00, 0x2b, 0x00, 0x02, 0x03, 0x04};
+        std::memcpy(sh.data() + 60, marker, sizeof(marker));
+
+        bool sw_w = false, sw_r = false;
+        auto w0 = writer.seal_write(sh.data(), sh.size(), sw_w);
+        reader.push_wire(w0.data(), w0.size(), sw_r);
+        std::vector<uint8_t> sink(sh.size());
+        assert(reader.pop_plain(sink.data(), sink.size()) == sh.size());
+
+        // Two back-to-back 16406-byte records (5 + 16401 each = 32812 bytes total)
+        std::vector<uint8_t> stream_app;
+        stream_app.reserve(32812);
+        for (int r = 0; r < 2; ++r) {
+            uint16_t rlen = 16401;
+            stream_app.insert(stream_app.end(),
+                              {0x17, 0x03, 0x03, static_cast<uint8_t>(rlen >> 8),
+                               static_cast<uint8_t>(rlen & 0xFF)});
+            stream_app.insert(stream_app.end(), rlen, static_cast<uint8_t>(0x30 + r));
+        }
+
+        // Feed in 16384B + 16384B + 44B non-aligned chunks (simulating socket recv!).
+        std::vector<uint8_t> direct_tail;
+        auto w1 = writer.seal_write(stream_app.data(), 16384, sw_w, &direct_tail);
+        assert(!sw_w && writer.writer_is_padding() && direct_tail.empty());
+
+        auto w2 = writer.seal_write(stream_app.data() + 16384, 16384, sw_w, &direct_tail);
+        assert(sw_w);                        // switched to kCommandDirect at Rec1 boundary!
+        assert(!writer.writer_is_padding());
+        assert(direct_tail.size() == 16362); // Rec2 bytes ready for raw TCP send!
+
+        bool saw_direct = false;
+        reader.push_wire(w1.data(), w1.size(), sw_r);
+        assert(!sw_r);
+        reader.push_wire(w2.data(), w2.size(), sw_r);
+        saw_direct = sw_r;
+        assert(saw_direct);
+        assert(reader.unpad_finished());
+
+        std::vector<uint8_t> recovered;
+        uint8_t tmp[4096];
+        while (reader.has_plain()) {
+            size_t n = reader.pop_plain(tmp, sizeof(tmp));
+            recovered.insert(recovered.end(), tmp, tmp + n);
+        }
+        // Append raw direct_tail + final 44B chunk (sent directly over raw TCP).
+        recovered.insert(recovered.end(), direct_tail.begin(), direct_tail.end());
+        recovered.insert(recovered.end(), stream_app.begin() + 32768, stream_app.end());
+        assert(recovered == stream_app);
+    }
+
+    // P1: Fragmented ServerHello split across two chunks (including splitting
+    // the 6-byte supported_versions marker and splitting the 5-byte TLS header).
+    {
+        std::vector<uint8_t> sh = {0x16, 0x03, 0x03, 0x00, 0x4a, 0x02};
+        sh.resize(79, 0);
+        sh[44] = 0x13; sh[45] = 0x02;
+        const uint8_t marker[] = {0x00, 0x2b, 0x00, 0x02, 0x03, 0x04};
+        std::memcpy(sh.data() + 60, marker, sizeof(marker));
+
+        // Split right in the middle of the 6-byte marker (offset 63).
+        TrafficState st_split(uuid);
+        filter_tls(sh.data(), 63, st_split);
+        assert(st_split.is_tls12_or_above && !st_split.enable_xtls);
+        filter_tls(sh.data() + 63, sh.size() - 63, st_split);
+        assert(st_split.enable_xtls && st_split.cipher == 0x1302 &&
+               st_split.packets_to_filter == 0);
+
+        // Split inside the 5-byte TLS record header (3B + rest).
+        TrafficState st_hdr_split(uuid);
+        filter_tls(sh.data(), 3, st_hdr_split);
+        filter_tls(sh.data() + 3, sh.size() - 3, st_hdr_split);
+        assert(st_hdr_split.is_tls && st_hdr_split.is_tls12_or_above &&
+               st_hdr_split.enable_xtls && st_hdr_split.cipher == 0x1302);
+
+        // Split TLS 1.2 ServerHello (no 0x0304 marker).
+        std::vector<uint8_t> sh12 = {0x16, 0x03, 0x03, 0x00, 0x4a, 0x02};
+        sh12.resize(79, 0);
+        TrafficState st12_split(uuid);
+        filter_tls(sh12.data(), 40, st12_split);
+        filter_tls(sh12.data() + 40, sh12.size() - 40, st12_split);
+        assert(st12_split.is_tls12_or_above && !st12_split.enable_xtls &&
+               st12_split.packets_to_filter == 0);
+    }
+
     std::printf("vision protocol tests ok\n");
     return 0;
 }

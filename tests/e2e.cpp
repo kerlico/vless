@@ -379,6 +379,15 @@ int main() {
     // 4. Local UDP echo server.
     LocalUdpEchoServer udp_origin_server;
 
+    // 5. Server-first banner origin server (sends banner immediately without waiting
+    //    for client bytes, testing InboundStream::read_sniff + deferred Vision header!).
+    LocalTcpServer banner_origin_server([](int cfd) {
+        const char* banner = "220 SERVER_FIRST_BANNER\r\n";
+        (void)::send(cfd, banner, std::strlen(banner), 0);
+        uint8_t sink[64];
+        (void)::recv(cfd, sink, sizeof(sink), 0);
+    });
+
     // REALITY server X25519 keypair.
     std::array<uint8_t, 32> reality_priv{}, reality_pub{};
     X25519_keypair(reality_pub.data(), reality_priv.data());
@@ -398,6 +407,10 @@ int main() {
     // TEST SUITE A: VLESS + TCP + XTLS-Vision + REALITY
     // =========================================================================
     {
+        NodeRoute sniff_route;
+        sniff_route.sniff = true;
+        outbound.set_node_route("vless-tcp-node", sniff_route);
+
         VlessInbound inbound("vless-tcp-node", outbound, stats);
         // Test BOTH standard UUID and Xray custom string UUIDv5!
         assert(inbound.add_user({"alice@example.com",
@@ -685,6 +698,159 @@ int main() {
                 assert(std::memcmp(rbuf, expected.data(), rn) == 0);
             }
         }
+
+        // A6. Server-first protocol over TCP+Vision with `sniff: true`!
+        //     Exercises BOTH `VlessServerTcpStream::read_sniff` AND deferred
+        //     Vision header flush on `VlessClientTcpStream::read()`!
+        {
+            auto s = land(Destination{"127.0.0.1", banner_origin_server.port(),
+                                      Transport::Tcp});
+            assert(s != nullptr);
+            const char* expected = "220 SERVER_FIRST_BANNER\r\n";
+            char got[64] = {0};
+            read_exact_stream(*s, reinterpret_cast<uint8_t*>(got), std::strlen(expected));
+            assert(std::memcmp(got, expected, std::strlen(expected)) == 0);
+        }
+
+        // A7. Vision + CommandMux: allow empty-flow id=0 XUDP with GlobalID,
+        //     and reject smuggled TCP over Vision + CommandMux!
+        {
+            auto dial_raw_reality = [&]()
+                -> std::pair<int, std::shared_ptr<reality::ClientSessionEngine>> {
+                int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+                assert(fd >= 0);
+                sockaddr_in sin{};
+                sin.sin_family = AF_INET;
+                sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                sin.sin_port = htons(vless_port);
+                assert(::connect(fd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
+                uint32_t now = static_cast<uint32_t>(
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count());
+                auto offer = reality::build_client_offer(
+                    reality_pub, sid, "www.example.com", {"h2", "http/1.1"}, now);
+                assert(offer.has_value());
+                auto eng = std::make_shared<reality::ClientSessionEngine>(std::move(*offer));
+                assert(eng->handshake(fd));
+                return {fd, eng};
+            };
+
+            // 7a. Empty-flow XUDP with non-zero 8-byte GlobalID across two SessionIDs.
+            {
+                auto [fd, eng] = dial_raw_reality();
+                vl::Request req;
+                req.user_id =
+                    vl::parse_uuid("b831381d-6324-4d53-ad4f-8cda48b30811").value();
+                req.command = vl::CommandMux;
+                req.flow = "";  // empty flow XUDP for a Vision account!
+                auto req_wire = vl::encode_request(req).value();
+
+                vl::MuxFrame mf1;
+                mf1.id = 0;
+                mf1.status = vl::kMuxStatusNew;
+                mf1.option = vl::kMuxOptionData;
+                mf1.network = vl::kMuxNetUdp;
+                mf1.host = "127.0.0.1";
+                mf1.port = udp_origin_server.port();
+                mf1.has_target = true;
+                mf1.has_global_id = true;
+                mf1.global_id = {1, 2, 3, 4, 5, 6, 7, 8};
+                const char* p1 = "xudp-gid-1";
+                mf1.payload.assign(p1, p1 + std::strlen(p1));
+                auto mf1_wire = vl::encode_mux_frame(mf1).value();
+
+                std::vector<uint8_t> first = req_wire;
+                first.insert(first.end(), mf1_wire.begin(), mf1_wire.end());
+                assert(eng->write_server(fd, first.data(), first.size()));
+
+                std::vector<uint8_t> rx;
+                bool resp_stripped = false;
+                auto pull_mux = [&]() -> vl::MuxFrame {
+                    for (;;) {
+                        if (resp_stripped) {
+                            vl::MuxFrame f;
+                            size_t used = 0;
+                            auto st = vl::try_decode_mux_frame(rx.data(), rx.size(), f, used);
+                            if (st == vl::ParseStatus::Ok) {
+                                rx.erase(rx.begin(), rx.begin() + static_cast<ptrdiff_t>(used));
+                                return f;
+                            }
+                            assert(st == vl::ParseStatus::NeedMore);
+                        }
+                        auto chunk = eng->read_server(fd);
+                        assert(chunk.has_value());
+                        rx.insert(rx.end(), chunk->begin(), chunk->end());
+                        if (!resp_stripped && rx.size() >= 2) {
+                            assert(rx[0] == 0x00 && rx[1] == 0x00);
+                            rx.erase(rx.begin(), rx.begin() + 2);
+                            resp_stripped = true;
+                        }
+                    }
+                };
+
+                auto r1 = pull_mux();
+                std::string got1(reinterpret_cast<const char*>(r1.payload.data()),
+                                 r1.payload.size());
+                assert(r1.id == 0 && got1 == "UDP_ECHO:xudp-gid-1");
+
+                // Reuse the same GlobalID on a second SessionID=2.
+                vl::MuxFrame mf2 = mf1;
+                mf2.id = 2;
+                const char* p2 = "xudp-gid-2";
+                mf2.payload.assign(p2, p2 + std::strlen(p2));
+                auto mf2_wire = vl::encode_mux_frame(mf2).value();
+                assert(eng->write_server(fd, mf2_wire.data(), mf2_wire.size()));
+
+                auto r2 = pull_mux();
+                std::string got2(reinterpret_cast<const char*>(r2.payload.data()),
+                                 r2.payload.size());
+                assert(r2.id == 2 && got2 == "UDP_ECHO:xudp-gid-2");
+                ::close(fd);
+            }
+
+            // 7b. Smuggled TCP over Vision + CommandMux MUST be rejected!
+            {
+                auto [fd, eng] = dial_raw_reality();
+                vl::Request req;
+                req.user_id =
+                    vl::parse_uuid("b831381d-6324-4d53-ad4f-8cda48b30811").value();
+                req.command = vl::CommandMux;
+                req.flow = "";
+                auto req_wire = vl::encode_request(req).value();
+
+                vl::MuxFrame bad_tcp;
+                bad_tcp.id = 5;
+                bad_tcp.status = vl::kMuxStatusNew;
+                bad_tcp.option = vl::kMuxOptionData;
+                bad_tcp.network = vl::kMuxNetTcp;
+                bad_tcp.host = "127.0.0.1";
+                bad_tcp.port = plain_echo_server.port();
+                bad_tcp.has_target = true;
+                bad_tcp.payload = {'s', 'm', 'u', 'g', 'g', 'l', 'e'};
+                auto bad_wire = vl::encode_mux_frame(bad_tcp).value();
+
+                std::vector<uint8_t> out = req_wire;
+                out.insert(out.end(), bad_wire.begin(), bad_wire.end());
+                assert(eng->write_server(fd, out.data(), out.size()));
+
+                std::vector<uint8_t> rx;
+                while (auto chunk = eng->read_server(fd)) {
+                    rx.insert(rx.end(), chunk->begin(), chunk->end());
+                }
+                // Either closed cleanly or returned [0x00, 0x00] + MuxStatusEnd|Error.
+                if (rx.size() > 2) {
+                    assert(rx[0] == 0x00 && rx[1] == 0x00);
+                    vl::MuxFrame ef;
+                    size_t used = 0;
+                    assert(vl::try_decode_mux_frame(rx.data() + 2, rx.size() - 2, ef, used) ==
+                           vl::ParseStatus::Ok);
+                    assert(ef.id == 5 && ef.status == vl::kMuxStatusEnd &&
+                           (ef.option & vl::kMuxOptionError) != 0);
+                }
+                ::close(fd);
+            }
+        }
     }
 
     // =========================================================================
@@ -729,6 +895,10 @@ int main() {
     // TEST SUITE C: VLESS + XHTTP (H2) + REALITY (`stream-one`, `stream-up`, `packet-up`)
     // =========================================================================
     {
+        NodeRoute xsniff_route;
+        xsniff_route.sniff = true;
+        outbound.set_node_route("vless-xhttp-node", xsniff_route);
+
         VlessInbound xhttp_inbound("vless-xhttp-node", outbound, stats);
         assert(xhttp_inbound.add_user({"xhttp@example.com",
                                        "b831381d-6324-4d53-ad4f-8cda48b30811", ""}));
@@ -737,6 +907,7 @@ int main() {
         xopts.network = "xhttp";
         xopts.xhttp_path = "/xhttp-api";
         xopts.xhttp_mode = "auto";
+        xopts.xhttp_pairing_timeout_ms = 200;  // fast deterministic test timeout
         assert(xhttp_inbound.listen_ex("127.0.0.1", 0, priv_b64, {"www.example.com"},
                                        {sid}, "127.0.0.1", decoy_server.port(), xopts));
         uint16_t xport = xhttp_inbound.bound_port();
@@ -871,6 +1042,198 @@ int main() {
             std::string actual(reinterpret_cast<const char*>(got.data() + 2),
                                expected.size());
             assert(actual == expected);
+
+            // C3. XHTTP H2 stream erasure on close + OPTIONS CORS preflight +
+            //     413 oversized packet-up POST rejection!
+            for (int i = 0; i < 8; ++i) {
+                auto opt_s = up_h2->open_stream(
+                    "OPTIONS", "https", "www.example.com",
+                    "/xhttp-api/" + sess,
+                    {{"origin", "https://app.example.com"},
+                     {"access-control-request-method", "POST"}},
+                    /*end_stream=*/true);
+                assert(opt_s != nullptr);
+                assert(opt_s->wait_response_status() == 200);
+                assert(opt_s->header("access-control-allow-methods").has_value());
+            }
+            // All completed POST + OPTIONS streams on `up_h2` must be erased!
+            assert(up_h2->active_stream_count() == 0);
+
+            // Oversized (> 1 MiB) packet-up POST must be rejected with HTTP 413!
+            {
+                std::vector<uint8_t> huge(1024 * 1024 + 1024, 0x77);
+                std::string p = "/xhttp-api/" + xhttp::generate_session_uuid() + "/0";
+                auto big_s = up_h2->open_stream(
+                    "POST", "https", "www.example.com", p,
+                    {{"content-length", std::to_string(huge.size())}}, false);
+                assert(big_s != nullptr);
+                (void)big_s->write_body(huge.data(), huge.size(), true);
+                assert(big_s->wait_response_status() == 413);
+            }
+            assert(up_h2->active_stream_count() == 0);
+
+            // C4. P0-7: Unpaired GET times out at pairing_timeout (200ms), while
+            //     a PAIRED packet-up session survives > 2x pairing_timeout (450ms)
+            //     with ZERO uplink activity!
+            {
+                std::string unpaired = xhttp::generate_session_uuid();
+                auto u_get = down_h2->open_stream(
+                    "GET", "https", "www.example.com", "/xhttp-api/" + unpaired, {}, true);
+                assert(u_get != nullptr && u_get->wait_response_status() == 200);
+                uint8_t u_tmp[64];
+                bool u_failed = false;
+                size_t u_n = u_get->read_body(u_tmp, sizeof(u_tmp), u_failed);
+                assert(u_n == 0);  // closed cleanly after pairing timeout!
+            }
+            {
+                std::string paired_sess = xhttp::generate_session_uuid();
+                auto p_get = down_h2->open_stream(
+                    "GET", "https", "www.example.com", "/xhttp-api/" + paired_sess, {}, true);
+                assert(p_get != nullptr && p_get->wait_response_status() == 200);
+
+                // Pair via POST seq=0 (VLESS header).
+                auto p0 = up_h2->open_stream(
+                    "POST", "https", "www.example.com",
+                    "/xhttp-api/" + paired_sess + "/0",
+                    {{"content-length", std::to_string(vreq_bytes.size())}}, false);
+                assert(p0 != nullptr &&
+                       p0->write_body(vreq_bytes.data(), vreq_bytes.size(), true) &&
+                       p0->wait_response_status() == 200);
+
+                // Stay idle on uplink for 450ms (> 2x the 200ms pairing timeout!).
+                std::this_thread::sleep_for(std::chrono::milliseconds(450));
+
+                const char* msg = "SURVIVED_IDLE_UPLINK";
+                auto p1 = up_h2->open_stream(
+                    "POST", "https", "www.example.com",
+                    "/xhttp-api/" + paired_sess + "/1",
+                    {{"content-length", std::to_string(std::strlen(msg))}}, false);
+                assert(p1 != nullptr &&
+                       p1->write_body(reinterpret_cast<const uint8_t*>(msg),
+                                      std::strlen(msg), true) &&
+                       p1->wait_response_status() == 200);
+
+                std::vector<uint8_t> pgot;
+                while (pgot.size() < 2 + std::strlen(msg)) {
+                    uint8_t buf[128];
+                    bool failed = false;
+                    size_t n = p_get->read_body(buf, sizeof(buf), failed);
+                    assert(!failed && n > 0);
+                    pgot.insert(pgot.end(), buf, buf + n);
+                }
+                assert(pgot[0] == 0x00 && pgot[1] == 0x00);
+                assert(std::memcmp(pgot.data() + 2, msg, std::strlen(msg)) == 0);
+                p_get->cancel();
+            }
+
+            // C5. Server-first banner over XHTTP stream-one with `sniff: true`!
+            {
+                VlessLandingConfig bcfg;
+                bcfg.address = "127.0.0.1";
+                bcfg.port = xport;
+                bcfg.uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+                bcfg.network = "xhttp";
+                bcfg.xhttp_path = "/xhttp-api";
+                bcfg.xhttp_mode = "stream-one";
+                bcfg.server_name = "www.example.com";
+                bcfg.public_key = pub_b64;
+                bcfg.short_id = "0011223344556677";
+                auto bs = make_vless_landing(bcfg)(
+                    Destination{"127.0.0.1", banner_origin_server.port(), Transport::Tcp});
+                assert(bs != nullptr);
+                const char* exp = "220 SERVER_FIRST_BANNER\r\n";
+                char bgot[64] = {0};
+                read_exact_stream(*bs, reinterpret_cast<uint8_t*>(bgot), std::strlen(exp));
+                assert(std::memcmp(bgot, exp, std::strlen(exp)) == 0);
+            }
+
+            // C6. Mux TCP >65535B write chunking + duplicate SessionID cleanup!
+            {
+                auto mux_s = up_h2->open_stream(
+                    "POST", "https", "www.example.com", "/xhttp-api/",
+                    {{"content-type", "application/grpc"}}, false);
+                assert(mux_s != nullptr && mux_s->wait_response_status() == 200);
+
+                vl::Request mreq;
+                mreq.user_id =
+                    vl::parse_uuid("b831381d-6324-4d53-ad4f-8cda48b30811").value();
+                mreq.command = vl::CommandMux;
+                auto mreq_wire = vl::encode_request(mreq).value();
+                assert(mux_s->write_body(mreq_wire.data(), mreq_wire.size(), false));
+
+                vl::MuxFrame mnew;
+                mnew.id = 42;
+                mnew.status = vl::kMuxStatusNew;
+                mnew.network = vl::kMuxNetTcp;
+                mnew.host = "127.0.0.1";
+                mnew.port = plain_echo_server.port();
+                mnew.has_target = true;
+                auto mnew_wire = vl::encode_mux_frame(mnew).value();
+                assert(mux_s->write_body(mnew_wire.data(), mnew_wire.size(), false));
+
+                // Send 96 KiB (> 65535B) in chunked Mux TCP frames and verify exact echo!
+                std::vector<uint8_t> big_mux(96 * 1024);
+                for (size_t i = 0; i < big_mux.size(); ++i) {
+                    big_mux[i] = static_cast<uint8_t>((i * 53 + 11) & 0xFF);
+                }
+                auto big_wire =
+                    vl::encode_mux_tcp_chunks(42, big_mux.data(), big_mux.size()).value();
+                assert(mux_s->write_body(big_wire.data(), big_wire.size(), false));
+
+                std::vector<uint8_t> rx;
+                bool resp_done = false;
+                auto pull_h2_mux = [&]() -> vl::MuxFrame {
+                    for (;;) {
+                        if (resp_done) {
+                            vl::MuxFrame f;
+                            size_t used = 0;
+                            auto st = vl::try_decode_mux_frame(rx.data(), rx.size(), f, used);
+                            if (st == vl::ParseStatus::Ok) {
+                                rx.erase(rx.begin(), rx.begin() + static_cast<ptrdiff_t>(used));
+                                return f;
+                            }
+                            assert(st == vl::ParseStatus::NeedMore);
+                        }
+                        uint8_t tmp[16384];
+                        bool failed = false;
+                        size_t n = mux_s->read_body(tmp, sizeof(tmp), failed);
+                        assert(!failed && n > 0);
+                        rx.insert(rx.end(), tmp, tmp + n);
+                        if (!resp_done && rx.size() >= 2) {
+                            assert(rx[0] == 0x00 && rx[1] == 0x00);
+                            rx.erase(rx.begin(), rx.begin() + 2);
+                            resp_done = true;
+                        }
+                    }
+                };
+
+                std::vector<uint8_t> echoed;
+                while (echoed.size() < big_mux.size()) {
+                    auto f = pull_h2_mux();
+                    assert(f.id == 42 && f.status == vl::kMuxStatusKeep);
+                    echoed.insert(echoed.end(), f.payload.begin(), f.payload.end());
+                }
+                assert(echoed == big_mux);
+
+                // Duplicate SessionID=42 (Xray#5110) without closing old id=42 first.
+                vl::MuxFrame dup_new = mnew;
+                dup_new.option = vl::kMuxOptionData;
+                const char* dup_msg = "DUP_SESSION_REPLACED";
+                dup_new.payload.assign(dup_msg, dup_msg + std::strlen(dup_msg));
+                auto dup_wire = vl::encode_mux_frame(dup_new).value();
+                assert(mux_s->write_body(dup_wire.data(), dup_wire.size(), false));
+
+                std::string dup_got;
+                while (dup_got.size() < std::strlen(dup_msg)) {
+                    auto f = pull_h2_mux();
+                    if (f.id == 42 && (f.option & vl::kMuxOptionData) != 0) {
+                        dup_got.append(reinterpret_cast<const char*>(f.payload.data()),
+                                       f.payload.size());
+                    }
+                }
+                assert(dup_got == dup_msg);
+                mux_s->cancel();
+            }
 
             down_h2->shutdown();
             up_h2->shutdown();
