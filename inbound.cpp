@@ -1,4 +1,5 @@
 #include "inbound.hpp"
+#include "../../core/socket_tune.hpp"
 
 #include "reality.hpp"
 #include "reality_engine.hpp"
@@ -53,12 +54,7 @@ int send_flags() {
 }
 
 void configure_tcp_socket(int fd) {
-#ifdef SO_NOSIGPIPE
-    int one = 1;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-    int nodelay = 1;
-    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    kerlico::tune_tcp_socket(fd);
 }
 
 std::string strip_brackets(const std::string& host) {
