@@ -26,17 +26,17 @@ target_link_libraries(vision_tests PRIVATE kerlico-vless)
 add_test(NAME vision COMMAND vision_tests)
 
 add_executable(reality_tests tests/reality.cpp)
-target_link_libraries(reality_tests PRIVATE kerlico-vless kerlico-crypto)
+target_link_libraries(reality_tests PRIVATE kerlico-vless)
 target_include_directories(reality_tests PRIVATE ${CMAKE_SOURCE_DIR}/third_party/boringssl/include)
 add_test(NAME reality COMMAND reality_tests)
 
 add_executable(tls13_tests tests/tls13.cpp)
-target_link_libraries(tls13_tests PRIVATE kerlico-vless kerlico-crypto)
+target_link_libraries(tls13_tests PRIVATE kerlico-vless)
 target_include_directories(tls13_tests PRIVATE ${CMAKE_SOURCE_DIR}/third_party/boringssl/include)
 add_test(NAME tls13 COMMAND tls13_tests)
 
 add_executable(vless_e2e_tests tests/e2e.cpp)
-target_link_libraries(vless_e2e_tests PRIVATE kerlico-vless kerlico-ssl kerlico-crypto kerlico-outbound kerlico-dns)
+target_link_libraries(vless_e2e_tests PRIVATE kerlico-vless)
 target_include_directories(vless_e2e_tests PRIVATE
   ${CMAKE_SOURCE_DIR}/third_party/boringssl/include
   ${CMAKE_SOURCE_DIR}/third_party/lsquic/src/lshpack

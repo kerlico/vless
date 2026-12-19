@@ -1,6 +1,7 @@
 #include "vision.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <sys/random.h>
 
 namespace kerlico::vless::vision {
@@ -12,11 +13,93 @@ const uint8_t kTlsServerHandshakeStart[] = {0x16, 0x03, 0x03};
 // supported_versions(0x002b) ext in ServerHello with 0x0304 (TLS 1.3)
 const uint8_t kTls13SupportedVersions[] = {0x00, 0x2b, 0x00, 0x02, 0x03, 0x04};
 
+struct FastThreadRng {
+    uint64_t s[4]{};
+
+    static uint64_t splitmix64(uint64_t& x) noexcept {
+        uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+
+    static uint64_t rotl(uint64_t x, int k) noexcept {
+        return (x << k) | (x >> (64 - k));
+    }
+
+    FastThreadRng() noexcept {
+        if (::getentropy(s, sizeof(s)) != 0 || (s[0] | s[1] | s[2] | s[3]) == 0) {
+            uint64_t seed = 0;
+            (void)::getentropy(&seed, sizeof(seed));
+            seed ^= static_cast<uint64_t>(
+                        std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this));
+            for (uint64_t& word : s) {
+                word = splitmix64(seed);
+            }
+        }
+    }
+
+    uint64_t next_u64() noexcept {
+        const uint64_t result = rotl(s[1] * 5, 7) * 9;
+        const uint64_t t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = rotl(s[3], 45);
+        return result;
+    }
+
+    uint32_t next_u32() noexcept {
+        return static_cast<uint32_t>(next_u64() >> 32);
+    }
+};
+
 int random_below(int max) {
     if (max <= 0) return 0;
-    uint32_t value = 0;
-    (void)::getentropy(&value, sizeof(value));
-    return static_cast<int>(value % static_cast<uint32_t>(max));
+    thread_local FastThreadRng rng;
+    return static_cast<int>((static_cast<uint64_t>(rng.next_u32()) *
+                             static_cast<uint64_t>(static_cast<uint32_t>(max))) >>
+                            32);
+}
+
+void pad_append(std::vector<uint8_t>& out, uint8_t command, const uint8_t* content,
+                size_t length, bool include_uuid,
+                const std::array<uint8_t, 16>& uuid, bool long_padding) {
+    int padding_len = 0;
+    if (long_padding && length < 900) {
+        padding_len = random_below(kSeedLongMax) + kSeedLongBase - static_cast<int>(length);
+    } else {
+        padding_len = random_below(kSeedShortMax);
+    }
+    const int cap = 8192 - 21 - static_cast<int>(length);
+    if (padding_len > cap) padding_len = cap;
+    if (padding_len < 0) padding_len = 0;
+
+    const size_t uuid_len = include_uuid ? 16 : 0;
+    const size_t pad_bytes = static_cast<size_t>(padding_len);
+    const size_t base = out.size();
+    out.resize(base + uuid_len + 5 + length + pad_bytes);
+    uint8_t* dst = out.data() + base;
+    if (include_uuid) {
+        std::memcpy(dst, uuid.data(), 16);
+        dst += 16;
+    }
+    dst[0] = command;
+    dst[1] = static_cast<uint8_t>(length >> 8);
+    dst[2] = static_cast<uint8_t>(length);
+    dst[3] = static_cast<uint8_t>(padding_len >> 8);
+    dst[4] = static_cast<uint8_t>(padding_len);
+    dst += 5;
+    if (content != nullptr && length > 0) {
+        std::memcpy(dst, content, length);
+        dst += length;
+    }
+    if (pad_bytes > 0) {
+        std::memset(dst, 0, pad_bytes);
+    }
 }
 
 }  // namespace
@@ -82,30 +165,8 @@ uint8_t unpad(const uint8_t* data, size_t length, DirectionState& state,
 std::vector<uint8_t> pad(uint8_t command, const uint8_t* content, size_t length,
                          bool include_uuid, const std::array<uint8_t, 16>& uuid,
                          bool long_padding) {
-    int padding_len = 0;
-    if (long_padding && length < 900) {
-        padding_len = random_below(kSeedLongMax) + kSeedLongBase - static_cast<int>(length);
-    } else {
-        padding_len = random_below(kSeedShortMax);
-    }
-    const int cap = 8192 - 21 - static_cast<int>(length);
-    if (padding_len > cap) padding_len = cap;
-    if (padding_len < 0) padding_len = 0;
-
     std::vector<uint8_t> out;
-    out.reserve((include_uuid ? 16 : 0) + 5 + length + static_cast<size_t>(padding_len));
-    if (include_uuid) {
-        out.insert(out.end(), uuid.begin(), uuid.end());
-    }
-    out.push_back(command);
-    out.push_back(static_cast<uint8_t>(length >> 8));
-    out.push_back(static_cast<uint8_t>(length));
-    out.push_back(static_cast<uint8_t>(padding_len >> 8));
-    out.push_back(static_cast<uint8_t>(padding_len));
-    if (content != nullptr && length > 0) {
-        out.insert(out.end(), content, content + length);
-    }
-    out.resize(out.size() + static_cast<size_t>(padding_len), 0);
+    pad_append(out, command, content, length, include_uuid, uuid, long_padding);
     return out;
 }
 
@@ -317,17 +378,7 @@ std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length
         return pad(kCommandContinue, nullptr, 0, include_uuid, state_.user_uuid, is_tls);
     }
 
-    struct Chunk {
-        const uint8_t* data;
-        size_t len;
-    };
-    std::vector<Chunk> chunks;
-    size_t offset = 0;
-    while (offset < length) {
-        size_t take = std::min(kMaxChunkContent, length - offset);
-        chunks.push_back(Chunk{plain + offset, take});
-        offset += take;
-    }
+    const size_t num_chunks = (length + kMaxChunkContent - 1) / kMaxChunkContent;
 
     bool is_tls = false;
     bool is_tls12 = false;
@@ -335,9 +386,11 @@ std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length
     int packets_left = 0;
     {
         std::lock_guard<std::mutex> lock(filter_mutex_);
-        for (const auto& c : chunks) {
+        for (size_t idx = 0; idx < num_chunks; ++idx) {
             if (state_.packets_to_filter <= 0) break;
-            filter_tls(c.data, c.len, state_);
+            size_t off = idx * kMaxChunkContent;
+            size_t take = std::min(kMaxChunkContent, length - off);
+            filter_tls(plain + off, take, state_);
         }
         is_tls = state_.is_tls;
         is_tls12 = state_.is_tls12_or_above;
@@ -359,29 +412,31 @@ std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length
 
     uint8_t whole_cmd = command_for(plain, length);
     std::vector<uint8_t> out;
-    out.reserve(length + chunks.size() * 256);
+    out.reserve(length + num_chunks * 280 + 16);
 
-    for (size_t idx = 0; idx < chunks.size(); ++idx) {
+    for (size_t idx = 0; idx < num_chunks; ++idx) {
+        size_t off = idx * kMaxChunkContent;
+        size_t take = std::min(kMaxChunkContent, length - off);
+        const uint8_t* cdata = plain + off;
+
         uint8_t cmd = kCommandContinue;
         if (whole_cmd == kCommandDirect) {
-            cmd = (idx + 1 == chunks.size()) ? kCommandDirect : kCommandContinue;
+            cmd = (idx + 1 == num_chunks) ? kCommandDirect : kCommandContinue;
         } else {
-            cmd = command_for(chunks[idx].data, chunks[idx].len);
+            cmd = command_for(cdata, take);
         }
 
         bool include_uuid = !uuid_written_;
         uuid_written_ = true;
         bool long_pad = is_tls && (cmd == kCommandContinue);
-        auto block = pad(cmd, chunks[idx].data, chunks[idx].len, include_uuid,
-                         state_.user_uuid, long_pad);
-        out.insert(out.end(), block.begin(), block.end());
+        pad_append(out, cmd, cdata, take, include_uuid, state_.user_uuid, long_pad);
 
         if (cmd != kCommandContinue) {
             writer_padding_ = false;
             switch_outer_write_direct = (cmd == kCommandDirect);
-            for (size_t rest = idx + 1; rest < chunks.size(); ++rest) {
-                out.insert(out.end(), chunks[rest].data,
-                           chunks[rest].data + chunks[rest].len);
+            size_t rest_off = off + take;
+            if (rest_off < length) {
+                out.insert(out.end(), plain + rest_off, plain + length);
             }
             break;
         }

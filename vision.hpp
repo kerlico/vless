@@ -96,6 +96,10 @@ public:
     // True once the peer has ended Vision padding (`kCommandEnd` or `kCommandDirect`).
     bool unpad_finished() const { return unpad_done_; }
 
+    // True while the write direction is still emitting Vision padding blocks
+    // (only accessed by the writer thread).
+    bool writer_is_padding() const { return writer_padding_; }
+
     // Seals an outbound payload buffer into one or more Vision blocks (or raw
     // bytes once Vision padding has ended in the write direction).
     // Note: ALL returned bytes MUST be sent through the outer TLS 1.3 layer;

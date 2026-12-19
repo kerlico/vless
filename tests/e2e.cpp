@@ -448,6 +448,9 @@ int main() {
             std::vector<uint8_t> echoed(bulk.size());
             read_exact_stream(*stream, echoed.data(), echoed.size());
             assert(echoed == bulk);
+            // Non-TLS kCommandEnd stays inside outer TLS 1.3; must NOT expose raw fd for splice!
+            assert(stream->splice_read_fd() == -1);
+            assert(stream->splice_write_fd() == -1);
         }
 
         // A2. Real inner TLS 1.3 handshake + 128 KiB payload over Vision + REALITY!
@@ -456,6 +459,8 @@ int main() {
             auto stream = land(Destination{"127.0.0.1", tls13_origin_server.port(),
                                            Transport::Tcp});
             assert(stream != nullptr);
+            assert(stream->splice_read_fd() == -1);
+            assert(stream->splice_write_fd() == -1);
 
             SSL* inner_ssl = SSL_new(tls_ctx.client_ctx);
             BIO* bio = BIO_new(make_stream_bio_method());
@@ -488,7 +493,101 @@ int main() {
                 got += static_cast<size_t>(r);
             }
             assert(received == payload);
+            assert(stream->splice_read_fd() >= 0);
+            assert(stream->splice_write_fd() >= 0);
             SSL_free(inner_ssl);
+        }
+
+        // A2b. Full Outbound::dispatch <-> make_vless_landing <-> VlessInbound <-> TLS 1.3 origin
+        //      (exercises splice_read_fd()/splice_write_fd() + coalesced drain_unread_wire()
+        //      inside Outbound's copy loop on BOTH client and server Vision TCP streams!).
+        {
+            Outbound client_ob;
+            Stats client_stats;
+            client_ob.add_landing_endpoint({"vision-direct", land});
+
+            int sp[2];
+            assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+#ifdef SO_NOSIGPIPE
+            int one = 1;
+            ::setsockopt(sp[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+            ::setsockopt(sp[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+
+            class SocketEndStream : public InboundStream {
+            public:
+                explicit SocketEndStream(int fd) : fd_(fd) {}
+                ~SocketEndStream() override {
+                    if (fd_ >= 0) ::close(fd_);
+                }
+                int splice_read_fd() const override { return fd_; }
+                int splice_write_fd() const override { return fd_; }
+                size_t read(uint8_t* buf, size_t cap) override {
+                    ssize_t n = ::recv(fd_, buf, cap, 0);
+                    return n > 0 ? static_cast<size_t>(n) : 0;
+                }
+                size_t write(const uint8_t* data, size_t len) override {
+                    size_t done = 0;
+                    while (done < len) {
+                        ssize_t n = ::send(fd_, data + done, len - done, 0);
+                        if (n <= 0) return 0;
+                        done += static_cast<size_t>(n);
+                    }
+                    return done;
+                }
+                void close_write() override {
+                    if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
+                }
+
+            private:
+                int fd_{-1};
+            };
+
+            auto local_stream = std::make_shared<SocketEndStream>(sp[0]);
+            std::thread relay_thr([&]() {
+                Handoff h{"client-node",
+                          "u1",
+                          Destination{"127.0.0.1", tls13_origin_server.port(),
+                                      Transport::Tcp},
+                          local_stream};
+                bool ok = client_ob.dispatch(std::move(h), {}, OutboundChoice::Landing,
+                                             client_stats,
+                                             std::optional<std::string>{"vision-direct"});
+                assert(ok);
+            });
+
+            SSL* ssl = SSL_new(tls_ctx.client_ctx);
+            SSL_set_fd(ssl, sp[1]);
+            SSL_set_tlsext_host_name(ssl, "inner.splice.test");
+            assert(SSL_connect(ssl) == 1);
+
+            std::vector<uint8_t> big(256 * 1024);
+            for (size_t i = 0; i < big.size(); ++i) {
+                big[i] = static_cast<uint8_t>((i * 97 + 31) & 0xFF);
+            }
+            std::vector<uint8_t> echoed(big.size());
+            for (size_t round = 0; round < 4; ++round) {
+                const size_t base = round * 65536;
+                size_t woff = 0;
+                while (woff < 65536) {
+                    int w = SSL_write(ssl, big.data() + base + woff,
+                                      static_cast<int>(65536 - woff));
+                    assert(w > 0);
+                    woff += static_cast<size_t>(w);
+                }
+                size_t roff = 0;
+                while (roff < 65536) {
+                    int r = SSL_read(ssl, echoed.data() + base + roff,
+                                     static_cast<int>(65536 - roff));
+                    assert(r > 0);
+                    roff += static_cast<size_t>(r);
+                }
+            }
+            assert(echoed == big);
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            ::close(sp[1]);
+            relay_thr.join();
         }
 
         // A3. Unauthenticated plain TLS 1.3 client connecting to VlessInbound

@@ -196,6 +196,7 @@ struct RecordCipher::Impl {
     bool ok{false};
     uint64_t read_sequence{0};
     uint64_t write_sequence{0};
+    std::vector<uint8_t> inner_scratch;
 
     ~Impl() {
         if (ok) EVP_AEAD_CTX_cleanup(&ctx);
@@ -265,73 +266,100 @@ std::optional<std::vector<uint8_t>> RecordCipher::seal(
     return seal_padded(content_type, payload, length, 0);
 }
 
-std::optional<std::vector<uint8_t>> RecordCipher::seal_padded(
-    uint8_t content_type, const uint8_t* payload, size_t length,
-    size_t zero_padding) {
-    if (!impl_->ok) return std::nullopt;
+bool RecordCipher::seal_append(uint8_t content_type, const uint8_t* payload,
+                               size_t length, size_t zero_padding,
+                               std::vector<uint8_t>& out) {
+    if (!impl_->ok) return false;
     size_t inner_len = length + 1 + zero_padding;
-    if (inner_len + 16 > 16640) return std::nullopt;
+    if (inner_len + 16 > 16640) return false;
 
-    std::vector<uint8_t> inner;
-    inner.reserve(inner_len);
+    if (impl_->inner_scratch.size() < inner_len) {
+        impl_->inner_scratch.resize(inner_len);
+    }
     if (payload != nullptr && length > 0) {
-        inner.insert(inner.end(), payload, payload + length);
+        std::memcpy(impl_->inner_scratch.data(), payload, length);
     }
-    inner.push_back(content_type);
+    impl_->inner_scratch[length] = content_type;
     if (zero_padding > 0) {
-        inner.resize(inner.size() + zero_padding, 0);
+        std::memset(impl_->inner_scratch.data() + length + 1, 0, zero_padding);
     }
 
-    size_t sealed_length = inner.size() + 16;
-    std::vector<uint8_t> out(5 + sealed_length);
-    out[0] = 23;
-    out[1] = 0x03;
-    out[2] = 0x03;
-    out[3] = static_cast<uint8_t>(sealed_length >> 8);
-    out[4] = static_cast<uint8_t>(sealed_length);
+    size_t sealed_length = inner_len + 16;
+    size_t base = out.size();
+    out.resize(base + 5 + sealed_length);
+    uint8_t* rec = out.data() + base;
+    rec[0] = 23;
+    rec[1] = 0x03;
+    rec[2] = 0x03;
+    rec[3] = static_cast<uint8_t>(sealed_length >> 8);
+    rec[4] = static_cast<uint8_t>(sealed_length);
 
     uint8_t nonce[12];
     impl_->make_nonce(impl_->write_sequence, nonce);
     impl_->write_sequence += 1;
 
     size_t out_length = 0;
-    if (EVP_AEAD_CTX_seal(&impl_->ctx, out.data() + 5, &out_length,
-                          sealed_length, nonce, sizeof(nonce), inner.data(),
-                          inner.size(), out.data(), 5) != 1) {
+    if (EVP_AEAD_CTX_seal(&impl_->ctx, rec + 5, &out_length, sealed_length,
+                          nonce, sizeof(nonce), impl_->inner_scratch.data(),
+                          inner_len, rec, 5) != 1 ||
+        out_length != sealed_length) {
+        out.resize(base);
+        return false;
+    }
+    return true;
+}
+
+std::optional<std::vector<uint8_t>> RecordCipher::seal_padded(
+    uint8_t content_type, const uint8_t* payload, size_t length,
+    size_t zero_padding) {
+    std::vector<uint8_t> out;
+    out.reserve(5 + length + 1 + zero_padding + 16);
+    if (!seal_append(content_type, payload, length, zero_padding, out)) {
         return std::nullopt;
     }
-    if (out_length != sealed_length) return std::nullopt;
     return out;
 }
 
-std::optional<std::vector<uint8_t>> RecordCipher::open(
-    const uint8_t* record, size_t length, uint8_t& content_type) {
-    if (!impl_->ok || record == nullptr || length < 5 + 17) return std::nullopt;
+bool RecordCipher::open_into(const uint8_t* record, size_t length,
+                             uint8_t& content_type, std::vector<uint8_t>& out) {
+    if (!impl_->ok || record == nullptr || length < 5 + 17) return false;
     if (record[0] != 23 || record[1] != 0x03 || record[2] != 0x03) {
-        return std::nullopt;
+        return false;
     }
     size_t sealed_length = (size_t(record[3]) << 8) | record[4];
-    if (sealed_length > 16640 || 5 + sealed_length != length) return std::nullopt;
+    if (sealed_length > 16640 || 5 + sealed_length != length) return false;
 
     uint8_t nonce[12];
     impl_->make_nonce(impl_->read_sequence, nonce);
     impl_->read_sequence += 1;
 
-    std::vector<uint8_t> inner(sealed_length - 16);
+    size_t max_plain = sealed_length - 16;
+    out.resize(max_plain);
     size_t out_length = 0;
-    if (EVP_AEAD_CTX_open(&impl_->ctx, inner.data(), &out_length, inner.size(),
+    if (EVP_AEAD_CTX_open(&impl_->ctx, out.data(), &out_length, max_plain,
                           nonce, sizeof(nonce), record + 5, sealed_length,
                           record, 5) != 1) {
-        return std::nullopt;
+        out.clear();
+        return false;
     }
     size_t pos = out_length;
-    while (pos > 0 && inner[pos - 1] == 0) {
+    while (pos > 0 && out[pos - 1] == 0) {
         --pos;
     }
-    if (pos == 0) return std::nullopt;
-    content_type = inner[pos - 1];
-    inner.resize(pos - 1);
-    return inner;
+    if (pos == 0) {
+        out.clear();
+        return false;
+    }
+    content_type = out[pos - 1];
+    out.resize(pos - 1);
+    return true;
+}
+
+std::optional<std::vector<uint8_t>> RecordCipher::open(
+    const uint8_t* record, size_t length, uint8_t& content_type) {
+    std::vector<uint8_t> out;
+    if (!open_into(record, length, content_type, out)) return std::nullopt;
+    return out;
 }
 
 }  // namespace kerlico::vless::tls13

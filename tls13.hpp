@@ -114,10 +114,20 @@ public:
                                                     size_t length,
                                                     size_t zero_padding);
 
+    // Appends one complete sealed record directly onto `out`, reusing internal
+    // scratch space to avoid per-record heap allocations.
+    bool seal_append(uint8_t content_type, const uint8_t* payload,
+                     size_t length, size_t zero_padding,
+                     std::vector<uint8_t>& out);
+
     // Parses one complete record (including its 5-byte header); strips inner
     // trailing zero padding, sets `content_type`, and advances `read_sequence`.
     std::optional<std::vector<uint8_t>> open(const uint8_t* record, size_t length,
                                              uint8_t& content_type);
+
+    // Decrypts one complete record directly into `out` (reusing `out`'s capacity).
+    bool open_into(const uint8_t* record, size_t length, uint8_t& content_type,
+                   std::vector<uint8_t>& out);
 
     uint64_t write_sequence() const;
     uint64_t read_sequence() const;

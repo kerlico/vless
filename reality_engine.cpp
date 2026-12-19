@@ -34,6 +34,12 @@ constexpr uint8_t kRecordApplicationData = 23;
 
 constexpr size_t kMaxUselessRecords = 32;
 constexpr int kHandshakeTimeoutMs = 12000;
+constexpr size_t kWireReadChunk = 32 * 1024;  // 32 KiB per ::recv() syscall
+
+struct RawRecordSpan {
+    const uint8_t* data{nullptr};
+    size_t length{0};
+};
 
 // RFC 8446 §4.1.3 HelloRetryRequest magic random.
 const uint8_t kHelloRetryRequestRandom[32] = {
@@ -50,25 +56,37 @@ int send_flags() {
 #endif
 }
 
-bool fd_read_some_timeout(int fd, std::vector<uint8_t>& out, int timeout_ms) {
+bool fd_recv_append(int fd, std::vector<uint8_t>& out, size_t max_read, int timeout_ms) {
+    if (out.capacity() < out.size() + max_read) {
+        out.reserve(std::max(out.capacity() * 2, out.size() + max_read));
+    }
+    const size_t old_size = out.size();
+    out.resize(old_size + max_read);
     for (;;) {
         if (timeout_ms >= 0) {
             pollfd pfd{fd, POLLIN, 0};
             int r = ::poll(&pfd, 1, timeout_ms);
             if (r < 0) {
                 if (errno == EINTR) continue;
+                out.resize(old_size);
                 return false;
             }
-            if (r == 0) return false;
+            if (r == 0) {
+                out.resize(old_size);
+                return false;
+            }
         }
-        uint8_t buffer[16 * 1024];
-        ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+        ssize_t n = ::recv(fd, out.data() + old_size, max_read, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
+            out.resize(old_size);
             return false;
         }
-        if (n == 0) return false;
-        out.insert(out.end(), buffer, buffer + n);
+        if (n == 0) {
+            out.resize(old_size);
+            return false;
+        }
+        out.resize(old_size + static_cast<size_t>(n));
         return true;
     }
 }
@@ -110,7 +128,10 @@ std::vector<uint8_t> make_hs_msg(uint8_t type, const uint8_t* body, size_t len) 
 }
 
 std::vector<uint8_t> build_encrypted_extensions(const std::string& alpn) {
-    std::vector<uint8_t> body = {0x00, 0x00};
+    std::vector<uint8_t> body;
+    body.reserve(2 + (alpn.empty() ? 0 : (7 + alpn.size())));
+    body.push_back(0x00);
+    body.push_back(0x00);
     if (!alpn.empty()) {
         uint16_t proto_len = static_cast<uint16_t>(alpn.size());
         uint16_t list_len = static_cast<uint16_t>(1 + proto_len);
@@ -155,7 +176,9 @@ std::vector<uint8_t> build_certificate_msg(const std::vector<uint8_t>& der) {
 
 std::vector<uint8_t> build_cert_verify_input(const std::vector<uint8_t>& transcript_hash) {
     static const char kContext[] = "TLS 1.3, server CertificateVerify";
-    std::vector<uint8_t> input(64, 0x20);
+    std::vector<uint8_t> input;
+    input.reserve(64 + sizeof(kContext) + transcript_hash.size());
+    input.resize(64, 0x20);
     // Include the trailing NUL separator (34 bytes total).
     input.insert(input.end(), reinterpret_cast<const uint8_t*>(kContext),
                  reinterpret_cast<const uint8_t*>(kContext) + sizeof(kContext));
@@ -412,41 +435,51 @@ struct SessionEngine::Impl {
     std::unique_ptr<tls13::RecordCipher> app_writer;
     std::unique_ptr<tls13::RecordCipher> app_reader;
     std::mutex write_mutex;
+    std::vector<uint8_t> write_scratch_;
 
-    std::vector<uint8_t> read_buffer;
-    size_t read_head{0};
+    std::vector<uint8_t> client_wire_;
+    size_t wire_head_{0};
     bool peer_closed{false};
     size_t useless_records{0};
 
-    // Reads exactly ONE complete outer TLS record (5-byte header + body) from
-    // `read_buffer` / `fd`, keeping any subsequent wire bytes untouched!
-    std::optional<std::vector<uint8_t>> read_one_raw_record(int fd, int timeout_ms) {
+    Impl() {
+        client_wire_.reserve(kWireReadChunk + 16648);
+    }
+
+    // Slices exactly ONE complete outer TLS record (5-byte header + body) in
+    // place from `client_wire_` / `fd` (reading up to 32 KiB per `::recv()`),
+    // keeping any subsequent wire bytes untouched at `[wire_head_ .. size())`!
+    bool next_raw_record(int fd, int timeout_ms, RawRecordSpan& out) {
+        if (wire_head_ >= client_wire_.size()) {
+            client_wire_.clear();
+            wire_head_ = 0;
+        }
         for (;;) {
-            size_t avail = read_buffer.size() - read_head;
+            size_t avail = client_wire_.size() - wire_head_;
             if (avail >= 5) {
-                const uint8_t* hdr = read_buffer.data() + read_head;
+                const uint8_t* hdr = client_wire_.data() + wire_head_;
                 if (hdr[0] == 0x80 || hdr[1] != 0x03 || hdr[2] != 0x03) {
-                    return std::nullopt;
+                    return false;
                 }
                 size_t rlen = (size_t(hdr[3]) << 8) | hdr[4];
-                if (rlen == 0 || rlen > 16640) return std::nullopt;
+                if (rlen == 0 || rlen > 16640) return false;
                 if (avail >= 5 + rlen) {
-                    std::vector<uint8_t> rec(hdr, hdr + 5 + rlen);
-                    read_head += 5 + rlen;
-                    if (read_head == read_buffer.size()) {
-                        read_buffer.clear();
-                        read_head = 0;
-                    } else if (read_head >= 32768) {
-                        read_buffer.erase(
-                            read_buffer.begin(),
-                            read_buffer.begin() + static_cast<ptrdiff_t>(read_head));
-                        read_head = 0;
-                    }
-                    return rec;
+                    out.data = hdr;
+                    out.length = 5 + rlen;
+                    wire_head_ += 5 + rlen;
+                    return true;
                 }
             }
-            if (!fd_read_some_timeout(fd, read_buffer, timeout_ms)) {
-                return std::nullopt;
+            if (wire_head_ > 0) {
+                if (avail > 0) {
+                    std::memmove(client_wire_.data(),
+                                 client_wire_.data() + wire_head_, avail);
+                }
+                client_wire_.resize(avail);
+                wire_head_ = 0;
+            }
+            if (!fd_recv_append(fd, client_wire_, kWireReadChunk, timeout_ms)) {
+                return false;
             }
         }
     }
@@ -469,7 +502,7 @@ void SessionEngine::set_alpn(std::vector<std::string> preferred, bool require_if
 
 void SessionEngine::seed_client_wire(const uint8_t* data, size_t length) {
     if (data != nullptr && length > 0) {
-        impl_->read_buffer.insert(impl_->read_buffer.end(), data, data + length);
+        impl_->client_wire_.insert(impl_->client_wire_.end(), data, data + length);
     }
 }
 
@@ -478,11 +511,14 @@ const std::string& SessionEngine::negotiated_alpn() const {
 }
 
 std::vector<uint8_t> SessionEngine::drain_unread_wire() {
-    std::vector<uint8_t> rest(
-        impl_->read_buffer.begin() + static_cast<ptrdiff_t>(impl_->read_head),
-        impl_->read_buffer.end());
-    impl_->read_buffer.clear();
-    impl_->read_head = 0;
+    std::vector<uint8_t> rest;
+    if (impl_->wire_head_ < impl_->client_wire_.size()) {
+        rest.assign(impl_->client_wire_.data() + impl_->wire_head_,
+                    impl_->client_wire_.data() + impl_->client_wire_.size());
+    }
+    impl_->client_wire_.clear();
+    impl_->client_wire_.shrink_to_fit();
+    impl_->wire_head_ = 0;
     return rest;
 }
 
@@ -525,7 +561,7 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
             poll_ms = std::min(poll_ms, 25);
         }
 
-        if (!fd_read_some_timeout(dest_fd, captured_dest, poll_ms)) {
+        if (!fd_recv_append(dest_fd, captured_dest, 16 * 1024, poll_ms)) {
             if (compact_coalesced_candidate) {
                 shape_ready = true;
                 break;
@@ -708,7 +744,12 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
     if (ED25519_sign(ed_sig, cv_input.data(), cv_input.size(), ed_priv.data()) != 1) {
         return HandshakeOutcome::Failed;
     }
-    std::vector<uint8_t> cv_body = {0x08, 0x07, 0x00, 0x40};
+    std::vector<uint8_t> cv_body;
+    cv_body.reserve(68);
+    cv_body.push_back(0x08);
+    cv_body.push_back(0x07);
+    cv_body.push_back(0x00);
+    cv_body.push_back(0x40);
     cv_body.insert(cv_body.end(), ed_sig, ed_sig + 64);
     auto msg_cv = make_hs_msg(kHsCertificateVerify, cv_body.data(), cv_body.size());
     transcript.update(msg_cv.data(), msg_cv.size());
@@ -797,34 +838,38 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
 
     size_t ccs_seen = 0;
     std::vector<uint8_t> hs_pending;
+    std::vector<uint8_t> plain_scratch;
     for (;;) {
-        auto raw_rec = impl_->read_one_raw_record(client_fd, kHandshakeTimeoutMs);
-        if (!raw_rec.has_value()) return HandshakeOutcome::Failed;
+        RawRecordSpan raw_rec;
+        if (!impl_->next_raw_record(client_fd, kHandshakeTimeoutMs, raw_rec)) {
+            return HandshakeOutcome::Failed;
+        }
 
-        if ((*raw_rec)[0] == kRecordChangeCipherSpec) {
-            if (!hs_pending.empty() || raw_rec->size() != 6 || (*raw_rec)[5] != 0x01) {
+        if (raw_rec.data[0] == kRecordChangeCipherSpec) {
+            if (!hs_pending.empty() || raw_rec.length != 6 || raw_rec.data[5] != 0x01) {
                 return HandshakeOutcome::Failed;
             }
             if (++ccs_seen > kMaxUselessRecords) return HandshakeOutcome::Failed;
             continue;
         }
-        if ((*raw_rec)[0] != kRecordApplicationData) {
+        if (raw_rec.data[0] != kRecordApplicationData) {
             return HandshakeOutcome::Failed;
         }
         uint8_t inner_type = 0;
-        auto plain = hs_reader.open(raw_rec->data(), raw_rec->size(), inner_type);
-        if (!plain.has_value()) return HandshakeOutcome::Failed;
+        if (!hs_reader.open_into(raw_rec.data, raw_rec.length, inner_type, plain_scratch)) {
+            return HandshakeOutcome::Failed;
+        }
         if (inner_type == kRecordChangeCipherSpec) {
-            if (!hs_pending.empty() || plain->size() != 1 || (*plain)[0] != 0x01) {
+            if (!hs_pending.empty() || plain_scratch.size() != 1 || plain_scratch[0] != 0x01) {
                 return HandshakeOutcome::Failed;
             }
             if (++ccs_seen > kMaxUselessRecords) return HandshakeOutcome::Failed;
             continue;
         }
-        if (inner_type != kRecordHandshake || plain->empty()) {
+        if (inner_type != kRecordHandshake || plain_scratch.empty()) {
             return HandshakeOutcome::Failed;
         }
-        hs_pending.insert(hs_pending.end(), plain->begin(), plain->end());
+        hs_pending.insert(hs_pending.end(), plain_scratch.begin(), plain_scratch.end());
         if (hs_pending.size() > 65540) return HandshakeOutcome::Failed;
         if (hs_pending[0] != kHsFinished) return HandshakeOutcome::Failed;
         if (hs_pending.size() >= 4) {
@@ -837,6 +882,10 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
                                   fin_len) != 0) {
                     return HandshakeOutcome::Failed;
                 }
+                if (impl_->wire_head_ >= impl_->client_wire_.size()) {
+                    impl_->client_wire_.clear();
+                    impl_->wire_head_ = 0;
+                }
                 break;
             }
         }
@@ -845,58 +894,84 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
     return HandshakeOutcome::Ok;
 }
 
-std::optional<std::vector<uint8_t>> SessionEngine::read_client(int client_fd) {
-    if (!impl_->app_reader || impl_->peer_closed) return std::nullopt;
+bool SessionEngine::read_client_into(int client_fd, std::vector<uint8_t>& out) {
+    out.clear();
+    if (!impl_->app_reader || impl_->peer_closed) return false;
     for (;;) {
-        auto raw_rec = impl_->read_one_raw_record(client_fd, -1);
-        if (!raw_rec.has_value()) return std::nullopt;
-        if ((*raw_rec)[0] != kRecordApplicationData) return std::nullopt;
+        RawRecordSpan raw_rec;
+        if (!impl_->next_raw_record(client_fd, -1, raw_rec)) return false;
+        if (raw_rec.data[0] != kRecordApplicationData) return false;
 
         uint8_t content_type = 0;
-        auto inner = impl_->app_reader->open(raw_rec->data(), raw_rec->size(), content_type);
-        if (!inner.has_value()) return std::nullopt;
+        if (!impl_->app_reader->open_into(raw_rec.data, raw_rec.length, content_type, out)) {
+            return false;
+        }
+        if (impl_->wire_head_ >= impl_->client_wire_.size()) {
+            impl_->client_wire_.clear();
+            impl_->wire_head_ = 0;
+        }
 
         if (content_type == kRecordApplicationData) {
-            if (inner->empty()) {
+            if (out.empty()) {
                 if (++impl_->useless_records > kMaxUselessRecords) {
-                    return std::nullopt;
+                    return false;
                 }
                 continue;
             }
             impl_->useless_records = 0;
-            return inner;
+            return true;
         }
         if (content_type == kRecordAlert) {
+            out.clear();
             impl_->peer_closed = true;
-            return std::nullopt;
+            return false;
         }
-        if (content_type == kRecordHandshake && !inner->empty() &&
-            (*inner)[0] == kHsNewSessionTicket) {
+        if (content_type == kRecordHandshake && !out.empty() &&
+            out[0] == kHsNewSessionTicket) {
+            out.clear();
             continue;
         }
-        return std::nullopt;
+        out.clear();
+        return false;
     }
+}
+
+std::optional<std::vector<uint8_t>> SessionEngine::read_client(int client_fd) {
+    std::vector<uint8_t> out;
+    if (!read_client_into(client_fd, out)) return std::nullopt;
+    return out;
 }
 
 bool SessionEngine::write_client(int client_fd, const uint8_t* payload, size_t length) {
     if (!impl_->app_writer) return false;
     std::lock_guard<std::mutex> lock(impl_->write_mutex);
+    impl_->write_scratch_.clear();
     if (length == 0) {
-        auto rec = impl_->app_writer->seal(kRecordApplicationData, nullptr, 0);
-        return rec.has_value() &&
-               fd_write_all_timeout(client_fd, rec->data(), rec->size(), -1);
+        return impl_->app_writer->seal_append(kRecordApplicationData, nullptr, 0, 0,
+                                              impl_->write_scratch_) &&
+               fd_write_all_timeout(client_fd, impl_->write_scratch_.data(),
+                                    impl_->write_scratch_.size(), -1);
     }
-    std::vector<uint8_t> batch;
-    batch.reserve(length + ((length / 16384) + 1) * 22);
+    size_t needed = length + ((length / 16384) + 1) * 22;
+    if (impl_->write_scratch_.capacity() < needed) {
+        impl_->write_scratch_.reserve(needed);
+    }
     size_t offset = 0;
     while (offset < length) {
         size_t chunk = std::min<size_t>(16384, length - offset);
-        auto rec = impl_->app_writer->seal(kRecordApplicationData, payload + offset, chunk);
-        if (!rec.has_value()) return false;
-        batch.insert(batch.end(), rec->begin(), rec->end());
+        if (!impl_->app_writer->seal_append(kRecordApplicationData, payload + offset,
+                                            chunk, 0, impl_->write_scratch_)) {
+            return false;
+        }
         offset += chunk;
     }
-    return fd_write_all_timeout(client_fd, batch.data(), batch.size(), -1);
+    bool ok = fd_write_all_timeout(client_fd, impl_->write_scratch_.data(),
+                                   impl_->write_scratch_.size(), -1);
+    if (impl_->write_scratch_.capacity() > 262144) {
+        impl_->write_scratch_.clear();
+        impl_->write_scratch_.shrink_to_fit();
+    }
+    return ok;
 }
 
 // ====================================================== ClientSessionEngine ==
@@ -908,39 +983,48 @@ struct ClientSessionEngine::Impl {
     std::unique_ptr<tls13::RecordCipher> app_writer;
     std::unique_ptr<tls13::RecordCipher> app_reader;
     std::mutex write_mutex;
+    std::vector<uint8_t> write_scratch_;
 
-    std::vector<uint8_t> read_buffer;
-    size_t read_head{0};
+    std::vector<uint8_t> server_wire_;
+    size_t wire_head_{0};
     bool peer_closed{false};
     size_t useless_records{0};
 
-    std::optional<std::vector<uint8_t>> read_one_raw_record(int fd, int timeout_ms) {
+    Impl() {
+        server_wire_.reserve(kWireReadChunk + 16648);
+    }
+
+    bool next_raw_record(int fd, int timeout_ms, RawRecordSpan& out) {
+        if (wire_head_ >= server_wire_.size()) {
+            server_wire_.clear();
+            wire_head_ = 0;
+        }
         for (;;) {
-            size_t avail = read_buffer.size() - read_head;
+            size_t avail = server_wire_.size() - wire_head_;
             if (avail >= 5) {
-                const uint8_t* hdr = read_buffer.data() + read_head;
+                const uint8_t* hdr = server_wire_.data() + wire_head_;
                 if (hdr[0] == 0x80 || hdr[1] != 0x03 || (hdr[2] < 0x01 || hdr[2] > 0x03)) {
-                    return std::nullopt;
+                    return false;
                 }
                 size_t rlen = (size_t(hdr[3]) << 8) | hdr[4];
-                if (rlen == 0 || rlen > 16640) return std::nullopt;
+                if (rlen == 0 || rlen > 16640) return false;
                 if (avail >= 5 + rlen) {
-                    std::vector<uint8_t> rec(hdr, hdr + 5 + rlen);
-                    read_head += 5 + rlen;
-                    if (read_head == read_buffer.size()) {
-                        read_buffer.clear();
-                        read_head = 0;
-                    } else if (read_head >= 32768) {
-                        read_buffer.erase(
-                            read_buffer.begin(),
-                            read_buffer.begin() + static_cast<ptrdiff_t>(read_head));
-                        read_head = 0;
-                    }
-                    return rec;
+                    out.data = hdr;
+                    out.length = 5 + rlen;
+                    wire_head_ += 5 + rlen;
+                    return true;
                 }
             }
-            if (!fd_read_some_timeout(fd, read_buffer, timeout_ms)) {
-                return std::nullopt;
+            if (wire_head_ > 0) {
+                if (avail > 0) {
+                    std::memmove(server_wire_.data(),
+                                 server_wire_.data() + wire_head_, avail);
+                }
+                server_wire_.resize(avail);
+                wire_head_ = 0;
+            }
+            if (!fd_recv_append(fd, server_wire_, kWireReadChunk, timeout_ms)) {
+                return false;
             }
         }
     }
@@ -958,11 +1042,14 @@ const std::string& ClientSessionEngine::negotiated_alpn() const {
 }
 
 std::vector<uint8_t> ClientSessionEngine::drain_unread_wire() {
-    std::vector<uint8_t> rest(
-        impl_->read_buffer.begin() + static_cast<ptrdiff_t>(impl_->read_head),
-        impl_->read_buffer.end());
-    impl_->read_buffer.clear();
-    impl_->read_head = 0;
+    std::vector<uint8_t> rest;
+    if (impl_->wire_head_ < impl_->server_wire_.size()) {
+        rest.assign(impl_->server_wire_.data() + impl_->wire_head_,
+                    impl_->server_wire_.data() + impl_->server_wire_.size());
+    }
+    impl_->server_wire_.clear();
+    impl_->server_wire_.shrink_to_fit();
+    impl_->wire_head_ = 0;
     return rest;
 }
 
@@ -976,9 +1063,12 @@ bool ClientSessionEngine::handshake(int fd) {
     // 1. Read ServerHello (may span one or more plaintext Handshake records).
     std::vector<uint8_t> sh_buf;
     for (;;) {
-        auto rec = impl_->read_one_raw_record(fd, kHandshakeTimeoutMs);
-        if (!rec.has_value() || (*rec)[0] != kRecordHandshake) return false;
-        sh_buf.insert(sh_buf.end(), rec->begin() + 5, rec->end());
+        RawRecordSpan rec;
+        if (!impl_->next_raw_record(fd, kHandshakeTimeoutMs, rec) ||
+            rec.data[0] != kRecordHandshake) {
+            return false;
+        }
+        sh_buf.insert(sh_buf.end(), rec.data + 5, rec.data + rec.length);
         if (sh_buf.size() > 65535) return false;
         if (sh_buf[0] != kHsServerHello) return false;
         if (sh_buf.size() >= 4) {
@@ -1039,6 +1129,7 @@ bool ClientSessionEngine::handshake(int fd) {
     // 3. Read server encrypted handshake messages: EE, Certificate,
     //    CertificateVerify, Finished.
     std::vector<uint8_t> hs_stream;
+    std::vector<uint8_t> plain_scratch;
     size_t ccs_seen = 0;
     auto pull_hs_msg = [&](uint8_t expected_type) -> std::optional<std::vector<uint8_t>> {
         for (;;) {
@@ -1057,25 +1148,28 @@ bool ClientSessionEngine::handshake(int fd) {
                     return msg;
                 }
             }
-            auto rec = impl_->read_one_raw_record(fd, kHandshakeTimeoutMs);
-            if (!rec.has_value()) return std::nullopt;
-            if ((*rec)[0] == kRecordChangeCipherSpec) {
-                if (!hs_stream.empty() || rec->size() != 6 || (*rec)[5] != 0x01) {
+            RawRecordSpan rec;
+            if (!impl_->next_raw_record(fd, kHandshakeTimeoutMs, rec)) {
+                return std::nullopt;
+            }
+            if (rec.data[0] == kRecordChangeCipherSpec) {
+                if (!hs_stream.empty() || rec.length != 6 || rec.data[5] != 0x01) {
                     return std::nullopt;
                 }
                 if (++ccs_seen > kMaxUselessRecords) return std::nullopt;
                 continue;
             }
-            if ((*rec)[0] != kRecordApplicationData) return std::nullopt;
+            if (rec.data[0] != kRecordApplicationData) return std::nullopt;
             uint8_t ctype = 0;
-            auto plain = hs_reader.open(rec->data(), rec->size(), ctype);
-            if (!plain.has_value()) return std::nullopt;
+            if (!hs_reader.open_into(rec.data, rec.length, ctype, plain_scratch)) {
+                return std::nullopt;
+            }
             if (ctype == kRecordChangeCipherSpec) {
                 if (++ccs_seen > kMaxUselessRecords) return std::nullopt;
                 continue;
             }
-            if (ctype != kRecordHandshake || plain->empty()) return std::nullopt;
-            hs_stream.insert(hs_stream.end(), plain->begin(), plain->end());
+            if (ctype != kRecordHandshake || plain_scratch.empty()) return std::nullopt;
+            hs_stream.insert(hs_stream.end(), plain_scratch.begin(), plain_scratch.end());
         }
     };
 
@@ -1167,75 +1261,109 @@ bool ClientSessionEngine::handshake(int fd) {
     impl_->app_writer = std::make_unique<tls13::RecordCipher>(
         parsed_sh->suite, ks_full.client_application_traffic);
 
+    if (impl_->wire_head_ >= impl_->server_wire_.size()) {
+        impl_->server_wire_.clear();
+        impl_->wire_head_ = 0;
+    }
+
     tls13::RecordCipher hs_writer(parsed_sh->suite, ks_full.client_handshake_traffic);
     auto cli_fin_verify =
         tls13::finished_verify(hash, ks_full.client_handshake_traffic, th_at_sf);
     auto cli_fin_msg =
         make_hs_msg(kHsFinished, cli_fin_verify.data(), cli_fin_verify.size());
-    auto cli_fin_rec =
-        hs_writer.seal(kRecordHandshake, cli_fin_msg.data(), cli_fin_msg.size());
-    if (!cli_fin_rec.has_value()) return false;
 
-    std::vector<uint8_t> client_flight = {kRecordChangeCipherSpec, 0x03, 0x03,
-                                          0x00, 0x01, 0x01};
-    client_flight.insert(client_flight.end(), cli_fin_rec->begin(), cli_fin_rec->end());
+    std::vector<uint8_t> client_flight;
+    client_flight.reserve(6 + 5 + cli_fin_msg.size() + 17);
+    const uint8_t kCcs[6] = {kRecordChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01};
+    client_flight.insert(client_flight.end(), kCcs, kCcs + 6);
+    if (!hs_writer.seal_append(kRecordHandshake, cli_fin_msg.data(),
+                               cli_fin_msg.size(), 0, client_flight)) {
+        return false;
+    }
     return fd_write_all_timeout(fd, client_flight.data(), client_flight.size(),
                                 kHandshakeTimeoutMs);
 }
 
-std::optional<std::vector<uint8_t>> ClientSessionEngine::read_server(int fd) {
-    if (!impl_->app_reader || impl_->peer_closed) return std::nullopt;
+bool ClientSessionEngine::read_server_into(int fd, std::vector<uint8_t>& out) {
+    out.clear();
+    if (!impl_->app_reader || impl_->peer_closed) return false;
     for (;;) {
-        auto raw_rec = impl_->read_one_raw_record(fd, -1);
-        if (!raw_rec.has_value()) return std::nullopt;
-        if ((*raw_rec)[0] != kRecordApplicationData) return std::nullopt;
+        RawRecordSpan raw_rec;
+        if (!impl_->next_raw_record(fd, -1, raw_rec)) return false;
+        if (raw_rec.data[0] != kRecordApplicationData) return false;
 
         uint8_t content_type = 0;
-        auto inner = impl_->app_reader->open(raw_rec->data(), raw_rec->size(), content_type);
-        if (!inner.has_value()) return std::nullopt;
+        if (!impl_->app_reader->open_into(raw_rec.data, raw_rec.length, content_type, out)) {
+            return false;
+        }
+        if (impl_->wire_head_ >= impl_->server_wire_.size()) {
+            impl_->server_wire_.clear();
+            impl_->wire_head_ = 0;
+        }
 
         if (content_type == kRecordApplicationData) {
-            if (inner->empty()) {
+            if (out.empty()) {
                 // REALITY servers emit empty ApplicationData records standing in
                 // for target NewSessionTickets / post-handshake records!
                 if (++impl_->useless_records > kMaxUselessRecords) {
-                    return std::nullopt;
+                    return false;
                 }
                 continue;
             }
             impl_->useless_records = 0;
-            return inner;
+            return true;
         }
-        if (content_type == kRecordHandshake && !inner->empty() &&
-            (*inner)[0] == kHsNewSessionTicket) {
+        if (content_type == kRecordHandshake && !out.empty() &&
+            out[0] == kHsNewSessionTicket) {
+            out.clear();
             continue;
         }
         if (content_type == kRecordAlert) {
+            out.clear();
             impl_->peer_closed = true;
-            return std::nullopt;
+            return false;
         }
-        return std::nullopt;
+        out.clear();
+        return false;
     }
+}
+
+std::optional<std::vector<uint8_t>> ClientSessionEngine::read_server(int fd) {
+    std::vector<uint8_t> out;
+    if (!read_server_into(fd, out)) return std::nullopt;
+    return out;
 }
 
 bool ClientSessionEngine::write_server(int fd, const uint8_t* payload, size_t length) {
     if (!impl_->app_writer) return false;
     std::lock_guard<std::mutex> lock(impl_->write_mutex);
+    impl_->write_scratch_.clear();
     if (length == 0) {
-        auto rec = impl_->app_writer->seal(kRecordApplicationData, nullptr, 0);
-        return rec.has_value() && fd_write_all_timeout(fd, rec->data(), rec->size(), -1);
+        return impl_->app_writer->seal_append(kRecordApplicationData, nullptr, 0, 0,
+                                              impl_->write_scratch_) &&
+               fd_write_all_timeout(fd, impl_->write_scratch_.data(),
+                                    impl_->write_scratch_.size(), -1);
     }
-    std::vector<uint8_t> batch;
-    batch.reserve(length + ((length / 16384) + 1) * 22);
+    size_t needed = length + ((length / 16384) + 1) * 22;
+    if (impl_->write_scratch_.capacity() < needed) {
+        impl_->write_scratch_.reserve(needed);
+    }
     size_t offset = 0;
     while (offset < length) {
         size_t chunk = std::min<size_t>(16384, length - offset);
-        auto rec = impl_->app_writer->seal(kRecordApplicationData, payload + offset, chunk);
-        if (!rec.has_value()) return false;
-        batch.insert(batch.end(), rec->begin(), rec->end());
+        if (!impl_->app_writer->seal_append(kRecordApplicationData, payload + offset,
+                                            chunk, 0, impl_->write_scratch_)) {
+            return false;
+        }
         offset += chunk;
     }
-    return fd_write_all_timeout(fd, batch.data(), batch.size(), -1);
+    bool ok = fd_write_all_timeout(fd, impl_->write_scratch_.data(),
+                                   impl_->write_scratch_.size(), -1);
+    if (impl_->write_scratch_.capacity() > 262144) {
+        impl_->write_scratch_.clear();
+        impl_->write_scratch_.shrink_to_fit();
+    }
+    return ok;
 }
 
 }  // namespace kerlico::vless::reality

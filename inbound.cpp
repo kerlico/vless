@@ -183,6 +183,63 @@ int dial_tcp_endpoint(const std::string& raw_host, uint16_t port,
     return -1;
 }
 
+// ======================================= Contiguous Byte Queue =============
+
+struct ContiguousByteBuffer {
+    std::vector<uint8_t> buf;
+    size_t pos{0};
+
+    bool empty() const noexcept { return pos >= buf.size(); }
+    size_t size() const noexcept { return buf.size() - pos; }
+    const uint8_t* data() const noexcept { return buf.data() + pos; }
+
+    void clear() noexcept {
+        buf.clear();
+        pos = 0;
+    }
+
+    void append(const uint8_t* src, size_t len) {
+        if (len == 0 || src == nullptr) return;
+        if (pos >= buf.size()) {
+            buf.clear();
+            pos = 0;
+        } else if (pos >= 32768 && pos >= (buf.size() - pos)) {
+            size_t rem = buf.size() - pos;
+            std::memmove(buf.data(), buf.data() + pos, rem);
+            buf.resize(rem);
+            pos = 0;
+        }
+        size_t old = buf.size();
+        buf.resize(old + len);
+        std::memcpy(buf.data() + old, src, len);
+    }
+
+    void consume(size_t n) {
+        pos += n;
+        if (pos >= buf.size()) {
+            buf.clear();
+            pos = 0;
+            if (buf.capacity() > 262144) {
+                buf.shrink_to_fit();
+            }
+        } else if (pos >= 65536 && pos >= (buf.size() - pos)) {
+            size_t rem = buf.size() - pos;
+            std::memmove(buf.data(), buf.data() + pos, rem);
+            buf.resize(rem);
+            pos = 0;
+        }
+    }
+
+    size_t pop(uint8_t* dst, size_t capacity) {
+        size_t avail = size();
+        if (avail == 0 || capacity == 0) return 0;
+        size_t take = std::min(capacity, avail);
+        std::memcpy(dst, buf.data() + pos, take);
+        consume(take);
+        return take;
+    }
+};
+
 // =========================================== Server TCP/Vision Stream ======
 
 class VlessServerTcpStream : public InboundStream {
@@ -199,15 +256,36 @@ public:
                 bool switch_read = false;
                 vision_.push_wire(initial_data, initial_len, switch_read);
                 if (switch_read) {
-                    outer_read_direct_.store(true, std::memory_order_release);
                     auto unread = engine_->drain_unread_wire();
-                    raw_pending_.insert(raw_pending_.end(), unread.begin(), unread.end());
+                    append_raw_pending(unread.data(), unread.size());
+                    refresh_has_pending();
+                    outer_read_direct_.store(true, std::memory_order_release);
+                } else {
+                    refresh_has_pending();
                 }
             } else {
-                raw_pending_.insert(raw_pending_.end(), initial_data,
-                                    initial_data + initial_len);
+                append_raw_pending(initial_data, initial_len);
+                refresh_has_pending();
             }
         }
+    }
+
+    int splice_read_fd() const override {
+        if (fd_ >= 0 &&
+            outer_read_direct_.load(std::memory_order_acquire) &&
+            !has_pending_.load(std::memory_order_acquire)) {
+            return fd_;
+        }
+        return -1;
+    }
+
+    int splice_write_fd() const override {
+        if (fd_ >= 0 &&
+            outer_write_direct_.load(std::memory_order_acquire) &&
+            !response_pending_.load(std::memory_order_acquire)) {
+            return fd_;
+        }
+        return -1;
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
@@ -215,13 +293,13 @@ public:
 
         for (;;) {
             if (use_vision_ && vision_.has_plain()) {
-                return vision_.pop_plain(buffer, capacity);
+                size_t take = vision_.pop_plain(buffer, capacity);
+                refresh_has_pending();
+                return take;
             }
-            if (!raw_pending_.empty()) {
-                size_t take = std::min(capacity, raw_pending_.size());
-                for (size_t i = 0; i < take; ++i) buffer[i] = raw_pending_[i];
-                raw_pending_.erase(raw_pending_.begin(),
-                                   raw_pending_.begin() + static_cast<ptrdiff_t>(take));
+            if (raw_pending_pos_ < raw_pending_.size()) {
+                size_t take = pop_raw_pending(buffer, capacity);
+                refresh_has_pending();
                 return take;
             }
 
@@ -236,27 +314,32 @@ public:
                 }
             }
 
-            auto record_plain = engine_->read_client(fd_);
-            if (!record_plain.has_value()) {
+            if (!engine_->read_client_into(fd_, read_record_scratch_)) {
                 return 0;
             }
             if (!use_vision_) {
-                size_t take = std::min(capacity, record_plain->size());
-                std::memcpy(buffer, record_plain->data(), take);
-                if (record_plain->size() > take) {
-                    raw_pending_.insert(raw_pending_.end(),
-                                        record_plain->begin() + static_cast<ptrdiff_t>(take),
-                                        record_plain->end());
+                size_t take = std::min(capacity, read_record_scratch_.size());
+                std::memcpy(buffer, read_record_scratch_.data(), take);
+                if (read_record_scratch_.size() > take) {
+                    append_raw_pending(read_record_scratch_.data() + take,
+                                       read_record_scratch_.size() - take);
                 }
+                refresh_has_pending();
                 return take;
             }
 
             bool switch_read = false;
-            vision_.push_wire(record_plain->data(), record_plain->size(), switch_read);
+            vision_.push_wire(read_record_scratch_.data(), read_record_scratch_.size(),
+                              switch_read);
             if (switch_read) {
-                outer_read_direct_.store(true, std::memory_order_release);
                 auto unread = engine_->drain_unread_wire();
-                raw_pending_.insert(raw_pending_.end(), unread.begin(), unread.end());
+                append_raw_pending(unread.data(), unread.size());
+                read_record_scratch_.clear();
+                read_record_scratch_.shrink_to_fit();
+                refresh_has_pending();
+                outer_read_direct_.store(true, std::memory_order_release);
+            } else {
+                refresh_has_pending();
             }
         }
     }
@@ -265,8 +348,13 @@ public:
         if (length == 0) return 0;
         std::lock_guard<std::mutex> lock(write_mutex_);
 
-        if (outer_write_direct_) {
+        if (outer_write_direct_.load(std::memory_order_relaxed)) {
             return write_all_fd(fd_, data, length) ? length : 0;
+        }
+
+        const bool need_resp = response_pending_.load(std::memory_order_relaxed);
+        if (!need_resp && (!use_vision_ || !vision_.writer_is_padding())) {
+            return engine_->write_client(fd_, data, length) ? length : 0;
         }
 
         bool switch_write = false;
@@ -274,21 +362,28 @@ public:
         if (use_vision_) {
             framed = vision_.seal_write(data, length, switch_write);
         } else {
-            framed.assign(data, data + length);
+            framed.reserve(2 + length);
         }
 
-        if (response_pending_) {
+        if (need_resp) {
             // Coalesce VLESS 2-byte response header [0x00, 0x00] with first downlink write!
-            auto resp = vl::encode_response();
-            framed.insert(framed.begin(), resp.begin(), resp.end());
-            response_pending_ = false;
+            const uint8_t kResp[2] = {vl::kVersion, 0};
+            if (use_vision_) {
+                framed.insert(framed.begin(), kResp, kResp + 2);
+            } else {
+                framed.insert(framed.end(), kResp, kResp + 2);
+                framed.insert(framed.end(), data, data + length);
+            }
         }
 
         if (!engine_->write_client(fd_, framed.data(), framed.size())) {
             return 0;
         }
+        if (need_resp) {
+            response_pending_.store(false, std::memory_order_release);
+        }
         if (switch_write) {
-            outer_write_direct_ = true;
+            outer_write_direct_.store(true, std::memory_order_release);
         }
         return length;
     }
@@ -303,17 +398,67 @@ public:
     }
 
 private:
+    void refresh_has_pending() noexcept {
+        const bool pending = (use_vision_ && vision_.has_plain()) ||
+                             (raw_pending_pos_ < raw_pending_.size());
+        has_pending_.store(pending, std::memory_order_release);
+    }
+
+    void append_raw_pending(const uint8_t* src, size_t len) {
+        if (len == 0 || src == nullptr) return;
+        if (raw_pending_pos_ >= raw_pending_.size()) {
+            raw_pending_.clear();
+            raw_pending_pos_ = 0;
+        } else if (raw_pending_pos_ >= 32768 &&
+                   raw_pending_pos_ >= (raw_pending_.size() - raw_pending_pos_)) {
+            size_t rem = raw_pending_.size() - raw_pending_pos_;
+            std::memmove(raw_pending_.data(),
+                         raw_pending_.data() + raw_pending_pos_, rem);
+            raw_pending_.resize(rem);
+            raw_pending_pos_ = 0;
+        }
+        size_t old = raw_pending_.size();
+        raw_pending_.resize(old + len);
+        std::memcpy(raw_pending_.data() + old, src, len);
+    }
+
+    size_t pop_raw_pending(uint8_t* dst, size_t capacity) {
+        size_t avail = raw_pending_.size() - raw_pending_pos_;
+        if (avail == 0 || capacity == 0) return 0;
+        size_t take = std::min(capacity, avail);
+        std::memcpy(dst, raw_pending_.data() + raw_pending_pos_, take);
+        raw_pending_pos_ += take;
+        if (raw_pending_pos_ >= raw_pending_.size()) {
+            raw_pending_.clear();
+            raw_pending_pos_ = 0;
+            if (raw_pending_.capacity() > 262144) {
+                raw_pending_.shrink_to_fit();
+            }
+        } else if (raw_pending_pos_ >= 65536 &&
+                   raw_pending_pos_ >= (raw_pending_.size() - raw_pending_pos_)) {
+            size_t rem = raw_pending_.size() - raw_pending_pos_;
+            std::memmove(raw_pending_.data(),
+                         raw_pending_.data() + raw_pending_pos_, rem);
+            raw_pending_.resize(rem);
+            raw_pending_pos_ = 0;
+        }
+        return take;
+    }
+
     int fd_;
     std::shared_ptr<reality::SessionEngine> engine_;
     vision::VisionCodec vision_;
     bool use_vision_{true};
 
+    std::vector<uint8_t> raw_pending_;
+    size_t raw_pending_pos_{0};
+    std::vector<uint8_t> read_record_scratch_;
+    std::atomic<bool> has_pending_{false};
     std::atomic<bool> outer_read_direct_{false};
-    std::deque<uint8_t> raw_pending_;
 
     std::mutex write_mutex_;
-    bool outer_write_direct_{false};
-    bool response_pending_{true};
+    std::atomic<bool> outer_write_direct_{false};
+    std::atomic<bool> response_pending_{true};
     bool write_closed_{false};
 };
 
@@ -332,48 +477,51 @@ public:
           writer_(std::move(writer)),
           is_udp_(is_udp) {
         if (initial_data != nullptr && initial_len > 0) {
-            pending_.insert(pending_.end(), initial_data, initial_data + initial_len);
+            pending_.append(initial_data, initial_len);
         }
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         if (capacity == 0) return 0;
         if (!is_udp_) {
-            while (pending_.empty()) {
-                std::vector<uint8_t> chunk;
-                if (!reader_ || !reader_(chunk) || chunk.empty()) return 0;
-                pending_.insert(pending_.end(), chunk.begin(), chunk.end());
+            if (!pending_.empty()) {
+                return pending_.pop(buffer, capacity);
             }
-            size_t take = std::min(capacity, pending_.size());
-            for (size_t i = 0; i < take; ++i) buffer[i] = pending_[i];
-            pending_.erase(pending_.begin(),
-                           pending_.begin() + static_cast<ptrdiff_t>(take));
+            for (;;) {
+                chunk_scratch_.clear();
+                if (!reader_ || !reader_(chunk_scratch_)) return 0;
+                if (!chunk_scratch_.empty()) break;
+            }
+            size_t take = std::min(capacity, chunk_scratch_.size());
+            std::memcpy(buffer, chunk_scratch_.data(), take);
+            if (chunk_scratch_.size() > take) {
+                pending_.append(chunk_scratch_.data() + take,
+                                chunk_scratch_.size() - take);
+            }
             return take;
         }
 
         // CommandUdp: 2-byte big-endian length prefix per datagram.
         for (;;) {
             while (pending_.size() < 2) {
-                std::vector<uint8_t> chunk;
-                if (!reader_ || !reader_(chunk) || chunk.empty()) return 0;
-                pending_.insert(pending_.end(), chunk.begin(), chunk.end());
+                chunk_scratch_.clear();
+                if (!reader_ || !reader_(chunk_scratch_) || chunk_scratch_.empty()) return 0;
+                pending_.append(chunk_scratch_.data(), chunk_scratch_.size());
             }
-            size_t pkt_len = (size_t(pending_[0]) << 8) | pending_[1];
+            const uint8_t* hdr = pending_.data();
+            size_t pkt_len = (size_t(hdr[0]) << 8) | hdr[1];
             while (pending_.size() < 2 + pkt_len) {
-                std::vector<uint8_t> chunk;
-                if (!reader_ || !reader_(chunk) || chunk.empty()) return 0;
-                pending_.insert(pending_.end(), chunk.begin(), chunk.end());
+                chunk_scratch_.clear();
+                if (!reader_ || !reader_(chunk_scratch_) || chunk_scratch_.empty()) return 0;
+                pending_.append(chunk_scratch_.data(), chunk_scratch_.size());
             }
             if (pkt_len == 0) {
-                pending_.erase(pending_.begin(), pending_.begin() + 2);
+                pending_.consume(2);
                 continue;
             }
             size_t take = std::min(capacity, pkt_len);
-            for (size_t i = 0; i < take; ++i) {
-                buffer[i] = pending_[2 + i];
-            }
-            pending_.erase(pending_.begin(),
-                           pending_.begin() + static_cast<ptrdiff_t>(2 + pkt_len));
+            std::memcpy(buffer, pending_.data() + 2, take);
+            pending_.consume(2 + pkt_len);
             return take;
         }
     }
@@ -384,30 +532,36 @@ public:
             if (length > vl::kMaxUdpPayload) {
                 return length;  // Xray MultiLengthPacketWriter drops > 8190B datagrams
             }
-            std::vector<uint8_t> out;
-            out.reserve((response_pending_ ? 2 : 0) + 2 + length);
+            const size_t resp_len = response_pending_ ? 2 : 0;
+            write_scratch_.resize(resp_len + 2 + length);
+            uint8_t* dst = write_scratch_.data();
             if (response_pending_) {
-                auto resp = vl::encode_response();
-                out.insert(out.end(), resp.begin(), resp.end());
+                dst[0] = vl::kVersion;
+                dst[1] = 0;
+                dst += 2;
                 response_pending_ = false;
             }
-            out.push_back(static_cast<uint8_t>(length >> 8));
-            out.push_back(static_cast<uint8_t>(length & 0xFF));
+            dst[0] = static_cast<uint8_t>(length >> 8);
+            dst[1] = static_cast<uint8_t>(length & 0xFF);
             if (data != nullptr && length > 0) {
-                out.insert(out.end(), data, data + length);
+                std::memcpy(dst + 2, data, length);
             }
-            return (writer_ && writer_(out.data(), out.size())) ? length : 0;
+            return (writer_ && writer_(write_scratch_.data(), write_scratch_.size()))
+                       ? length
+                       : 0;
         }
 
         if (length == 0) return 0;
         if (response_pending_) {
-            auto resp = vl::encode_response();
-            std::vector<uint8_t> out;
-            out.reserve(resp.size() + length);
-            out.insert(out.end(), resp.begin(), resp.end());
-            out.insert(out.end(), data, data + length);
+            write_scratch_.resize(2 + length);
+            write_scratch_[0] = vl::kVersion;
+            write_scratch_[1] = 0;
+            std::memcpy(write_scratch_.data() + 2, data, length);
             response_pending_ = false;
-            return (writer_ && writer_(out.data(), out.size())) ? length : 0;
+            bool ok = writer_ && writer_(write_scratch_.data(), write_scratch_.size());
+            write_scratch_.clear();
+            write_scratch_.shrink_to_fit();
+            return ok ? length : 0;
         }
         return (writer_ && writer_(data, length)) ? length : 0;
     }
@@ -416,8 +570,10 @@ private:
     ReadChunkFn reader_;
     WriteBytesFn writer_;
     bool is_udp_{false};
-    std::deque<uint8_t> pending_;
+    ContiguousByteBuffer pending_;
+    std::vector<uint8_t> chunk_scratch_;
     std::mutex write_mutex_;
+    std::vector<uint8_t> write_scratch_;
     bool response_pending_{true};
 };
 
@@ -608,11 +764,14 @@ struct XhttpSessionLane {
         }
 
         if (stream_reader != nullptr) {
-            uint8_t buf[32768];
+            out.resize(32768);
             bool failed = false;
-            size_t n = stream_reader->read_body(buf, sizeof(buf), failed);
-            if (failed || n == 0) return false;
-            out.assign(buf, buf + n);
+            size_t n = stream_reader->read_body(out.data(), out.size(), failed);
+            if (failed || n == 0) {
+                out.clear();
+                return false;
+            }
+            out.resize(n);
             return true;
         }
         return false;
@@ -1099,11 +1258,14 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             case xhttp::RequestKindTag::StreamOne: {
                 if (!stream->send_response_headers(200, resp_headers, false)) return;
                 auto reader = [stream](std::vector<uint8_t>& out) -> bool {
-                    uint8_t buf[32768];
+                    out.resize(32768);
                     bool failed = false;
-                    size_t n = stream->read_body(buf, sizeof(buf), failed);
-                    if (failed || n == 0) return false;
-                    out.assign(buf, buf + n);
+                    size_t n = stream->read_body(out.data(), out.size(), failed);
+                    if (failed || n == 0) {
+                        out.clear();
+                        return false;
+                    }
+                    out.resize(n);
                     return true;
                 };
                 auto writer = [stream](const uint8_t* data, size_t len) -> bool {
@@ -1290,10 +1452,7 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
         if (is_xhttp) {
             xhttp::ByteTransport h2_io;
             h2_io.read_chunk = [engine, fd](std::vector<uint8_t>& out) -> bool {
-                auto plain = engine->read_client(fd);
-                if (!plain.has_value()) return false;
-                out = std::move(*plain);
-                return true;
+                return engine->read_client_into(fd, out);
             };
             h2_io.write_all = [engine, fd](const uint8_t* data, size_t len) -> bool {
                 return engine->write_client(fd, data, len);
@@ -1323,6 +1482,7 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
 
         // TCP / RAW carrier: read VLESS request header over outer TLS 1.3.
         std::vector<uint8_t> req_buf;
+        std::vector<uint8_t> rec_scratch;
         vl::Request request;
         size_t consumed = 0;
         for (;;) {
@@ -1330,9 +1490,8 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                                             request, consumed);
             if (st == vl::ParseStatus::Ok) break;
             if (st == vl::ParseStatus::Invalid || req_buf.size() > 1024) return;
-            auto rec = engine->read_client(fd);
-            if (!rec.has_value()) return;
-            req_buf.insert(req_buf.end(), rec->begin(), rec->end());
+            if (!engine->read_client_into(fd, rec_scratch)) return;
+            req_buf.insert(req_buf.end(), rec_scratch.begin(), rec_scratch.end());
         }
 
         std::string email;
@@ -1346,10 +1505,7 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
 
         if (request.command == vl::CommandUdp) {
             auto reader = [engine, fd](std::vector<uint8_t>& out) -> bool {
-                auto rec = engine->read_client(fd);
-                if (!rec.has_value()) return false;
-                out = std::move(*rec);
-                return true;
+                return engine->read_client_into(fd, out);
             };
             auto writer = [engine, fd](const uint8_t* data, size_t len) -> bool {
                 return engine->write_client(fd, data, len);
@@ -1578,6 +1734,24 @@ public:
         }
     }
 
+    int splice_read_fd() const override {
+        if (!is_udp_ && fd_ >= 0 &&
+            response_parsed_.load(std::memory_order_acquire) &&
+            outer_read_direct_.load(std::memory_order_acquire) &&
+            !has_pending_.load(std::memory_order_acquire)) {
+            return fd_;
+        }
+        return -1;
+    }
+
+    int splice_write_fd() const override {
+        if (!is_udp_ && fd_ >= 0 &&
+            outer_write_direct_.load(std::memory_order_acquire)) {
+            return fd_;
+        }
+        return -1;
+    }
+
     size_t read(uint8_t* buffer, size_t capacity) override {
         if (capacity == 0) return 0;
 
@@ -1587,13 +1761,13 @@ public:
 
         for (;;) {
             if (use_vision_ && vision_.has_plain()) {
-                return vision_.pop_plain(buffer, capacity);
+                size_t take = vision_.pop_plain(buffer, capacity);
+                refresh_has_pending();
+                return take;
             }
-            if (!raw_pending_.empty()) {
-                size_t take = std::min(capacity, raw_pending_.size());
-                for (size_t i = 0; i < take; ++i) buffer[i] = raw_pending_[i];
-                raw_pending_.erase(raw_pending_.begin(),
-                                   raw_pending_.begin() + static_cast<ptrdiff_t>(take));
+            if (raw_pending_pos_ < raw_pending_.size()) {
+                size_t take = pop_raw_pending(buffer, capacity);
+                refresh_has_pending();
                 return take;
             }
 
@@ -1608,28 +1782,37 @@ public:
                 }
             }
 
-            auto rec = engine_->read_server(fd_);
-            if (!rec.has_value()) return 0;
+            if (!engine_->read_server_into(fd_, read_record_scratch_)) return 0;
 
-            const uint8_t* payload = rec->data();
-            size_t payload_len = rec->size();
+            const uint8_t* payload = read_record_scratch_.data();
+            size_t payload_len = read_record_scratch_.size();
             std::vector<uint8_t> stripped;
-            if (!response_parsed_) {
-                if (!consume_response_header(payload, payload_len, stripped)) {
+            if (!response_parsed_.load(std::memory_order_relaxed)) {
+                bool parsed_now = false;
+                if (!consume_response_header(payload, payload_len, stripped,
+                                             parsed_now, payload, payload_len)) {
                     return 0;
                 }
-                if (!response_parsed_) continue;
-                payload = stripped.data();
-                payload_len = stripped.size();
-                if (payload_len == 0) continue;
+                if (!parsed_now) {
+                    refresh_has_pending();
+                    continue;
+                }
+                if (payload_len == 0) {
+                    refresh_has_pending();
+                    response_parsed_.store(true, std::memory_order_release);
+                    continue;
+                }
             }
 
             if (!use_vision_) {
                 size_t take = std::min(capacity, payload_len);
                 std::memcpy(buffer, payload, take);
                 if (payload_len > take) {
-                    raw_pending_.insert(raw_pending_.end(), payload + take,
-                                        payload + payload_len);
+                    append_raw_pending(payload + take, payload_len - take);
+                }
+                refresh_has_pending();
+                if (!response_parsed_.load(std::memory_order_relaxed)) {
+                    response_parsed_.store(true, std::memory_order_release);
                 }
                 return take;
             }
@@ -1637,9 +1820,20 @@ public:
             bool switch_read = false;
             vision_.push_wire(payload, payload_len, switch_read);
             if (switch_read) {
-                outer_read_direct_.store(true, std::memory_order_release);
                 auto unread = engine_->drain_unread_wire();
-                raw_pending_.insert(raw_pending_.end(), unread.begin(), unread.end());
+                append_raw_pending(unread.data(), unread.size());
+                read_record_scratch_.clear();
+                read_record_scratch_.shrink_to_fit();
+                refresh_has_pending();
+                if (!response_parsed_.load(std::memory_order_relaxed)) {
+                    response_parsed_.store(true, std::memory_order_release);
+                }
+                outer_read_direct_.store(true, std::memory_order_release);
+            } else {
+                refresh_has_pending();
+                if (!response_parsed_.load(std::memory_order_relaxed)) {
+                    response_parsed_.store(true, std::memory_order_release);
+                }
             }
         }
     }
@@ -1648,32 +1842,34 @@ public:
         std::lock_guard<std::mutex> lock(write_mutex_);
         if (is_udp_) {
             if (length > vl::kMaxUdpPayload) return length;
-            std::vector<uint8_t> frame(2 + length);
-            frame[0] = static_cast<uint8_t>(length >> 8);
-            frame[1] = static_cast<uint8_t>(length & 0xFF);
+            udp_write_scratch_.resize(2 + length);
+            udp_write_scratch_[0] = static_cast<uint8_t>(length >> 8);
+            udp_write_scratch_[1] = static_cast<uint8_t>(length & 0xFF);
             if (data != nullptr && length > 0) {
-                std::memcpy(frame.data() + 2, data, length);
+                std::memcpy(udp_write_scratch_.data() + 2, data, length);
             }
-            return engine_->write_server(fd_, frame.data(), frame.size()) ? length : 0;
+            return engine_->write_server(fd_, udp_write_scratch_.data(),
+                                         udp_write_scratch_.size())
+                       ? length
+                       : 0;
         }
 
         if (length == 0) return 0;
-        if (outer_write_direct_) {
+        if (outer_write_direct_.load(std::memory_order_relaxed)) {
             return write_all_fd(fd_, data, length) ? length : 0;
         }
 
-        bool switch_write = false;
-        std::vector<uint8_t> framed;
-        if (use_vision_) {
-            framed = vision_.seal_write(data, length, switch_write);
-        } else {
-            framed.assign(data, data + length);
+        if (!use_vision_ || !vision_.writer_is_padding()) {
+            return engine_->write_server(fd_, data, length) ? length : 0;
         }
+
+        bool switch_write = false;
+        std::vector<uint8_t> framed = vision_.seal_write(data, length, switch_write);
         if (!engine_->write_server(fd_, framed.data(), framed.size())) {
             return 0;
         }
         if (switch_write) {
-            outer_write_direct_ = true;
+            outer_write_direct_.store(true, std::memory_order_release);
         }
         return length;
     }
@@ -1688,8 +1884,74 @@ public:
     }
 
 private:
+    void refresh_has_pending() noexcept {
+        const bool pending = (use_vision_ && vision_.has_plain()) ||
+                             (raw_pending_pos_ < raw_pending_.size()) ||
+                             !resp_buf_.empty();
+        has_pending_.store(pending, std::memory_order_release);
+    }
+
+    void append_raw_pending(const uint8_t* src, size_t len) {
+        if (len == 0 || src == nullptr) return;
+        if (raw_pending_pos_ >= raw_pending_.size()) {
+            raw_pending_.clear();
+            raw_pending_pos_ = 0;
+        } else if (raw_pending_pos_ >= 32768 &&
+                   raw_pending_pos_ >= (raw_pending_.size() - raw_pending_pos_)) {
+            size_t rem = raw_pending_.size() - raw_pending_pos_;
+            std::memmove(raw_pending_.data(),
+                         raw_pending_.data() + raw_pending_pos_, rem);
+            raw_pending_.resize(rem);
+            raw_pending_pos_ = 0;
+        }
+        size_t old = raw_pending_.size();
+        raw_pending_.resize(old + len);
+        std::memcpy(raw_pending_.data() + old, src, len);
+    }
+
+    size_t pop_raw_pending(uint8_t* dst, size_t capacity) {
+        size_t avail = raw_pending_.size() - raw_pending_pos_;
+        if (avail == 0 || capacity == 0) return 0;
+        size_t take = std::min(capacity, avail);
+        std::memcpy(dst, raw_pending_.data() + raw_pending_pos_, take);
+        raw_pending_pos_ += take;
+        if (raw_pending_pos_ >= raw_pending_.size()) {
+            raw_pending_.clear();
+            raw_pending_pos_ = 0;
+            if (raw_pending_.capacity() > 262144) {
+                raw_pending_.shrink_to_fit();
+            }
+        } else if (raw_pending_pos_ >= 65536 &&
+                   raw_pending_pos_ >= (raw_pending_.size() - raw_pending_pos_)) {
+            size_t rem = raw_pending_.size() - raw_pending_pos_;
+            std::memmove(raw_pending_.data(),
+                         raw_pending_.data() + raw_pending_pos_, rem);
+            raw_pending_.resize(rem);
+            raw_pending_pos_ = 0;
+        }
+        return take;
+    }
+
     bool consume_response_header(const uint8_t* data, size_t len,
-                                 std::vector<uint8_t>& remainder) {
+                                 std::vector<uint8_t>& remainder_storage,
+                                 bool& parsed_now,
+                                 const uint8_t*& out_ptr, size_t& out_len) {
+        parsed_now = false;
+        if (resp_buf_.empty()) {
+            size_t consumed = 0;
+            auto st = vl::try_parse_response(data, len, consumed);
+            if (st == vl::ParseStatus::Invalid) return false;
+            if (st == vl::ParseStatus::NeedMore) {
+                if (len > 512) return false;
+                resp_buf_.assign(data, data + len);
+                return true;
+            }
+            parsed_now = true;
+            out_ptr = data + consumed;
+            out_len = len - consumed;
+            return true;
+        }
+
         resp_buf_.insert(resp_buf_.end(), data, data + len);
         size_t consumed = 0;
         auto st = vl::try_parse_response(resp_buf_.data(), resp_buf_.size(), consumed);
@@ -1697,42 +1959,66 @@ private:
         if (st == vl::ParseStatus::NeedMore) {
             return resp_buf_.size() <= 512;
         }
-        response_parsed_ = true;
-        remainder.assign(resp_buf_.begin() + static_cast<ptrdiff_t>(consumed),
-                         resp_buf_.end());
+        parsed_now = true;
+        remainder_storage.assign(resp_buf_.begin() + static_cast<ptrdiff_t>(consumed),
+                                 resp_buf_.end());
         resp_buf_.clear();
+        resp_buf_.shrink_to_fit();
+        out_ptr = remainder_storage.data();
+        out_len = remainder_storage.size();
         return true;
     }
 
     size_t read_udp_datagram(uint8_t* buffer, size_t capacity) {
         for (;;) {
-            if (response_parsed_ && raw_pending_.size() >= 2) {
-                size_t pkt_len = (size_t(raw_pending_[0]) << 8) | raw_pending_[1];
-                if (raw_pending_.size() >= 2 + pkt_len) {
+            size_t avail = raw_pending_.size() - raw_pending_pos_;
+            if (response_parsed_.load(std::memory_order_relaxed) && avail >= 2) {
+                const uint8_t* hdr = raw_pending_.data() + raw_pending_pos_;
+                size_t pkt_len = (size_t(hdr[0]) << 8) | hdr[1];
+                if (avail >= 2 + pkt_len) {
                     if (pkt_len == 0) {
-                        raw_pending_.erase(raw_pending_.begin(), raw_pending_.begin() + 2);
+                        raw_pending_pos_ += 2;
                         continue;
                     }
                     size_t take = std::min(capacity, pkt_len);
-                    for (size_t i = 0; i < take; ++i) buffer[i] = raw_pending_[2 + i];
-                    raw_pending_.erase(
-                        raw_pending_.begin(),
-                        raw_pending_.begin() + static_cast<ptrdiff_t>(2 + pkt_len));
+                    std::memcpy(buffer, hdr + 2, take);
+                    raw_pending_pos_ += 2 + pkt_len;
+                    if (raw_pending_pos_ >= raw_pending_.size()) {
+                        raw_pending_.clear();
+                        raw_pending_pos_ = 0;
+                    } else if (raw_pending_pos_ >= 65536 &&
+                               raw_pending_pos_ >=
+                                   (raw_pending_.size() - raw_pending_pos_)) {
+                        size_t rem = raw_pending_.size() - raw_pending_pos_;
+                        std::memmove(raw_pending_.data(),
+                                     raw_pending_.data() + raw_pending_pos_, rem);
+                        raw_pending_.resize(rem);
+                        raw_pending_pos_ = 0;
+                    }
                     return take;
                 }
             }
 
-            auto rec = engine_->read_server(fd_);
-            if (!rec.has_value()) return 0;
+            if (!engine_->read_server_into(fd_, read_record_scratch_)) return 0;
 
-            if (!response_parsed_) {
-                std::vector<uint8_t> rem;
-                if (!consume_response_header(rec->data(), rec->size(), rem)) return 0;
-                if (response_parsed_ && !rem.empty()) {
-                    raw_pending_.insert(raw_pending_.end(), rem.begin(), rem.end());
+            if (!response_parsed_.load(std::memory_order_relaxed)) {
+                std::vector<uint8_t> rem_storage;
+                bool parsed_now = false;
+                const uint8_t* rem_ptr = nullptr;
+                size_t rem_len = 0;
+                if (!consume_response_header(read_record_scratch_.data(),
+                                             read_record_scratch_.size(),
+                                             rem_storage, parsed_now,
+                                             rem_ptr, rem_len)) {
+                    return 0;
+                }
+                if (parsed_now) {
+                    append_raw_pending(rem_ptr, rem_len);
+                    response_parsed_.store(true, std::memory_order_release);
                 }
             } else {
-                raw_pending_.insert(raw_pending_.end(), rec->begin(), rec->end());
+                append_raw_pending(read_record_scratch_.data(),
+                                   read_record_scratch_.size());
             }
         }
     }
@@ -1743,13 +2029,17 @@ private:
     bool use_vision_{true};
     bool is_udp_{false};
 
-    bool response_parsed_{false};
+    std::atomic<bool> response_parsed_{false};
     std::vector<uint8_t> resp_buf_;
+    std::vector<uint8_t> raw_pending_;
+    size_t raw_pending_pos_{0};
+    std::vector<uint8_t> read_record_scratch_;
+    std::atomic<bool> has_pending_{false};
     std::atomic<bool> outer_read_direct_{false};
-    std::deque<uint8_t> raw_pending_;
 
     std::mutex write_mutex_;
-    bool outer_write_direct_{false};
+    std::vector<uint8_t> udp_write_scratch_;
+    std::atomic<bool> outer_write_direct_{false};
     bool write_closed_{false};
 };
 
@@ -1794,24 +2084,23 @@ public:
             if (response_parsed_) {
                 if (!is_udp_) {
                     if (!pending_.empty()) {
-                        size_t take = std::min(capacity, pending_.size());
-                        for (size_t i = 0; i < take; ++i) buffer[i] = pending_[i];
-                        pending_.erase(pending_.begin(),
-                                       pending_.begin() + static_cast<ptrdiff_t>(take));
-                        return take;
+                        return pending_.pop(buffer, capacity);
                     }
-                } else if (pending_.size() >= 2) {
-                    size_t pkt_len = (size_t(pending_[0]) << 8) | pending_[1];
+                    bool failed = false;
+                    size_t n = down_stream_->read_body(buffer, capacity, failed);
+                    return failed ? 0 : n;
+                }
+                if (pending_.size() >= 2) {
+                    const uint8_t* hdr = pending_.data();
+                    size_t pkt_len = (size_t(hdr[0]) << 8) | hdr[1];
                     if (pending_.size() >= 2 + pkt_len) {
                         if (pkt_len == 0) {
-                            pending_.erase(pending_.begin(), pending_.begin() + 2);
+                            pending_.consume(2);
                             continue;
                         }
                         size_t take = std::min(capacity, pkt_len);
-                        for (size_t i = 0; i < take; ++i) buffer[i] = pending_[2 + i];
-                        pending_.erase(
-                            pending_.begin(),
-                            pending_.begin() + static_cast<ptrdiff_t>(2 + pkt_len));
+                        std::memcpy(buffer, hdr + 2, take);
+                        pending_.consume(2 + pkt_len);
                         return take;
                     }
                 }
@@ -1823,13 +2112,15 @@ public:
                 headers_checked_ = true;
             }
 
-            uint8_t chunk[32768];
+            read_scratch_.resize(32768);
             bool failed = false;
-            size_t n = down_stream_->read_body(chunk, sizeof(chunk), failed);
+            size_t n = down_stream_->read_body(read_scratch_.data(),
+                                               read_scratch_.size(), failed);
             if (failed || n == 0) return 0;
 
             if (!response_parsed_) {
-                resp_buf_.insert(resp_buf_.end(), chunk, chunk + n);
+                resp_buf_.insert(resp_buf_.end(), read_scratch_.data(),
+                                 read_scratch_.data() + n);
                 size_t consumed = 0;
                 auto pst =
                     vl::try_parse_response(resp_buf_.data(), resp_buf_.size(), consumed);
@@ -1839,12 +2130,16 @@ public:
                     continue;
                 }
                 response_parsed_ = true;
-                pending_.insert(pending_.end(),
-                                resp_buf_.begin() + static_cast<ptrdiff_t>(consumed),
-                                resp_buf_.end());
+                pending_.append(resp_buf_.data() + consumed,
+                                resp_buf_.size() - consumed);
                 resp_buf_.clear();
+                resp_buf_.shrink_to_fit();
+                if (!is_udp_) {
+                    read_scratch_.clear();
+                    read_scratch_.shrink_to_fit();
+                }
             } else {
-                pending_.insert(pending_.end(), chunk, chunk + n);
+                pending_.append(read_scratch_.data(), n);
             }
         }
     }
@@ -1853,13 +2148,16 @@ public:
         std::lock_guard<std::mutex> lock(write_mutex_);
         if (is_udp_) {
             if (length > vl::kMaxUdpPayload) return length;
-            std::vector<uint8_t> frame(2 + length);
-            frame[0] = static_cast<uint8_t>(length >> 8);
-            frame[1] = static_cast<uint8_t>(length & 0xFF);
+            udp_write_scratch_.resize(2 + length);
+            udp_write_scratch_[0] = static_cast<uint8_t>(length >> 8);
+            udp_write_scratch_[1] = static_cast<uint8_t>(length & 0xFF);
             if (data != nullptr && length > 0) {
-                std::memcpy(frame.data() + 2, data, length);
+                std::memcpy(udp_write_scratch_.data() + 2, data, length);
             }
-            return (write_fn_ && write_fn_(frame.data(), frame.size())) ? length : 0;
+            return (write_fn_ &&
+                    write_fn_(udp_write_scratch_.data(), udp_write_scratch_.size()))
+                       ? length
+                       : 0;
         }
         if (length == 0) return 0;
         return (write_fn_ && write_fn_(data, length)) ? length : 0;
@@ -1883,8 +2181,10 @@ private:
     bool headers_checked_{false};
     bool response_parsed_{false};
     std::vector<uint8_t> resp_buf_;
-    std::deque<uint8_t> pending_;
+    std::vector<uint8_t> read_scratch_;
+    ContiguousByteBuffer pending_;
     std::mutex write_mutex_;
+    std::vector<uint8_t> udp_write_scratch_;
 };
 
 // Client-side XUDP (`CommandMux = 0x03`) wrapper over a Vision TCP carrier,
@@ -2052,10 +2352,7 @@ LandFn make_vless_landing(VlessLandingConfig config) {
 
             xhttp::ByteTransport bio;
             bio.read_chunk = [eng, fd](std::vector<uint8_t>& out) -> bool {
-                auto plain = eng->read_server(fd);
-                if (!plain.has_value()) return false;
-                out = std::move(*plain);
-                return true;
+                return eng->read_server_into(fd, out);
             };
             bio.write_all = [eng, fd](const uint8_t* data, size_t len) -> bool {
                 return eng->write_server(fd, data, len);

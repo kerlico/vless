@@ -87,6 +87,7 @@ public:
     // `client_fd` (leaving any bytes after that record buffered for Vision
     // `kCommandDirect` transition!). Returns nullopt on EOF/close_notify/error.
     std::optional<std::vector<uint8_t>> read_client(int client_fd);
+    bool read_client_into(int client_fd, std::vector<uint8_t>& out);
 
     // Encrypts `payload` into TLS 1.3 ApplicationData record(s) (<= 16384B each)
     // and writes them atomically to `client_fd`. Thread-safe with `read_client`.
@@ -115,6 +116,7 @@ public:
 
     // Application phase: decrypts one non-empty ApplicationData record from `fd`.
     std::optional<std::vector<uint8_t>> read_server(int fd);
+    bool read_server_into(int fd, std::vector<uint8_t>& out);
 
     // Encrypts `payload` into TLS 1.3 ApplicationData record(s) and writes to `fd`.
     // Thread-safe with `read_server`.

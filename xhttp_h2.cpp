@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -52,19 +53,24 @@ std::string ascii_lower(std::string s) {
     return s;
 }
 
+void write_frame_header(uint8_t* dst, uint8_t type, uint8_t flags,
+                        uint32_t stream_id, size_t length) {
+    dst[0] = static_cast<uint8_t>((length >> 16) & 0xFF);
+    dst[1] = static_cast<uint8_t>((length >> 8) & 0xFF);
+    dst[2] = static_cast<uint8_t>(length & 0xFF);
+    dst[3] = type;
+    dst[4] = flags;
+    uint32_t sid = stream_id & 0x7FFFFFFFu;
+    dst[5] = static_cast<uint8_t>((sid >> 24) & 0xFF);
+    dst[6] = static_cast<uint8_t>((sid >> 16) & 0xFF);
+    dst[7] = static_cast<uint8_t>((sid >> 8) & 0xFF);
+    dst[8] = static_cast<uint8_t>(sid & 0xFF);
+}
+
 std::vector<uint8_t> make_frame(uint8_t type, uint8_t flags, uint32_t stream_id,
                                 const uint8_t* payload, size_t length) {
     std::vector<uint8_t> out(9 + length);
-    out[0] = static_cast<uint8_t>((length >> 16) & 0xFF);
-    out[1] = static_cast<uint8_t>((length >> 8) & 0xFF);
-    out[2] = static_cast<uint8_t>(length & 0xFF);
-    out[3] = type;
-    out[4] = flags;
-    uint32_t sid = stream_id & 0x7FFFFFFFu;
-    out[5] = static_cast<uint8_t>((sid >> 24) & 0xFF);
-    out[6] = static_cast<uint8_t>((sid >> 16) & 0xFF);
-    out[7] = static_cast<uint8_t>((sid >> 8) & 0xFF);
-    out[8] = static_cast<uint8_t>(sid & 0xFF);
+    write_frame_header(out.data(), type, flags, stream_id, length);
     if (payload != nullptr && length > 0) {
         std::memcpy(out.data() + 9, payload, length);
     }
@@ -73,18 +79,35 @@ std::vector<uint8_t> make_frame(uint8_t type, uint8_t flags, uint32_t stream_id,
 
 void hpack_encode_field(lshpack_enc& enc, std::vector<uint8_t>& out,
                         std::string_view name, std::string_view value) {
-    std::string scratch;
-    scratch.reserve(name.size() + value.size());
-    scratch.append(name);
-    scratch.append(value);
+    const size_t kv_len = name.size() + value.size();
+    char stack_kv[1024];
+    unsigned char stack_enc[1152];
+
+    std::string heap_kv;
+    char* kv_ptr = stack_kv;
+    if (kv_len > sizeof(stack_kv)) {
+        heap_kv.resize(kv_len);
+        kv_ptr = heap_kv.data();
+    }
+    if (!name.empty()) std::memcpy(kv_ptr, name.data(), name.size());
+    if (!value.empty()) std::memcpy(kv_ptr + name.size(), value.data(), value.size());
+
     lsxpack_header_t xhdr;
-    lsxpack_header_set_offset2(&xhdr, scratch.data(), 0, name.size(), name.size(),
+    lsxpack_header_set_offset2(&xhdr, kv_ptr, 0, name.size(), name.size(),
                                value.size());
-    std::vector<uint8_t> tmp(name.size() + value.size() + 64);
+
+    std::vector<uint8_t> heap_enc;
+    unsigned char* enc_ptr = stack_enc;
+    size_t enc_cap = sizeof(stack_enc);
+    if (kv_len + 64 > sizeof(stack_enc)) {
+        heap_enc.resize(kv_len + 64);
+        enc_ptr = heap_enc.data();
+        enc_cap = heap_enc.size();
+    }
     unsigned char* end =
-        lshpack_enc_encode(&enc, tmp.data(), tmp.data() + tmp.size(), &xhdr);
-    if (end > tmp.data()) {
-        out.insert(out.end(), tmp.data(), end);
+        lshpack_enc_encode(&enc, enc_ptr, enc_ptr + enc_cap, &xhdr);
+    if (end > enc_ptr) {
+        out.insert(out.end(), enc_ptr, end);
     }
 }
 
@@ -113,12 +136,101 @@ std::optional<std::string> percent_decode(std::string_view text) {
     return out;
 }
 
+struct FastThreadRng {
+    uint64_t s[4]{};
+
+    static uint64_t splitmix64(uint64_t& x) noexcept {
+        uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+
+    static uint64_t rotl(uint64_t x, int k) noexcept {
+        return (x << k) | (x >> (64 - k));
+    }
+
+    FastThreadRng() noexcept {
+        if (::getentropy(s, sizeof(s)) != 0 || (s[0] | s[1] | s[2] | s[3]) == 0) {
+            uint64_t seed = 0;
+            (void)::getentropy(&seed, sizeof(seed));
+            seed ^= static_cast<uint64_t>(
+                        std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this));
+            for (uint64_t& word : s) {
+                word = splitmix64(seed);
+            }
+        }
+    }
+
+    uint64_t next_u64() noexcept {
+        const uint64_t result = rotl(s[1] * 5, 7) * 9;
+        const uint64_t t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = rotl(s[3], 45);
+        return result;
+    }
+
+    uint32_t next_u32() noexcept {
+        return static_cast<uint32_t>(next_u64() >> 32);
+    }
+};
+
 int random_range(int min_val, int max_val) {
     if (max_val <= min_val) return min_val;
-    uint32_t v = 0;
-    (void)::getentropy(&v, sizeof(v));
-    return min_val + static_cast<int>(v % static_cast<uint32_t>(max_val - min_val + 1));
+    thread_local FastThreadRng rng;
+    uint64_t span = static_cast<uint64_t>(static_cast<uint32_t>(max_val - min_val + 1));
+    return min_val + static_cast<int>((static_cast<uint64_t>(rng.next_u32()) * span) >> 32);
 }
+
+struct RecvByteBuffer {
+    std::vector<uint8_t> buf;
+    size_t head{0};
+
+    bool empty() const noexcept { return head >= buf.size(); }
+    size_t size() const noexcept { return buf.size() - head; }
+
+    void append(const uint8_t* src, size_t len) {
+        if (len == 0) return;
+        if (head >= buf.size()) {
+            buf.clear();
+            head = 0;
+        } else if (head >= 32768 && head >= (buf.size() - head)) {
+            size_t rem = buf.size() - head;
+            std::memmove(buf.data(), buf.data() + head, rem);
+            buf.resize(rem);
+            head = 0;
+        }
+        size_t old = buf.size();
+        buf.resize(old + len);
+        std::memcpy(buf.data() + old, src, len);
+    }
+
+    size_t pop(uint8_t* dst, size_t capacity) {
+        size_t avail = size();
+        if (avail == 0 || capacity == 0) return 0;
+        size_t take = std::min(capacity, avail);
+        std::memcpy(dst, buf.data() + head, take);
+        head += take;
+        if (head >= buf.size()) {
+            buf.clear();
+            head = 0;
+            if (buf.capacity() > 262144) {
+                buf.shrink_to_fit();
+            }
+        } else if (head >= 65536 && head >= (buf.size() - head)) {
+            size_t rem = buf.size() - head;
+            std::memmove(buf.data(), buf.data() + head, rem);
+            buf.resize(rem);
+            head = 0;
+        }
+        return take;
+    }
+};
 
 struct StreamState {
     uint32_t id{0};
@@ -126,7 +238,7 @@ struct StreamState {
     bool headers_ready{false};
     int response_status{0};
 
-    std::deque<uint8_t> recv_buf;
+    RecvByteBuffer recv_buf;
     bool recv_eof{false};
     bool sent_headers{false};
     bool sent_eof{false};
@@ -172,6 +284,8 @@ struct H2Connection::Impl {
 
     std::vector<uint8_t> raw_in;
     size_t raw_head{0};
+    std::vector<uint8_t> chunk_scratch_;
+    std::vector<uint8_t> write_frame_scratch_;
     std::thread reader_thread;
 
     Impl(ByteTransport t, bool srv) : transport(std::move(t)), is_server(srv) {}
@@ -195,44 +309,76 @@ struct H2Connection::Impl {
                 if (raw_head == raw_in.size()) {
                     raw_in.clear();
                     raw_head = 0;
-                } else if (raw_head >= 65536) {
-                    raw_in.erase(raw_in.begin(),
-                                 raw_in.begin() + static_cast<ptrdiff_t>(raw_head));
+                } else if (raw_head >= 65536 && raw_head >= (raw_in.size() - raw_head)) {
+                    size_t rem = raw_in.size() - raw_head;
+                    std::memmove(raw_in.data(), raw_in.data() + raw_head, rem);
+                    raw_in.resize(rem);
                     raw_head = 0;
                 }
                 continue;
             }
-            std::vector<uint8_t> chunk;
-            if (!transport.read_chunk || !transport.read_chunk(chunk) || chunk.empty()) {
+            chunk_scratch_.clear();
+            if (!transport.read_chunk || !transport.read_chunk(chunk_scratch_) ||
+                chunk_scratch_.empty()) {
                 return false;
             }
-            raw_in.insert(raw_in.end(), chunk.begin(), chunk.end());
+            size_t direct_take = std::min(chunk_scratch_.size(), n - done);
+            std::memcpy(dst + done, chunk_scratch_.data(), direct_take);
+            done += direct_take;
+            if (direct_take < chunk_scratch_.size()) {
+                std::swap(raw_in, chunk_scratch_);
+                raw_head = direct_take;
+            }
         }
         return true;
     }
 
-    std::optional<RawFrame> read_frame() {
+    bool read_frame_into(RawFrame& f) {
         uint8_t hdr[9];
-        if (!read_exact_wire(hdr, 9)) return std::nullopt;
+        if (!read_exact_wire(hdr, 9)) return false;
         uint32_t len =
             (uint32_t(hdr[0]) << 16) | (uint32_t(hdr[1]) << 8) | uint32_t(hdr[2]);
-        if (len > kMaxAcceptFrameSize) return std::nullopt;
-        RawFrame f;
+        if (len > kMaxAcceptFrameSize) return false;
         f.type = hdr[3];
         f.flags = hdr[4];
         f.stream_id = ((uint32_t(hdr[5]) << 24) | (uint32_t(hdr[6]) << 16) |
                        (uint32_t(hdr[7]) << 8) | uint32_t(hdr[8])) &
                       0x7FFFFFFFu;
-        if (len > 0) {
-            f.payload.resize(len);
-            if (!read_exact_wire(f.payload.data(), len)) return std::nullopt;
+        f.payload.resize(len);
+        if (len > 0 && !read_exact_wire(f.payload.data(), len)) {
+            return false;
         }
-        return f;
+        return true;
     }
 
     bool send_raw(const uint8_t* data, size_t len) {
         std::lock_guard<std::mutex> io_lock(write_io_mutex);
         return transport.write_all && transport.write_all(data, len);
+    }
+
+    bool send_frame_io_locked(uint8_t type, uint8_t flags, uint32_t stream_id,
+                              const uint8_t* payload, size_t length) {
+        const size_t total = 9 + length;
+        if (write_frame_scratch_.size() < total) {
+            write_frame_scratch_.resize(total);
+        }
+        write_frame_header(write_frame_scratch_.data(), type, flags, stream_id, length);
+        if (payload != nullptr && length > 0) {
+            std::memcpy(write_frame_scratch_.data() + 9, payload, length);
+        }
+        bool ok = transport.write_all &&
+                  transport.write_all(write_frame_scratch_.data(), total);
+        if (write_frame_scratch_.capacity() > 262144) {
+            write_frame_scratch_.clear();
+            write_frame_scratch_.shrink_to_fit();
+        }
+        return ok;
+    }
+
+    bool send_frame(uint8_t type, uint8_t flags, uint32_t stream_id,
+                    const uint8_t* payload, size_t length) {
+        std::lock_guard<std::mutex> io_lock(write_io_mutex);
+        return send_frame_io_locked(type, flags, stream_id, payload, length);
     }
 
     bool send_window_update_unlocked(uint32_t sid, uint32_t inc) {
@@ -243,8 +389,7 @@ struct H2Connection::Impl {
             static_cast<uint8_t>((inc >> 8) & 0xFF),
             static_cast<uint8_t>(inc & 0xFF),
         };
-        auto frame = make_frame(kFrameWindowUpdate, 0, sid, body, 4);
-        return send_raw(frame.data(), frame.size());
+        return send_frame(kFrameWindowUpdate, 0, sid, body, 4);
     }
 
     void mark_all_closed() {
@@ -265,10 +410,10 @@ struct H2Connection::Impl {
 
     void reader_loop() {
         std::vector<char> dec_scratch(65536);
+        RawFrame frame;
+        RawFrame cont_frame;
         while (true) {
-            auto f_opt = read_frame();
-            if (!f_opt.has_value()) break;
-            RawFrame frame = std::move(*f_opt);
+            if (!read_frame_into(frame)) break;
 
             if (frame.type == kFrameSettings) {
                 if (frame.stream_id != 0) break;
@@ -311,16 +456,16 @@ struct H2Connection::Impl {
                     }
                 }
                 if (bad) break;
-                auto ack = make_frame(kFrameSettings, kFlagAck, 0, nullptr, 0);
-                if (!send_raw(ack.data(), ack.size())) break;
+                if (!send_frame(kFrameSettings, kFlagAck, 0, nullptr, 0)) break;
                 conn_cv.notify_all();
                 for (auto& st : to_wake) st->cv.notify_all();
             } else if (frame.type == kFramePing) {
                 if (frame.stream_id != 0 || frame.payload.size() != 8) break;
                 if ((frame.flags & kFlagAck) == 0) {
-                    auto pong = make_frame(kFramePing, kFlagAck, 0,
-                                           frame.payload.data(), 8);
-                    if (!send_raw(pong.data(), pong.size())) break;
+                    if (!send_frame(kFramePing, kFlagAck, 0,
+                                    frame.payload.data(), 8)) {
+                        break;
+                    }
                 }
             } else if (frame.type == kFrameWindowUpdate) {
                 if (frame.payload.size() != 4) break;
@@ -387,16 +532,16 @@ struct H2Connection::Impl {
                 uint8_t cur_flags = frame.flags;
                 bool cont_ok = true;
                 while ((cur_flags & kFlagEndHeaders) == 0) {
-                    auto next = read_frame();
-                    if (!next.has_value() || next->type != kFrameContinuation ||
-                        next->stream_id != frame.stream_id ||
-                        hblock.size() + next->payload.size() > kMaxHeaderBlockSize) {
+                    if (!read_frame_into(cont_frame) ||
+                        cont_frame.type != kFrameContinuation ||
+                        cont_frame.stream_id != frame.stream_id ||
+                        hblock.size() + cont_frame.payload.size() > kMaxHeaderBlockSize) {
                         cont_ok = false;
                         break;
                     }
-                    hblock.insert(hblock.end(), next->payload.begin(),
-                                  next->payload.end());
-                    cur_flags = next->flags;
+                    hblock.insert(hblock.end(), cont_frame.payload.begin(),
+                                  cont_frame.payload.end());
+                    cur_flags = cont_frame.flags;
                 }
                 if (!cont_ok) break;
 
@@ -501,10 +646,8 @@ struct H2Connection::Impl {
                     if (it != streams.end()) {
                         st = it->second;
                         if (end > start) {
-                            st->recv_buf.insert(
-                                st->recv_buf.end(),
-                                frame.payload.begin() + static_cast<ptrdiff_t>(start),
-                                frame.payload.begin() + static_cast<ptrdiff_t>(end));
+                            st->recv_buf.append(frame.payload.data() + start,
+                                                end - start);
                         }
                         uint32_t pad_overhead =
                             raw_data_len - static_cast<uint32_t>(end - start);
@@ -699,9 +842,8 @@ std::shared_ptr<H2Stream> H2Connection::open_stream(
         }
 
         uint8_t flags = kFlagEndHeaders | (end_stream ? kFlagEndStream : 0);
-        auto frame = make_frame(kFrameHeaders, flags, sid, hblock.data(), hblock.size());
-        if (!impl_->transport.write_all ||
-            !impl_->transport.write_all(frame.data(), frame.size())) {
+        if (!impl_->send_frame_io_locked(kFrameHeaders, flags, sid,
+                                         hblock.data(), hblock.size())) {
             impl_->mark_all_closed();
             return nullptr;
         }
@@ -768,10 +910,8 @@ bool H2Stream::send_response_headers(int status_code, const HeaderList& extra,
     }
 
     uint8_t flags = kFlagEndHeaders | (end_stream ? kFlagEndStream : 0);
-    auto frame =
-        make_frame(kFrameHeaders, flags, stream_id_, hblock.data(), hblock.size());
-    return conn_->impl_->transport.write_all &&
-           conn_->impl_->transport.write_all(frame.data(), frame.size());
+    return conn_->impl_->send_frame_io_locked(kFrameHeaders, flags, stream_id_,
+                                              hblock.data(), hblock.size());
 }
 
 size_t H2Stream::read_body(uint8_t* buffer, size_t capacity, bool& failed) {
@@ -799,12 +939,7 @@ size_t H2Stream::read_body(uint8_t* buffer, size_t capacity, bool& failed) {
         });
 
         if (!st->recv_buf.empty()) {
-            taken = std::min(capacity, st->recv_buf.size());
-            for (size_t i = 0; i < taken; ++i) {
-                buffer[i] = st->recv_buf[i];
-            }
-            st->recv_buf.erase(st->recv_buf.begin(),
-                               st->recv_buf.begin() + static_cast<ptrdiff_t>(taken));
+            taken = st->recv_buf.pop(buffer, capacity);
             st->consumed_unacked += static_cast<uint32_t>(taken);
             if (!st->recv_eof && !st->reset && !conn_->impl_->closed &&
                 st->consumed_unacked >= kWindowUpdateThreshold) {
@@ -855,8 +990,8 @@ bool H2Stream::write_body(const uint8_t* data, size_t length, bool end_stream) {
             if (st->sent_eof) return true;
             st->sent_eof = true;
         }
-        auto frame = make_frame(kFrameData, kFlagEndStream, stream_id_, nullptr, 0);
-        return conn_->impl_->send_raw(frame.data(), frame.size());
+        return conn_->impl_->send_frame(kFrameData, kFlagEndStream, stream_id_,
+                                        nullptr, 0);
     }
 
     size_t sent = 0;
@@ -885,8 +1020,8 @@ bool H2Stream::write_body(const uint8_t* data, size_t length, bool end_stream) {
         }
 
         uint8_t flags = last_chunk ? kFlagEndStream : 0;
-        auto frame = make_frame(kFrameData, flags, stream_id_, data + sent, chunk);
-        if (!conn_->impl_->send_raw(frame.data(), frame.size())) {
+        if (!conn_->impl_->send_frame(kFrameData, flags, stream_id_,
+                                      data + sent, chunk)) {
             conn_->impl_->mark_all_closed();
             return false;
         }
@@ -916,8 +1051,7 @@ void H2Stream::cancel() {
     if (st) st->cv.notify_all();
     if (send_rst) {
         const uint8_t kCancelCode[4] = {0x00, 0x00, 0x00, 0x08};  // CANCEL = 8
-        auto frame = make_frame(kFrameRstStream, 0, stream_id_, kCancelCode, 4);
-        (void)conn_->impl_->send_raw(frame.data(), frame.size());
+        (void)conn_->impl_->send_frame(kFrameRstStream, 0, stream_id_, kCancelCode, 4);
     }
 }
 
@@ -1042,8 +1176,12 @@ ClassifyResult classify_request(const std::string& normalized_base_path,
 }
 
 std::string generate_session_uuid() {
-    uint8_t b[16] = {0};
-    (void)::getentropy(b, sizeof(b));
+    thread_local FastThreadRng rng;
+    uint64_t w0 = rng.next_u64();
+    uint64_t w1 = rng.next_u64();
+    uint8_t b[16];
+    std::memcpy(b, &w0, 8);
+    std::memcpy(b + 8, &w1, 8);
     b[6] = static_cast<uint8_t>((b[6] & 0x0Fu) | 0x40u);
     b[8] = static_cast<uint8_t>((b[8] & 0x3Fu) | 0x80u);
     char out[37];
