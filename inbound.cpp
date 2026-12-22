@@ -36,6 +36,7 @@ namespace {
 constexpr uint32_t kMaxTimeDiffSec = 60 * 60;  // REALITY default window (seconds)
 constexpr int kInitialReadTimeoutMs = 5000;
 constexpr int kInitialInterChunkTimeoutMs = 2000;
+constexpr int kVlessHeaderTimeoutMs = 15000;
 constexpr int kDialTimeoutMs = 10000;
 constexpr int kProbeTimeoutMs = 3000;
 constexpr int kFallbackIdleMs = 60000;
@@ -476,6 +477,12 @@ public:
         }
     }
 
+    void abort() override {
+        if (fd_ >= 0) {
+            ::shutdown(fd_, SHUT_RDWR);
+        }
+    }
+
 private:
     void refresh_has_pending() noexcept {
         const bool pending = (use_vision_ && vision_.has_plain()) ||
@@ -758,6 +765,15 @@ public:
         }
     }
 
+    void abort() override {
+        close_locally();
+    }
+
+    bool is_closed() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return remote_closed_ || local_closed_;
+    }
+
     // Returns false if the substream is closed (or overflowed under TCP backpressure
     // and was terminated cleanly so middle-of-stream TCP bytes are NEVER dropped).
     bool push(const uint8_t* data, size_t len) {
@@ -866,7 +882,7 @@ private:
     EndFn end_fn_;
     size_t max_queue_bytes_{kDefaultMaxQueueBytes};
     int push_timeout_ms_{kDefaultPushTimeoutMs};
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::condition_variable space_cv_;
     std::deque<std::vector<uint8_t>> queue_;
@@ -1111,6 +1127,7 @@ struct FullConeUdpLeg {
     struct Sink {
         uint64_t token{0};
         std::function<bool(const uint8_t*, size_t)> send;
+        std::function<void()> on_leg_closed;
     };
     std::mutex sink_mutex;
     std::vector<Sink> sinks;  // back() is the active reply sink
@@ -1335,11 +1352,11 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             }
             configure_tcp_socket(fd);
             register_fd(fd);
-            std::thread([self, fd]() {
+            spawn_detached_worker([self, fd]() {
                 self->handle_connection(fd);
                 self->unregister_fd(fd);
                 ::close(fd);
-            }).detach();
+            });
         }
     }
 
@@ -1445,13 +1462,27 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
         std::vector<uint8_t> req_buf;
         vl::Request request;
         size_t consumed = 0;
+        const auto hdr_deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(kVlessHeaderTimeoutMs);
         for (;;) {
             auto st = vl::try_parse_request(req_buf.data(), req_buf.size(),
                                             request, consumed);
             if (st == vl::ParseStatus::Ok) break;
             if (st == vl::ParseStatus::Invalid || req_buf.size() > 1024) return;
             std::vector<uint8_t> chunk;
-            if (!reader(chunk) || chunk.empty()) return;
+            if (reader_timeout) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= hdr_deadline) return;
+                int rem_ms = std::max(
+                    1, static_cast<int>(
+                           std::chrono::duration_cast<std::chrono::milliseconds>(
+                               hdr_deadline - now)
+                               .count()));
+                if (reader_timeout(chunk, rem_ms) != 1 || chunk.empty()) return;
+            } else {
+                if (!reader(chunk) || chunk.empty()) return;
+            }
             req_buf.insert(req_buf.end(), chunk.begin(), chunk.end());
         }
 
@@ -1504,6 +1535,8 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             std::string default_host;
             uint16_t default_port{0};
             std::shared_ptr<MuxSubStream> tcp_stream;
+            std::mutex legs_mutex;
+            bool closed{false};
             std::map<std::pair<std::string, uint16_t>, AttachedUdpLeg> udp_legs;
         };
 
@@ -1521,40 +1554,50 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
         size_t cursor = 0;
         auto self = shared_from_this();
 
+        auto detach_fullcone_sink = [&](const AttachedUdpLeg& attached) {
+            if (!attached.is_fullcone || !attached.fc_leg) return;
+            bool should_close = false;
+            {
+                std::lock_guard<std::mutex> flock(fullcone_mutex);
+                {
+                    std::lock_guard<std::mutex> slock(attached.fc_leg->sink_mutex);
+                    auto& sinks = attached.fc_leg->sinks;
+                    sinks.erase(
+                        std::remove_if(sinks.begin(), sinks.end(),
+                                       [&](const FullConeUdpLeg::Sink& s) {
+                                           return s.token == attached.fc_token;
+                                       }),
+                        sinks.end());
+                    should_close = sinks.empty();
+                }
+                if (should_close) {
+                    auto fit = fullcone_legs.find(attached.fc_key);
+                    if (fit != fullcone_legs.end() && fit->second == attached.fc_leg) {
+                        fullcone_legs.erase(fit);
+                    }
+                }
+            }
+            if (should_close && attached.fc_leg->sub) {
+                attached.fc_leg->sub->close_from_peer();
+            }
+        };
+
         auto close_mux_session = [&](const std::shared_ptr<MuxSessionState>& sess) {
             if (!sess) return;
             if (sess->tcp_stream) sess->tcp_stream->close_from_peer();
-            for (auto& [_, attached] : sess->udp_legs) {
+            std::map<std::pair<std::string, uint16_t>, AttachedUdpLeg> moved_legs;
+            {
+                std::lock_guard<std::mutex> llock(sess->legs_mutex);
+                sess->closed = true;
+                moved_legs.swap(sess->udp_legs);
+            }
+            for (auto& [_, attached] : moved_legs) {
                 if (attached.is_fullcone && attached.fc_leg) {
-                    bool should_close = false;
-                    {
-                        std::lock_guard<std::mutex> flock(fullcone_mutex);
-                        {
-                            std::lock_guard<std::mutex> slock(attached.fc_leg->sink_mutex);
-                            auto& sinks = attached.fc_leg->sinks;
-                            sinks.erase(
-                                std::remove_if(sinks.begin(), sinks.end(),
-                                               [&](const FullConeUdpLeg::Sink& s) {
-                                                   return s.token == attached.fc_token;
-                                               }),
-                                sinks.end());
-                            should_close = sinks.empty();
-                        }
-                        if (should_close) {
-                            auto fit = fullcone_legs.find(attached.fc_key);
-                            if (fit != fullcone_legs.end() && fit->second == attached.fc_leg) {
-                                fullcone_legs.erase(fit);
-                            }
-                        }
-                    }
-                    if (should_close && attached.fc_leg->sub) {
-                        attached.fc_leg->sub->close_from_peer();
-                    }
+                    detach_fullcone_sink(attached);
                 } else if (attached.sub) {
                     attached.sub->close_from_peer();
                 }
             }
-            sess->udp_legs.clear();
         };
 
         auto spawn_udp_leg = [&](uint16_t sid,
@@ -1562,8 +1605,24 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                                  const std::string& dst_host, uint16_t dst_port)
             -> std::shared_ptr<MuxSubStream> {
             auto key = std::make_pair(ascii_lower(dst_host), dst_port);
-            auto it = sess->udp_legs.find(key);
-            if (it != sess->udp_legs.end()) return it->second.sub;
+            std::optional<AttachedUdpLeg> stale_fc;
+            {
+                std::lock_guard<std::mutex> llock(sess->legs_mutex);
+                if (sess->closed) return nullptr;
+                auto it = sess->udp_legs.find(key);
+                if (it != sess->udp_legs.end()) {
+                    if (it->second.sub && !it->second.sub->is_closed()) {
+                        return it->second.sub;
+                    }
+                    if (it->second.is_fullcone) {
+                        stale_fc = std::move(it->second);
+                    }
+                    sess->udp_legs.erase(it);
+                }
+            }
+            if (stale_fc.has_value()) {
+                detach_fullcone_sink(*stale_fc);
+            }
 
             auto make_reply_fn = [send_mux, sid, dst_host, dst_port](
                                      const uint8_t* d, size_t n) -> bool {
@@ -1583,20 +1642,35 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                 FullConeKey fc_key{email, sess->global_id, key.first, dst_port};
                 uint64_t token =
                     next_fullcone_token.fetch_add(1, std::memory_order_relaxed);
+                auto on_closed_cb = [wsess = std::weak_ptr<MuxSessionState>(sess), key,
+                                     token]() {
+                    if (auto s = wsess.lock()) {
+                        std::lock_guard<std::mutex> llock(s->legs_mutex);
+                        auto it = s->udp_legs.find(key);
+                        if (it != s->udp_legs.end() && it->second.is_fullcone &&
+                            it->second.fc_token == token) {
+                            s->udp_legs.erase(it);
+                        }
+                    }
+                };
                 std::shared_ptr<FullConeUdpLeg> fc_leg;
                 bool newly_created = false;
                 {
                     std::lock_guard<std::mutex> flock(fullcone_mutex);
                     auto fit = fullcone_legs.find(fc_key);
-                    if (fit != fullcone_legs.end()) {
+                    if (fit != fullcone_legs.end() && fit->second && fit->second->sub &&
+                        !fit->second->sub->is_closed()) {
                         fc_leg = fit->second;
                         std::lock_guard<std::mutex> slock(fc_leg->sink_mutex);
-                        fc_leg->sinks.push_back(
-                            FullConeUdpLeg::Sink{token, std::move(make_reply_fn)});
+                        fc_leg->sinks.push_back(FullConeUdpLeg::Sink{
+                            token, std::move(make_reply_fn), std::move(on_closed_cb)});
                     } else {
+                        if (fit != fullcone_legs.end()) {
+                            fullcone_legs.erase(fit);
+                        }
                         fc_leg = std::make_shared<FullConeUdpLeg>();
-                        fc_leg->sinks.push_back(
-                            FullConeUdpLeg::Sink{token, std::move(make_reply_fn)});
+                        fc_leg->sinks.push_back(FullConeUdpLeg::Sink{
+                            token, std::move(make_reply_fn), std::move(on_closed_cb)});
                         fc_leg->sub = std::make_shared<MuxSubStream>(
                             /*is_udp=*/true,
                             [fc_leg](const uint8_t* d, size_t n) -> bool {
@@ -1616,17 +1690,27 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                     Handoff flow{tag, email,
                                  Destination{dst_host, dst_port, Transport::Udp},
                                  fc_leg->sub};
-                    std::thread([self, fc_key, fc_leg, flow = std::move(flow)]() mutable {
-                        (void)self->outbound.dispatch_node(std::move(flow), self->stats);
-                        {
-                            std::lock_guard<std::mutex> flock(self->fullcone_mutex);
-                            auto fit = self->fullcone_legs.find(fc_key);
-                            if (fit != self->fullcone_legs.end() && fit->second == fc_leg) {
-                                self->fullcone_legs.erase(fit);
+                    spawn_detached_worker(
+                        [self, fc_key, fc_leg, flow = std::move(flow)]() mutable {
+                            (void)self->outbound.dispatch_node(std::move(flow), self->stats);
+                            std::vector<std::function<void()>> closed_cbs;
+                            {
+                                std::lock_guard<std::mutex> flock(self->fullcone_mutex);
+                                auto fit = self->fullcone_legs.find(fc_key);
+                                if (fit != self->fullcone_legs.end() && fit->second == fc_leg) {
+                                    self->fullcone_legs.erase(fit);
+                                }
+                                std::lock_guard<std::mutex> slock(fc_leg->sink_mutex);
+                                for (auto& s : fc_leg->sinks) {
+                                    if (s.on_leg_closed) {
+                                        closed_cbs.push_back(std::move(s.on_leg_closed));
+                                    }
+                                }
+                                fc_leg->sinks.clear();
                             }
-                        }
-                        if (fc_leg->sub) fc_leg->sub->close_locally();
-                    }).detach();
+                            if (fc_leg->sub) fc_leg->sub->close_locally();
+                            for (auto& cb : closed_cbs) cb();
+                        });
                 }
                 AttachedUdpLeg attached;
                 attached.is_fullcone = true;
@@ -1634,21 +1718,45 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                 attached.fc_leg = fc_leg;
                 attached.fc_token = token;
                 attached.sub = fc_leg->sub;
-                sess->udp_legs[key] = std::move(attached);
+                bool raced_closed = false;
+                {
+                    std::lock_guard<std::mutex> llock(sess->legs_mutex);
+                    if (sess->closed) {
+                        raced_closed = true;
+                    } else {
+                        sess->udp_legs[key] = attached;
+                    }
+                }
+                if (raced_closed) {
+                    detach_fullcone_sink(attached);
+                    return nullptr;
+                }
                 return fc_leg->sub;
             }
 
             auto sub = std::make_shared<MuxSubStream>(
                 /*is_udp=*/true, std::move(make_reply_fn));
-            AttachedUdpLeg attached;
-            attached.sub = sub;
-            sess->udp_legs[key] = std::move(attached);
+            {
+                std::lock_guard<std::mutex> llock(sess->legs_mutex);
+                if (sess->closed) return nullptr;
+                AttachedUdpLeg attached;
+                attached.sub = sub;
+                sess->udp_legs[key] = std::move(attached);
+            }
 
             Handoff flow{tag, email, Destination{dst_host, dst_port, Transport::Udp}, sub};
-            std::thread([self, flow = std::move(flow), sub]() mutable {
+            spawn_detached_worker([self, wsess = std::weak_ptr<MuxSessionState>(sess), key,
+                                   flow = std::move(flow), sub]() mutable {
                 (void)self->outbound.dispatch_node(std::move(flow), self->stats);
                 sub->close_locally();
-            }).detach();
+                if (auto s = wsess.lock()) {
+                    std::lock_guard<std::mutex> llock(s->legs_mutex);
+                    auto it = s->udp_legs.find(key);
+                    if (it != s->udp_legs.end() && it->second.sub == sub) {
+                        s->udp_legs.erase(it);
+                    }
+                }
+            });
             return sub;
         };
 
@@ -1743,13 +1851,14 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                     sess->tcp_stream = sub;
                     Handoff flow{tag, email,
                                  Destination{frame.host, frame.port, Transport::Tcp}, sub};
-                    std::thread([self, flow = std::move(flow), sub]() mutable {
+                    spawn_detached_worker([self, flow = std::move(flow), sub]() mutable {
                         (void)self->outbound.dispatch_node(std::move(flow), self->stats);
                         sub->close_locally();
-                    }).detach();
+                    });
                 } else {
                     auto leg = spawn_udp_leg(frame.id, sess, frame.host, frame.port);
-                    if ((frame.option & vl::kMuxOptionData) != 0 && !frame.payload.empty()) {
+                    if (leg && (frame.option & vl::kMuxOptionData) != 0 &&
+                        !frame.payload.empty()) {
                         (void)leg->push(frame.payload.data(), frame.payload.size());
                     }
                 }
@@ -1771,7 +1880,8 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                     uint16_t dport = frame.has_target ? frame.port : sess->default_port;
                     if (dport == 0 || dhost.empty()) continue;
                     auto leg = spawn_udp_leg(frame.id, sess, dhost, dport);
-                    if ((frame.option & vl::kMuxOptionData) != 0 && !frame.payload.empty()) {
+                    if (leg && (frame.option & vl::kMuxOptionData) != 0 &&
+                        !frame.payload.empty()) {
                         (void)leg->push(frame.payload.data(), frame.payload.size());
                     }
                 }
@@ -2096,17 +2206,27 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             return;
         }
 
-        // TCP / RAW carrier: read VLESS request header over outer TLS 1.3.
+        // TCP / RAW carrier: read VLESS request header over outer TLS 1.3 (15s deadline).
         std::vector<uint8_t> req_buf;
         std::vector<uint8_t> rec_scratch;
         vl::Request request;
         size_t consumed = 0;
+        const auto vless_hdr_deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(kVlessHeaderTimeoutMs);
         for (;;) {
             auto st = vl::try_parse_request(req_buf.data(), req_buf.size(),
                                             request, consumed);
             if (st == vl::ParseStatus::Ok) break;
             if (st == vl::ParseStatus::Invalid || req_buf.size() > 1024) return;
-            if (!engine->read_client_into(fd, rec_scratch)) return;
+            auto now = std::chrono::steady_clock::now();
+            if (now >= vless_hdr_deadline) return;
+            int rem_ms = std::max(
+                1, static_cast<int>(
+                       std::chrono::duration_cast<std::chrono::milliseconds>(
+                           vless_hdr_deadline - now)
+                           .count()));
+            if (engine->read_client_into_timeout(fd, rec_scratch, rem_ms) != 1) return;
             req_buf.insert(req_buf.end(), rec_scratch.begin(), rec_scratch.end());
         }
 

@@ -809,6 +809,140 @@ int main() {
                 ::close(fd);
             }
 
+            // 7a-bis. XUDP `udp_legs` cleanup & re-creation regression test:
+            //         When a target UDP leg finishes (e.g. idle timeout / remote close),
+            //         the entry in `sess->udp_legs` is pruned and a subsequent UDP packet
+            //         to the same (host, port) on the same XUDP session spawns a fresh leg!
+            {
+                class OneShotUdpEchoStream : public InboundStream {
+                public:
+                    explicit OneShotUdpEchoStream(int id) : id_(id) {}
+                    size_t read(uint8_t* buffer, size_t capacity) override {
+                        std::unique_lock<std::mutex> lock(m_);
+                        cv_.wait_for(lock, std::chrono::milliseconds(500),
+                                     [&] { return has_reply_ || done_; });
+                        if (!has_reply_) return 0;
+                        has_reply_ = false;
+                        done_ = true;  // Next read() returns 0 immediately to exit worker!
+                        size_t n = std::min(capacity, reply_.size());
+                        std::memcpy(buffer, reply_.data(), n);
+                        return n;
+                    }
+                    size_t write(const uint8_t* data, size_t length) override {
+                        {
+                            std::lock_guard<std::mutex> lock(m_);
+                            std::string s(reinterpret_cast<const char*>(data), length);
+                            reply_ = "LEG" + std::to_string(id_) + ":" + s;
+                            has_reply_ = true;
+                        }
+                        cv_.notify_all();
+                        return length;
+                    }
+                private:
+                    int id_;
+                    std::mutex m_;
+                    std::condition_variable cv_;
+                    std::string reply_;
+                    bool has_reply_{false};
+                    bool done_{false};
+                };
+
+                std::atomic<int> leg_spawns{0};
+                outbound.add_landing_endpoint(
+                    {"oneshot-udp", [&](const Destination&) -> std::shared_ptr<InboundStream> {
+                         int idx = ++leg_spawns;
+                         return std::make_shared<OneShotUdpEchoStream>(idx);
+                     }});
+                NodeRoute prev_route =
+                    outbound.get_node_route("vless-tcp-node").value_or(NodeRoute{});
+                NodeRoute test_route = prev_route;
+                test_route.rules.push_back(
+                    Rule{{"full:oneshot.udp.test"}, OutboundChoice::Landing, "oneshot-udp"});
+                outbound.set_node_route("vless-tcp-node", test_route);
+
+                for (bool with_gid : {false, true}) {
+                    int base = leg_spawns.load();
+                    auto [fd, eng] = dial_raw_reality();
+                    vl::Request req;
+                    req.user_id =
+                        vl::parse_uuid("b831381d-6324-4d53-ad4f-8cda48b30811").value();
+                    req.command = vl::CommandMux;
+                    req.flow = "";
+                    auto req_wire = vl::encode_request(req).value();
+
+                    vl::MuxFrame mf1;
+                    mf1.id = 9;
+                    mf1.status = vl::kMuxStatusNew;
+                    mf1.option = vl::kMuxOptionData;
+                    mf1.network = vl::kMuxNetUdp;
+                    mf1.host = "oneshot.udp.test";
+                    mf1.port = 5353;
+                    mf1.has_target = true;
+                    mf1.has_global_id = with_gid;
+                    if (with_gid) mf1.global_id = {9, 8, 7, 6, 5, 4, 3, 2};
+                    mf1.payload = {'p', 'k', 't', '1'};
+                    auto mf1_wire = vl::encode_mux_frame(mf1).value();
+
+                    std::vector<uint8_t> first = req_wire;
+                    first.insert(first.end(), mf1_wire.begin(), mf1_wire.end());
+                    assert(eng->write_server(fd, first.data(), first.size()));
+
+                    std::vector<uint8_t> rx;
+                    bool resp_stripped = false;
+                    auto pull_mux = [&]() -> vl::MuxFrame {
+                        for (;;) {
+                            if (resp_stripped) {
+                                vl::MuxFrame f;
+                                size_t used = 0;
+                                auto st = vl::try_decode_mux_frame(rx.data(), rx.size(), f, used);
+                                if (st == vl::ParseStatus::Ok) {
+                                    rx.erase(rx.begin(), rx.begin() + static_cast<ptrdiff_t>(used));
+                                    return f;
+                                }
+                                assert(st == vl::ParseStatus::NeedMore);
+                            }
+                            auto chunk = eng->read_server(fd);
+                            assert(chunk.has_value());
+                            rx.insert(rx.end(), chunk->begin(), chunk->end());
+                            if (!resp_stripped && rx.size() >= 2) {
+                                assert(rx[0] == 0x00 && rx[1] == 0x00);
+                                rx.erase(rx.begin(), rx.begin() + 2);
+                                resp_stripped = true;
+                            }
+                        }
+                    };
+
+                    auto r1 = pull_mux();
+                    std::string g1(reinterpret_cast<const char*>(r1.payload.data()),
+                                   r1.payload.size());
+                    assert(r1.id == 9 && g1 == "LEG" + std::to_string(base + 1) + ":pkt1");
+
+                    // Wait briefly so the one-shot UDP leg worker finishes and erases `udp_legs`.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+                    // Send a second packet on the SAME SessionID=9 to the SAME destination:
+                    // must cleanly spawn leg #(base + 2) instead of hitting a dead leg!
+                    vl::MuxFrame mf2;
+                    mf2.id = 9;
+                    mf2.status = vl::kMuxStatusKeep;
+                    mf2.option = vl::kMuxOptionData;
+                    mf2.network = vl::kMuxNetUdp;
+                    mf2.host = "oneshot.udp.test";
+                    mf2.port = 5353;
+                    mf2.has_target = true;
+                    mf2.payload = {'p', 'k', 't', '2'};
+                    auto mf2_wire = vl::encode_mux_frame(mf2).value();
+                    assert(eng->write_server(fd, mf2_wire.data(), mf2_wire.size()));
+
+                    auto r2 = pull_mux();
+                    std::string g2(reinterpret_cast<const char*>(r2.payload.data()),
+                                   r2.payload.size());
+                    assert(r2.id == 9 && g2 == "LEG" + std::to_string(base + 2) + ":pkt2");
+                    ::close(fd);
+                }
+                outbound.set_node_route("vless-tcp-node", prev_route);
+            }
+
             // 7b. Smuggled TCP over Vision + CommandMux MUST be rejected!
             {
                 auto [fd, eng] = dial_raw_reality();

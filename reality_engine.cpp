@@ -9,6 +9,7 @@
 #include <openssl/ssl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -36,7 +37,15 @@ constexpr uint8_t kRecordApplicationData = 23;
 
 constexpr size_t kMaxUselessRecords = 32;
 constexpr int kHandshakeTimeoutMs = 12000;
+constexpr int64_t kSteadyIdleTimeoutMs = 300'000;
+constexpr int kSteadyPollSliceMs = 5000;
 constexpr size_t kWireReadChunk = 32 * 1024;  // 32 KiB per ::recv() syscall
+
+int64_t steady_now_ms() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 struct RawRecordSpan {
     const uint8_t* data{nullptr};
@@ -668,6 +677,7 @@ struct SessionEngine::Impl {
     size_t wire_head_{0};
     bool peer_closed{false};
     size_t useless_records{0};
+    std::atomic<int64_t> last_io_ms{steady_now_ms()};
 
     Impl() {
         client_wire_.reserve(kWireReadChunk + 16648);
@@ -723,6 +733,7 @@ struct SessionEngine::Impl {
             if (st != RecvStatus::Ok) {
                 return st;
             }
+            last_io_ms.store(steady_now_ms(), std::memory_order_relaxed);
         }
     }
 
@@ -1247,7 +1258,15 @@ int SessionEngine::read_client_into_timeout(int client_fd, std::vector<uint8_t>&
 }
 
 bool SessionEngine::read_client_into(int client_fd, std::vector<uint8_t>& out) {
-    return read_client_into_timeout(client_fd, out, -1) == 1;
+    for (;;) {
+        int rc = read_client_into_timeout(client_fd, out, kSteadyPollSliceMs);
+        if (rc == 1) return true;
+        if (rc == 0) return false;
+        if (steady_now_ms() - impl_->last_io_ms.load(std::memory_order_relaxed) >=
+            kSteadyIdleTimeoutMs) {
+            return false;
+        }
+    }
 }
 
 std::optional<std::vector<uint8_t>> SessionEngine::read_client(int client_fd) {
@@ -1261,10 +1280,12 @@ bool SessionEngine::write_client(int client_fd, const uint8_t* payload, size_t l
     std::lock_guard<std::mutex> lock(impl_->write_mutex);
     impl_->write_scratch_.clear();
     if (length == 0) {
-        return impl_->app_writer->seal_append(kRecordApplicationData, nullptr, 0, 0,
-                                              impl_->write_scratch_) &&
-               fd_write_all_timeout(client_fd, impl_->write_scratch_.data(),
-                                    impl_->write_scratch_.size(), -1);
+        bool ok = impl_->app_writer->seal_append(kRecordApplicationData, nullptr, 0, 0,
+                                                 impl_->write_scratch_) &&
+                  fd_write_all_timeout(client_fd, impl_->write_scratch_.data(),
+                                       impl_->write_scratch_.size(), 60'000);
+        if (ok) impl_->last_io_ms.store(steady_now_ms(), std::memory_order_relaxed);
+        return ok;
     }
     size_t needed = length + ((length / 16384) + 1) * 22;
     if (impl_->write_scratch_.capacity() < needed) {
@@ -1280,7 +1301,8 @@ bool SessionEngine::write_client(int client_fd, const uint8_t* payload, size_t l
         offset += chunk;
     }
     bool ok = fd_write_all_timeout(client_fd, impl_->write_scratch_.data(),
-                                   impl_->write_scratch_.size(), -1);
+                                   impl_->write_scratch_.size(), 60'000);
+    if (ok) impl_->last_io_ms.store(steady_now_ms(), std::memory_order_relaxed);
     if (impl_->write_scratch_.capacity() > 262144) {
         impl_->write_scratch_.clear();
         impl_->write_scratch_.shrink_to_fit();
