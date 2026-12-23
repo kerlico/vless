@@ -13,10 +13,12 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <fcntl.h>
 #include <mutex>
 #include <poll.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace kerlico::vless::reality {
@@ -75,31 +77,15 @@ enum class RecvStatus : uint8_t {
 };
 
 RecvStatus fd_recv_append_raw(int fd, AlignedRawBuf& out, size_t& tail,
-                              size_t max_read, int timeout_ms) {
+                              size_t max_read, int timeout_ms,
+                              bool use_so_rcvtimeo = false) {
     if (out.capacity() < tail + max_read) {
         out.ensure_capacity(tail + max_read, tail);
     }
     const size_t avail_cap = out.capacity() - tail;
     const size_t want = std::max(max_read, std::min<size_t>(avail_cap, kWireReadChunk));
-    bool tried_nonblock = false;
     for (;;) {
-        if (!tried_nonblock) {
-            tried_nonblock = true;
-            ssize_t n = ::recv(fd, out.data() + tail, want, MSG_DONTWAIT);
-            if (n > 0) {
-                tail += static_cast<size_t>(n);
-                return RecvStatus::Ok;
-            }
-            if (n == 0) return RecvStatus::Closed;
-            if (errno == EINTR) {
-                tried_nonblock = false;
-                continue;
-            }
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                return RecvStatus::Closed;
-            }
-        }
-        if (timeout_ms >= 0) {
+        if (timeout_ms >= 0 && !use_so_rcvtimeo) {
             pollfd pfd{fd, POLLIN, 0};
             int r = ::poll(&pfd, 1, timeout_ms);
             if (r < 0) {
@@ -109,14 +95,17 @@ RecvStatus fd_recv_append_raw(int fd, AlignedRawBuf& out, size_t& tail,
             if (r == 0) return RecvStatus::Timeout;
         }
         ssize_t n = ::recv(fd, out.data() + tail, want, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            return RecvStatus::Closed;
+        if (n > 0) {
+            tail += static_cast<size_t>(n);
+            return RecvStatus::Ok;
         }
         if (n == 0) return RecvStatus::Closed;
-        tail += static_cast<size_t>(n);
-        return RecvStatus::Ok;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (use_so_rcvtimeo) return RecvStatus::Timeout;
+            continue;
+        }
+        return RecvStatus::Closed;
     }
 }
 
@@ -747,6 +736,8 @@ struct SessionEngine::Impl {
     size_t wire_tail_{0};
     bool peer_closed{false};
     size_t useless_records{0};
+    bool steady_rcvtimeo_armed{false};
+    bool steady_rcvtimeo_checked{false};
     std::atomic<uint64_t> io_seq{0};
     uint64_t seen_io_seq{0};
     std::atomic<int64_t> last_io_ms{steady_now_ms()};
@@ -756,12 +747,13 @@ struct SessionEngine::Impl {
     // Slices exactly ONE complete outer TLS record (5-byte header + body) in
     // place from `client_wire_` / `fd`, keeping any subsequent wire bytes
     // untouched at `[wire_head_ .. wire_tail_)`.
-    RecvStatus next_raw_record_ex(int fd, int timeout_ms, RawRecordSpan& out) {
+    RecvStatus next_raw_record_ex(int fd, int timeout_ms, RawRecordSpan& out,
+                                  bool use_so_rcvtimeo = false) {
         if (wire_head_ >= wire_tail_) {
             wire_head_ = 0;
             wire_tail_ = 0;
         }
-        const bool has_deadline = (timeout_ms >= 0);
+        const bool has_deadline = (timeout_ms >= 0 && !use_so_rcvtimeo);
         auto deadline = std::chrono::steady_clock::time_point{};
         bool deadline_inited = false;
         for (;;) {
@@ -791,7 +783,7 @@ struct SessionEngine::Impl {
                     wire_tail_ = avail;
                 }
             }
-            int slice_ms = -1;
+            int slice_ms = timeout_ms;
             if (has_deadline) {
                 auto now = std::chrono::steady_clock::now();
                 if (!deadline_inited) {
@@ -807,8 +799,9 @@ struct SessionEngine::Impl {
                                    .count()));
                 }
             }
-            RecvStatus st =
-                fd_recv_append_raw(fd, client_wire_, wire_tail_, kWireReadChunk, slice_ms);
+            RecvStatus st = fd_recv_append_raw(fd, client_wire_, wire_tail_,
+                                               kWireReadChunk, slice_ms,
+                                               use_so_rcvtimeo);
             if (st != RecvStatus::Ok) {
                 return st;
             }
@@ -1410,23 +1403,85 @@ int SessionEngine::read_client_span_timeout(int client_fd, const uint8_t*& out_p
 
 bool SessionEngine::read_client_span(int client_fd, const uint8_t*& out_ptr,
                                      size_t& out_len) {
-    for (;;) {
-        int rc = read_client_span_timeout(client_fd, out_ptr, out_len, kSteadyPollSliceMs);
-        if (rc == 1) {
-            return true;
+    if (!impl_->app_reader || impl_->peer_closed) return false;
+    if (!impl_->steady_rcvtimeo_checked) {
+        impl_->steady_rcvtimeo_checked = true;
+        int fl = ::fcntl(client_fd, F_GETFL, 0);
+        if (fl >= 0 && (fl & O_NONBLOCK) == 0) {
+            struct timeval tv{};
+            tv.tv_sec = kSteadyPollSliceMs / 1000;
+            tv.tv_usec = (kSteadyPollSliceMs % 1000) * 1000;
+            if (::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0) {
+                impl_->steady_rcvtimeo_armed = true;
+            }
         }
-        if (rc == 0) return false;
-        const int64_t now = steady_now_ms();
-        const uint64_t cur_seq = impl_->io_seq.load(std::memory_order_relaxed);
-        if (cur_seq != impl_->seen_io_seq) {
-            impl_->seen_io_seq = cur_seq;
-            impl_->last_io_ms.store(now, std::memory_order_relaxed);
+    }
+    if (!impl_->steady_rcvtimeo_armed) {
+        for (;;) {
+            int rc = read_client_span_timeout(client_fd, out_ptr, out_len, kSteadyPollSliceMs);
+            if (rc == 1) return true;
+            if (rc == 0) return false;
+            const int64_t now = steady_now_ms();
+            const uint64_t cur_seq = impl_->io_seq.load(std::memory_order_relaxed);
+            if (cur_seq != impl_->seen_io_seq) {
+                impl_->seen_io_seq = cur_seq;
+                impl_->last_io_ms.store(now, std::memory_order_relaxed);
+                continue;
+            }
+            if (now - impl_->last_io_ms.load(std::memory_order_relaxed) >=
+                kSteadyIdleTimeoutMs) {
+                return false;
+            }
+        }
+    }
+
+    // Ultra-fast 1-syscall steady-state path: SO_RCVTIMEO=5s, ZERO ::poll()!
+    for (;;) {
+        RawRecordSpan raw_rec;
+        RecvStatus rst = impl_->next_raw_record_ex(client_fd, kSteadyPollSliceMs, raw_rec,
+                                                   /*use_so_rcvtimeo=*/true);
+        if (rst == RecvStatus::Timeout) {
+            const int64_t now = steady_now_ms();
+            const uint64_t cur_seq = impl_->io_seq.load(std::memory_order_relaxed);
+            if (cur_seq != impl_->seen_io_seq) {
+                impl_->seen_io_seq = cur_seq;
+                impl_->last_io_ms.store(now, std::memory_order_relaxed);
+                continue;
+            }
+            if (now - impl_->last_io_ms.load(std::memory_order_relaxed) >=
+                kSteadyIdleTimeoutMs) {
+                return false;
+            }
             continue;
         }
-        if (now - impl_->last_io_ms.load(std::memory_order_relaxed) >=
-            kSteadyIdleTimeoutMs) {
+        if (rst != RecvStatus::Ok || raw_rec.data[0] != kRecordApplicationData) return false;
+
+        uint8_t content_type = 0;
+        size_t plain_len = 0;
+        if (!impl_->app_reader->open_inplace(raw_rec.data, raw_rec.length,
+                                             content_type, plain_len)) {
             return false;
         }
+        const uint8_t* plain = raw_rec.data + 5;
+        if (content_type == kRecordApplicationData) [[likely]] {
+            if (plain_len == 0) {
+                if (++impl_->useless_records > kMaxUselessRecords) return false;
+                continue;
+            }
+            impl_->useless_records = 0;
+            out_ptr = plain;
+            out_len = plain_len;
+            return true;
+        }
+        if (content_type == kRecordAlert) {
+            impl_->peer_closed = true;
+            return false;
+        }
+        if (content_type == kRecordHandshake && plain_len > 0 &&
+            plain[0] == kHsNewSessionTicket) {
+            continue;
+        }
+        return false;
     }
 }
 

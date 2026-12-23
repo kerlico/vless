@@ -574,6 +574,7 @@ public:
         sess->closed = true;
         const size_t idx = sess->shard_session_idx;
         if (idx < sessions_.size() && sessions_[idx].get() == sess) {
+            dead_sessions_.push_back(std::move(sessions_[idx]));
             if (idx + 1 < sessions_.size()) {
                 sessions_[idx] = std::move(sessions_.back());
                 sessions_[idx]->shard_session_idx = idx;
@@ -715,11 +716,15 @@ private:
     }
 
     void flush_tick() noexcept {
-        if (tick_flushes_.empty()) return;
-        for (size_t i = 0; i < tick_flushes_.size(); ++i) {
-            tick_flushes_[i].fn(tick_flushes_[i].ctx, *this);
+        if (!tick_flushes_.empty()) {
+            for (size_t i = 0; i < tick_flushes_.size(); ++i) {
+                tick_flushes_[i].fn(tick_flushes_[i].ctx, *this);
+            }
+            tick_flushes_.clear();
         }
-        tick_flushes_.clear();
+        if (!dead_sessions_.empty()) {
+            dead_sessions_.clear();
+        }
     }
 
     void sweep_timers(int64_t now_ms) noexcept {
@@ -890,6 +895,7 @@ private:
 
     FlatHashMap<int, FdSlot> fd_map_;
     std::vector<std::shared_ptr<ReactorSession>> sessions_;
+    std::vector<std::shared_ptr<ReactorSession>> dead_sessions_;
     SmallVec<TickFlush, 16> tick_flushes_;
     AlignedRawBuf scratch_;
     AlignedRawBuf tls_tx_;

@@ -331,10 +331,8 @@ public:
 private:
     static void on_fd_trampoline(void* ctx, int fd, uint32_t events,
                                  int64_t now_ms, vl::VlessRelayShard& shard) noexcept {
-        auto* self = static_cast<VlessTcpReactorSession*>(ctx);
-        // Pin shared_ptr for duration of callback in case teardown() detaches us.
-        auto keep = self->shared_from_this();
-        self->on_fd_event(fd, events, now_ms, shard);
+        // Safe without shared_ptr RMW: detach_session() defers destruction until flush_tick().
+        static_cast<VlessTcpReactorSession*>(ctx)->on_fd_event(fd, events, now_ms, shard);
     }
 
     void add_uplink(size_t n) noexcept {
@@ -585,7 +583,7 @@ private:
                     drain_pipe_discard(p_rd, rem, shard.scratch_buf());
                     return -2;
                 }
-                return 1;
+                return (pulled == 262144) ? 1 : 0;
             }
         }
 #endif
@@ -601,7 +599,7 @@ private:
         if (is_downlink) add_downlink(got);
         else add_uplink(got);
         if (!send_or_buffer(dst_fd, dst_ring, buf, got)) return -2;
-        return dst_ring.empty() ? 1 : 0;
+        return (dst_ring.empty() && got == vl::VlessRelayShard::kScratchSize) ? 1 : 0;
     }
 
 #ifdef __linux__
@@ -716,7 +714,10 @@ private:
                     teardown(shard);
                     return;
                 }
-                if (!client_tx_pending_.empty()) break;
+                if (!client_tx_pending_.empty() ||
+                    got < vl::VlessRelayShard::kTlsBatchSlots * 16384) {
+                    break;
+                }
                 continue;
             }
 
@@ -825,6 +826,7 @@ private:
                 wbuf.ensure_capacity(128 * 1024, tail);
             }
 
+            bool recv_filled_buf = false;
             if (!only_buffered) {
                 if (head >= tail) {
                     head = 0;
@@ -849,6 +851,7 @@ private:
                         if (head >= tail) break;
                     } else {
                         tail += static_cast<size_t>(r);
+                        recv_filled_buf = (static_cast<size_t>(r) == room);
                         last_activity_ms_ = now_ms;
                     }
                 }
@@ -865,9 +868,10 @@ private:
                 for (;;) {
                     const size_t avail = tail - head;
                     if (avail < 5) {
-                        // Tail-coalesce on partial record without memmove if tail room >= 16648.
-                        if (!only_buffered && !tried_tail_coalesce && !client_eof_ &&
-                            avail > 0 && iov_cnt < 16 && (wbuf.capacity() - tail) >= 16648) {
+                        // Tail-coalesce ONLY when the prior recv filled our buffer.
+                        if (!only_buffered && recv_filled_buf && !tried_tail_coalesce &&
+                            !client_eof_ && avail > 0 && iov_cnt < 16 &&
+                            (wbuf.capacity() - tail) >= 16648) {
                             tried_tail_coalesce = true;
                             ssize_t r = ::recv(client_fd_, wbuf.data() + tail,
                                                wbuf.capacity() - tail, MSG_DONTWAIT);
@@ -890,8 +894,9 @@ private:
                         return;
                     }
                     if (avail < 5 + rlen) {
-                        if (!only_buffered && !tried_tail_coalesce && !client_eof_ &&
-                            iov_cnt < 16 && (wbuf.capacity() - tail) >= (5 + rlen - avail)) {
+                        if (!only_buffered && recv_filled_buf && !tried_tail_coalesce &&
+                            !client_eof_ && iov_cnt < 16 &&
+                            (wbuf.capacity() - tail) >= (5 + rlen - avail)) {
                             tried_tail_coalesce = true;
                             ssize_t r = ::recv(client_fd_, wbuf.data() + tail,
                                                wbuf.capacity() - tail, MSG_DONTWAIT);
@@ -960,7 +965,7 @@ private:
                     head = 0;
                     tail = 0;
                 }
-                if (only_buffered || !target_tx_pending_.empty()) break;
+                if (only_buffered || !recv_filled_buf || !target_tx_pending_.empty()) break;
                 continue;
             }
 
