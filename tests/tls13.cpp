@@ -98,6 +98,47 @@ int main() {
         auto dec = sr.open(padded->data(), padded->size(), ct);
         assert(dec.has_value() && ct == 22 && dec->size() == 2 &&
                (*dec)[0] == 'h' && (*dec)[1] == 's');
+
+        // Zero-copy seal_inplace + open_inplace roundtrip (16384B max record).
+        std::vector<uint8_t> rec_buf(5 + 16384 + 1 + 16);
+        for (size_t i = 0; i < 16384; ++i) {
+            rec_buf[5 + i] = static_cast<uint8_t>((i * 31 + 13) & 0xFF);
+        }
+        std::vector<uint8_t> expected_plain(rec_buf.begin() + 5, rec_buf.begin() + 5 + 16384);
+        size_t sealed_len = sw.seal_inplace(rec_buf.data(), 23, 16384);
+        assert(sealed_len == 5 + 16384 + 1 + 16);
+        uint8_t in_ct = 0;
+        size_t plain_len = 0;
+        assert(sr.open_inplace(rec_buf.data(), sealed_len, in_ct, plain_len));
+        assert(in_ct == 23 && plain_len == 16384);
+        assert(std::memcmp(rec_buf.data() + 5, expected_plain.data(), 16384) == 0);
+
+        // Zero-copy seal_into + tamper rejection in open_inplace.
+        std::vector<uint8_t> dst_buf(5 + 128 + 1 + 16);
+        size_t n2 = sw.seal_into(dst_buf.data(), 23, expected_plain.data(), 128);
+        assert(n2 == 5 + 128 + 1 + 16);
+        auto tampered = dst_buf;
+        tampered[n2 - 1] ^= 0x80;
+        assert(!sr.open_inplace(tampered.data(), n2, in_ct, plain_len));
+        assert(sr.open_inplace(dst_buf.data(), n2, in_ct, plain_len));
+        assert(in_ct == 23 && plain_len == 128 &&
+               std::memcmp(dst_buf.data() + 5, expected_plain.data(), 128) == 0);
+
+        // Zero-copy seal_two_into (H2 9B header + 16375B payload = 16384B exact TLS record).
+        const uint8_t h2_hdr[9] = {0x00, 0x3f, 0xf7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+        std::vector<uint8_t> two_buf(5 + 16384 + 1 + 16);
+        size_t n3 = sw.seal_two_into(two_buf.data(), 23, h2_hdr, 9, expected_plain.data(), 16375);
+        assert(n3 == 5 + 16384 + 1 + 16);
+        assert(sr.open_inplace(two_buf.data(), n3, in_ct, plain_len));
+        assert(in_ct == 23 && plain_len == 16384);
+        assert(std::memcmp(two_buf.data() + 5, h2_hdr, 9) == 0);
+        assert(std::memcmp(two_buf.data() + 5 + 9, expected_plain.data(), 16375) == 0);
+
+        // Key material export matches suite + sequence advancement.
+        auto kw = sw.export_write_material();
+        auto kr = sr.export_read_material();
+        assert(kw.key_len > 0 && kw.suite == suite && kw.seq == 4);
+        assert(kr.key_len > 0 && kr.suite == suite && kr.seq == 4);
     }
 
     std::printf("tls13 key schedule tests ok\n");

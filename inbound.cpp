@@ -3860,12 +3860,15 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                             token, std::move(make_reply_fn), std::move(on_closed_cb)});
                         fc_leg->sub = std::make_shared<MuxSubStream>(
                             /*is_udp=*/true,
-                            [fc_leg](const uint8_t* d, size_t n) -> bool {
+                            [wfc = std::weak_ptr<FullConeUdpLeg>(fc_leg)](
+                                const uint8_t* d, size_t n) -> bool {
+                                auto leg = wfc.lock();
+                                if (!leg) return false;
                                 std::function<bool(const uint8_t*, size_t)> active_send;
                                 {
-                                    std::lock_guard<std::mutex> slock(fc_leg->sink_mutex);
-                                    if (fc_leg->sinks.empty()) return false;
-                                    active_send = fc_leg->sinks.back().send;
+                                    std::lock_guard<std::mutex> slock(leg->sink_mutex);
+                                    if (leg->sinks.empty()) return false;
+                                    active_send = leg->sinks.back().send;
                                 }
                                 return active_send && active_send(d, n);
                             });

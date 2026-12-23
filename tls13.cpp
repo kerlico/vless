@@ -420,7 +420,6 @@ bool RecordCipher::open_inplace(uint8_t* __restrict record, size_t length,
 
     uint8_t nonce[12];
     make_nonce(read_sequence_, nonce);
-    read_sequence_ += 1;
 
     const size_t inner_len = sealed_len - 16;
     uint8_t* ct_ptr = record + 5;
@@ -428,6 +427,7 @@ bool RecordCipher::open_inplace(uint8_t* __restrict record, size_t length,
                                  ct_ptr + inner_len, 16, record, 5) != 1) {
         return false;
     }
+    read_sequence_ += 1;
 
     size_t pos = inner_len;
     // Fast path: 99.99% of TLS 1.3 app records carry 0 trailing zero padding.
@@ -486,7 +486,6 @@ bool RecordCipher::open_into(const uint8_t* record, size_t length,
 
     uint8_t nonce[12];
     make_nonce(read_sequence_, nonce);
-    read_sequence_ += 1;
 
     const size_t inner_len = sealed_len - 16;
     out.resize(inner_len);
@@ -496,6 +495,7 @@ bool RecordCipher::open_into(const uint8_t* record, size_t length,
         out.clear();
         return false;
     }
+    read_sequence_ += 1;
     size_t pos = inner_len;
     if (out[pos - 1] != 0) [[likely]] {
         content_type = out[pos - 1];

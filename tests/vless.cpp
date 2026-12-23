@@ -212,6 +212,63 @@ int main() {
     assert(frame_count == 3);
     assert(reassembled == big_tcp);
 
+    // Zero-copy try_decode_mux_frame_view + preencode_mux_*_header parity.
+    {
+        MuxFrameView v;
+        size_t vu = 0;
+        assert(try_decode_mux_frame_view(gid_wire->data(), gid_wire->size() - 1, v, vu) ==
+               ParseStatus::NeedMore);
+        assert(try_decode_mux_frame_view(gid_wire->data(), gid_wire->size(), v, vu) ==
+               ParseStatus::Ok);
+        assert(vu == gid_wire->size() && v.id == 0 && v.status == kMuxStatusNew &&
+               v.network == kMuxNetUdp && v.has_target && v.port == 59181 &&
+               v.addr_type == kAddrTypeIpv4 && v.addr_len == 4 &&
+               v.has_global_id && v.global_id == xudp_gid.global_id &&
+               v.payload_len == 4 && std::memcmp(v.payload_ptr, "xudp", 4) == 0);
+        std::string fmt_host;
+        assert(format_mux_addr(v.addr_type, v.addr_ptr, v.addr_len, fmt_host));
+        assert(fmt_host == "100.96.0.13");
+
+        // Preencoded UDP reply header + 2B len + payload matches encode_mux_frame byte-for-byte.
+        uint8_t pre_hdr[280];
+        size_t pre_len = preencode_mux_udp_reply_header(
+            42, 5353, "example.com", pre_hdr, sizeof(pre_hdr));
+        assert(pre_len > 0);
+        std::vector<uint8_t> fast_wire(pre_hdr, pre_hdr + pre_len);
+        const char* body = "dns-reply";
+        const size_t body_len = std::strlen(body);
+        fast_wire.push_back(static_cast<uint8_t>(body_len >> 8));
+        fast_wire.push_back(static_cast<uint8_t>(body_len & 0xFF));
+        fast_wire.insert(fast_wire.end(), body, body + body_len);
+
+        MuxFrame expected_reply;
+        expected_reply.id = 42;
+        expected_reply.status = kMuxStatusKeep;
+        expected_reply.option = kMuxOptionData;
+        expected_reply.network = kMuxNetUdp;
+        expected_reply.has_target = true;
+        expected_reply.port = 5353;
+        expected_reply.host = "example.com";
+        expected_reply.payload.assign(body, body + body_len);
+        auto ref_wire = encode_mux_frame(expected_reply);
+        assert(ref_wire.has_value() && fast_wire == *ref_wire);
+
+        // Preencoded TCP keep header + 2B len + payload matches encode_mux_frame byte-for-byte.
+        uint8_t tcp_hdr[6];
+        preencode_mux_tcp_keep_header(7, tcp_hdr);
+        std::vector<uint8_t> tcp_fast(tcp_hdr, tcp_hdr + 6);
+        tcp_fast.push_back(0x00);
+        tcp_fast.push_back(0x03);
+        tcp_fast.push_back('a'); tcp_fast.push_back('b'); tcp_fast.push_back('c');
+        MuxFrame tcp_ref;
+        tcp_ref.id = 7;
+        tcp_ref.status = kMuxStatusKeep;
+        tcp_ref.option = kMuxOptionData;
+        tcp_ref.payload = {'a', 'b', 'c'};
+        auto tcp_ref_wire = encode_mux_frame(tcp_ref);
+        assert(tcp_ref_wire.has_value() && tcp_fast == *tcp_ref_wire);
+    }
+
     std::printf("vless encoding tests ok\n");
     return 0;
 }
