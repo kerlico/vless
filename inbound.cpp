@@ -1,8 +1,10 @@
 #include "inbound.hpp"
+#include "../../core/fast_containers.hpp"
 #include "../../core/socket_tune.hpp"
 
 #include "reality.hpp"
 #include "reality_engine.hpp"
+#include "relay_reactor.hpp"
 #include "vision.hpp"
 #include "xhttp_h2.hpp"
 
@@ -245,21 +247,903 @@ struct ContiguousByteBuffer {
     }
 };
 
+// ===================================== Threadless TCP/Vision Reactor Pair ==
+
+class VlessTcpReactorSession final : public vl::ReactorSession {
+public:
+    static constexpr size_t kMaxPendingBytes = 256 * 1024;
+    static constexpr size_t kMaxUselessRecords = 32;
+    static constexpr uint8_t kRecordAlert = 21;
+    static constexpr uint8_t kRecordHandshake = 22;
+    static constexpr uint8_t kRecordApplicationData = 23;
+    static constexpr uint8_t kHsNewSessionTicket = 0x04;
+
+    VlessTcpReactorSession(int client_fd, int target_fd,
+                           std::shared_ptr<reality::SessionEngine> engine,
+                           std::unique_ptr<vision::VisionCodec> vision,
+                           bool use_vision, bool outer_read_direct,
+                           bool outer_write_direct, bool response_pending,
+                           TrafficCounters counters, int idle_timeout_sec,
+                           void* owner, std::function<void(int)> on_client_close)
+        : client_fd_(client_fd),
+          target_fd_(target_fd),
+          engine_(std::move(engine)),
+          vision_(std::move(vision)),
+          use_vision_(use_vision),
+          outer_read_direct_(outer_read_direct),
+          outer_write_direct_(outer_write_direct),
+          response_pending_(response_pending),
+          counters_(std::move(counters)),
+          idle_timeout_ms_(std::max<int64_t>(1000, int64_t(idle_timeout_sec) * 1000)),
+          on_client_close_(std::move(on_client_close)) {
+        owner_tag = owner;
+    }
+
+    ~VlessTcpReactorSession() override {
+        close_fds_only();
+    }
+
+    void seed_target_tx(const uint8_t* data, size_t len) {
+        if (data != nullptr && len > 0) {
+            target_tx_pending_.append(data, len);
+            pending_initial_uplink_ += len;
+        }
+    }
+
+    void on_attach(vl::VlessRelayShard& shard, int64_t now_ms) noexcept override {
+        last_activity_ms_ = now_ms;
+        vl::set_nonblocking_fd(client_fd_);
+        vl::set_nonblocking_fd(target_fd_);
+        shard.add_fd(client_fd_, vl::kEvRead, this, &on_fd_trampoline);
+        shard.add_fd(target_fd_, vl::kEvRead, this, &on_fd_trampoline);
+
+        if (pending_initial_uplink_ > 0) {
+            add_uplink(pending_initial_uplink_);
+            pending_initial_uplink_ = 0;
+        }
+        if (!target_tx_pending_.empty()) {
+            if (!flush_ring(target_fd_, target_tx_pending_)) {
+                teardown(shard);
+                return;
+            }
+        }
+        // Pump any bytes already buffered in `engine_->client_wire_buf()`
+        // (e.g. inner TLS ClientHello coalesced with VLESS request header).
+        if (!closed && !outer_read_direct_ && engine_ &&
+            engine_->client_wire_head() < engine_->client_wire_tail() &&
+            target_tx_pending_.size() < kMaxPendingBytes) {
+            pump_uplink(shard, now_ms, /*only_buffered=*/true);
+        }
+        if (!closed) update_masks(shard);
+    }
+
+    void on_timer(vl::VlessRelayShard& shard, int64_t now_ms) noexcept override {
+        if (closed) return;
+        if (now_ms - last_activity_ms_ >= idle_timeout_ms_) {
+            teardown(shard);
+        }
+    }
+
+    void force_close(vl::VlessRelayShard& shard) noexcept override {
+        teardown(shard);
+    }
+
+private:
+    static void on_fd_trampoline(void* ctx, int fd, uint32_t events,
+                                 int64_t now_ms, vl::VlessRelayShard& shard) noexcept {
+        auto* self = static_cast<VlessTcpReactorSession*>(ctx);
+        // Pin shared_ptr for duration of callback in case teardown() detaches us.
+        auto keep = self->shared_from_this();
+        self->on_fd_event(fd, events, now_ms, shard);
+    }
+
+    void add_uplink(size_t n) noexcept {
+        if (n == 0) return;
+        if (counters_.uplink[0]) counters_.uplink[0]->fetch_add(n, std::memory_order_relaxed);
+        if (counters_.uplink[1]) counters_.uplink[1]->fetch_add(n, std::memory_order_relaxed);
+        if (counters_.uplink[2]) counters_.uplink[2]->fetch_add(n, std::memory_order_relaxed);
+    }
+
+    void add_downlink(size_t n) noexcept {
+        if (n == 0) return;
+        if (counters_.downlink[0]) counters_.downlink[0]->fetch_add(n, std::memory_order_relaxed);
+        if (counters_.downlink[1]) counters_.downlink[1]->fetch_add(n, std::memory_order_relaxed);
+        if (counters_.downlink[2]) counters_.downlink[2]->fetch_add(n, std::memory_order_relaxed);
+    }
+
+    // Drains `ring` into non-blocking `fd` via 2-span ::writev. Returns false on hard error.
+    static bool flush_ring(int fd, ContiguousByteRing& ring) noexcept {
+        while (!ring.empty()) {
+            struct iovec iov[2];
+            int niov = ring.readable_iov(iov);
+            if (niov == 0) break;
+            ssize_t w = ::writev(fd, iov, niov);
+            if (w > 0) {
+                ring.consume(static_cast<size_t>(w));
+                continue;
+            }
+            if (w == 0) return false;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+            return false;
+        }
+        return true;
+    }
+
+    // Sends `data[0..len)` directly to `fd`, spilling any partial/EAGAIN tail into `ring`.
+    static bool send_or_buffer(int fd, ContiguousByteRing& ring,
+                               const uint8_t* data, size_t len) noexcept {
+        if (len == 0) return true;
+        if (!ring.empty()) {
+            ring.append(data, len);
+            return flush_ring(fd, ring);
+        }
+        size_t off = 0;
+        const int fl = vl::vless_send_flags();
+        while (off < len) {
+            ssize_t w = ::send(fd, data + off, len - off, fl);
+            if (w > 0) {
+                off += static_cast<size_t>(w);
+                continue;
+            }
+            if (w == 0) return false;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                ring.append(data + off, len - off);
+                return true;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    // Writes scatter iov[0..cnt) to `fd`, spilling unwritten remainder into `ring`.
+    static bool writev_or_buffer(int fd, ContiguousByteRing& ring,
+                                 struct iovec* iov, int cnt) noexcept {
+        if (cnt <= 0) return true;
+        if (!ring.empty()) {
+            for (int i = 0; i < cnt; ++i) {
+                ring.append(static_cast<const uint8_t*>(iov[i].iov_base), iov[i].iov_len);
+            }
+            return flush_ring(fd, ring);
+        }
+        int idx = 0;
+        while (idx < cnt) {
+            ssize_t w = ::writev(fd, iov + idx, cnt - idx);
+            if (w > 0) {
+                size_t rem = static_cast<size_t>(w);
+                while (idx < cnt && rem > 0) {
+                    if (rem >= iov[idx].iov_len) {
+                        rem -= iov[idx].iov_len;
+                        ++idx;
+                    } else {
+                        iov[idx].iov_base =
+                            static_cast<uint8_t*>(iov[idx].iov_base) + rem;
+                        iov[idx].iov_len -= rem;
+                        rem = 0;
+                    }
+                }
+                continue;
+            }
+            if (w == 0) return false;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                for (int i = idx; i < cnt; ++i) {
+                    ring.append(static_cast<const uint8_t*>(iov[i].iov_base), iov[i].iov_len);
+                }
+                return true;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    bool seal_prefix_to_client(const uint8_t* prefix, size_t prefix_len,
+                               const uint8_t* payload, size_t length) noexcept {
+        auto* writer = engine_->app_writer();
+        if (!writer) return false;
+        auto& scratch = engine_->write_scratch();
+        const size_t total_plain = prefix_len + length;
+        const size_t num_recs = std::max<size_t>(1, (total_plain + 16383) / 16384);
+        const size_t needed = total_plain + num_recs * vl::tls13::RecordCipher::kRecordOverhead;
+        scratch.ensure_capacity(needed);
+
+        uint8_t* dst = scratch.data();
+        size_t written = 0;
+        size_t p1_off = 0;
+        size_t p2_off = 0;
+        if (total_plain == 0) {
+            written = writer->seal_into(dst, kRecordApplicationData, nullptr, 0, 0);
+            if (written == 0) return false;
+        } else {
+            while (p1_off < prefix_len || p2_off < length) {
+                const size_t take1 = std::min<size_t>(16384, prefix_len - p1_off);
+                const size_t take2 = std::min<size_t>(16384 - take1, length - p2_off);
+                size_t n = 0;
+                if (take1 > 0 && take2 > 0) {
+                    n = writer->seal_two_into(dst + written, kRecordApplicationData,
+                                              prefix + p1_off, take1,
+                                              payload + p2_off, take2);
+                } else if (take1 > 0) {
+                    n = writer->seal_into(dst + written, kRecordApplicationData,
+                                          prefix + p1_off, take1, 0);
+                } else {
+                    n = writer->seal_into(dst + written, kRecordApplicationData,
+                                          payload + p2_off, take2, 0);
+                }
+                if (n == 0) return false;
+                written += n;
+                p1_off += take1;
+                p2_off += take2;
+            }
+        }
+        return send_or_buffer(client_fd_, client_tx_pending_, dst, written);
+    }
+
+    void on_fd_event(int fd, uint32_t events, int64_t now_ms,
+                     vl::VlessRelayShard& shard) noexcept {
+        if (closed) return;
+
+        if (fd == client_fd_) {
+            if (events & vl::kEvWrite) {
+                if (!flush_ring(client_fd_, client_tx_pending_)) {
+                    teardown(shard);
+                    return;
+                }
+                last_activity_ms_ = now_ms;
+                // Space freed on client_fd -> pull more from target_fd if pending.
+                if (client_tx_pending_.empty() && !target_eof_) {
+                    pump_downlink(shard, now_ms);
+                    if (closed) return;
+                }
+                if (target_eof_ && client_tx_pending_.empty() && !client_shut_wr_) {
+                    client_shut_wr_ = true;
+                    ::shutdown(client_fd_, SHUT_WR);
+                }
+            }
+            if ((events & (vl::kEvRead | vl::kEvErr)) && !client_eof_) {
+                pump_uplink(shard, now_ms, /*only_buffered=*/false);
+                if (closed) return;
+            }
+        } else if (fd == target_fd_) {
+            if (events & vl::kEvWrite) {
+                if (!flush_ring(target_fd_, target_tx_pending_)) {
+                    teardown(shard);
+                    return;
+                }
+                last_activity_ms_ = now_ms;
+                if (target_tx_pending_.empty() && !client_eof_) {
+                    pump_uplink(shard, now_ms, /*only_buffered=*/false);
+                    if (closed) return;
+                }
+                if (client_eof_ && target_tx_pending_.empty() && !target_shut_wr_) {
+                    target_shut_wr_ = true;
+                    ::shutdown(target_fd_, SHUT_WR);
+                }
+            }
+            if ((events & (vl::kEvRead | vl::kEvErr)) && !target_eof_) {
+                pump_downlink(shard, now_ms);
+                if (closed) return;
+            }
+        }
+
+        if (!closed) {
+            if (client_eof_ && target_eof_ &&
+                client_tx_pending_.empty() && target_tx_pending_.empty()) {
+                teardown(shard);
+                return;
+            }
+            update_masks(shard);
+        }
+    }
+
+    // Zero-copy direct splice/copy helper (used when Vision entered kCommandDirect).
+    // Returns 1 if progressed, 0 if EAGAIN/paused, -1 on EOF, -2 on hard error.
+    int pump_direct_one_round(int src_fd, int dst_fd, ContiguousByteRing& dst_ring,
+                              vl::VlessRelayShard& shard, bool is_downlink) noexcept {
+#ifdef __linux__
+        if (!splice_disabled_ && dst_ring.empty() && shard.splice_pipe_read() >= 0) {
+            const int p_rd = shard.splice_pipe_read();
+            const int p_wr = shard.splice_pipe_write();
+            ssize_t r = ::splice(src_fd, nullptr, p_wr, nullptr, 262144,
+                                 SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+            if (r == 0) return -1;
+            if (r < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+                if (errno == EINTR) return 1;
+                if (errno == EINVAL || errno == ENOSYS) {
+                    splice_disabled_ = true;
+                } else {
+                    return -2;
+                }
+            } else {
+                const size_t pulled = static_cast<size_t>(r);
+                if (is_downlink) add_downlink(pulled);
+                else add_uplink(pulled);
+                size_t rem = pulled;
+                while (rem > 0) {
+                    ssize_t w = ::splice(p_rd, nullptr, dst_fd, nullptr, rem,
+                                         SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+                    if (w > 0) {
+                        rem -= static_cast<size_t>(w);
+                        continue;
+                    }
+                    if (w == 0) {
+                        // Drain shared pipe cleanly before aborting!
+                        drain_pipe_discard(p_rd, rem, shard.scratch_buf());
+                        return -2;
+                    }
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        // Keep the shared shard pipe 100% empty by draining `rem`
+                        // into this session's lazy ContiguousByteRing!
+                        if (!drain_pipe_to_ring(p_rd, rem, dst_ring, shard.scratch_buf())) {
+                            return -2;
+                        }
+                        return 0;
+                    }
+                    drain_pipe_discard(p_rd, rem, shard.scratch_buf());
+                    return -2;
+                }
+                return 1;
+            }
+        }
+#endif
+        uint8_t* buf = shard.scratch_buf();
+        ssize_t n = ::recv(src_fd, buf, vl::VlessRelayShard::kScratchSize, MSG_DONTWAIT);
+        if (n == 0) return -1;
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            if (errno == EINTR) return 1;
+            return -2;
+        }
+        const size_t got = static_cast<size_t>(n);
+        if (is_downlink) add_downlink(got);
+        else add_uplink(got);
+        if (!send_or_buffer(dst_fd, dst_ring, buf, got)) return -2;
+        return dst_ring.empty() ? 1 : 0;
+    }
+
+#ifdef __linux__
+    static void drain_pipe_discard(int p_rd, size_t rem, uint8_t* tmp) noexcept {
+        while (rem > 0) {
+            ssize_t n = ::read(p_rd, tmp, std::min(rem, vl::VlessRelayShard::kScratchSize));
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            rem -= static_cast<size_t>(n);
+        }
+    }
+
+    static bool drain_pipe_to_ring(int p_rd, size_t rem, ContiguousByteRing& ring,
+                                   uint8_t* tmp) noexcept {
+        while (rem > 0) {
+            ssize_t n = ::read(p_rd, tmp, std::min(rem, vl::VlessRelayShard::kScratchSize));
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                return false;
+            }
+            ring.append(tmp, static_cast<size_t>(n));
+            rem -= static_cast<size_t>(n);
+        }
+        return true;
+    }
+#endif
+
+    void pump_downlink(vl::VlessRelayShard& shard, int64_t now_ms) noexcept {
+        for (int round = 0; round < 4 && !closed && !target_eof_; ++round) {
+            if (client_tx_pending_.size() >= kMaxPendingBytes) break;
+
+            // Fast Path A: Vision kCommandDirect raw zero-copy splice/relay.
+            if (outer_write_direct_) {
+                if (!client_tx_pending_.empty()) {
+                    if (!flush_ring(client_fd_, client_tx_pending_)) {
+                        teardown(shard);
+                        return;
+                    }
+                    if (!client_tx_pending_.empty()) break;
+                }
+                int rc = pump_direct_one_round(target_fd_, client_fd_, client_tx_pending_,
+                                               shard, /*is_downlink=*/true);
+                if (rc == 1) {
+                    last_activity_ms_ = now_ms;
+                    continue;
+                }
+                if (rc == 0) {
+                    last_activity_ms_ = now_ms;
+                    break;
+                }
+                if (rc == -1) {
+                    target_eof_ = true;
+                    break;
+                }
+                teardown(shard);
+                return;
+            }
+
+            // Fast Path B: Steady-state outer TLS 1.3 (kCommandEnd or flow == "").
+            // Zero-relocation 4-slot ::readv directly into shard_tls_tx_ + in-place AEAD!
+            if (!response_pending_ && (!use_vision_ || !vision_->writer_is_padding())) {
+                if (!client_tx_pending_.empty()) {
+                    if (!flush_ring(client_fd_, client_tx_pending_)) {
+                        teardown(shard);
+                        return;
+                    }
+                    if (!client_tx_pending_.empty()) break;
+                }
+                auto* writer = engine_->app_writer();
+                if (!writer) {
+                    teardown(shard);
+                    return;
+                }
+                uint8_t* tx = shard.tls_tx_buf();
+                struct iovec iov[vl::VlessRelayShard::kTlsBatchSlots];
+                for (size_t k = 0; k < vl::VlessRelayShard::kTlsBatchSlots; ++k) {
+                    iov[k].iov_base = tx + k * vl::VlessRelayShard::kTlsRecordSlotSize + 5;
+                    iov[k].iov_len = 16384;
+                }
+                ssize_t n = ::readv(target_fd_, iov, vl::VlessRelayShard::kTlsBatchSlots);
+                if (n == 0) {
+                    target_eof_ = true;
+                    break;
+                }
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    teardown(shard);
+                    return;
+                }
+                const size_t got = static_cast<size_t>(n);
+                last_activity_ms_ = now_ms;
+                add_downlink(got);
+
+                size_t rem = got;
+                size_t wire_total = 0;
+                for (size_t k = 0; k < vl::VlessRelayShard::kTlsBatchSlots && rem > 0; ++k) {
+                    const size_t chunk = std::min<size_t>(16384, rem);
+                    const size_t w = writer->seal_inplace(
+                        tx + k * vl::VlessRelayShard::kTlsRecordSlotSize,
+                        kRecordApplicationData, chunk, 0);
+                    if (w == 0) {
+                        teardown(shard);
+                        return;
+                    }
+                    wire_total += w;
+                    rem -= chunk;
+                }
+                if (!send_or_buffer(client_fd_, client_tx_pending_, tx, wire_total)) {
+                    teardown(shard);
+                    return;
+                }
+                if (!client_tx_pending_.empty()) break;
+                continue;
+            }
+
+            // Path C: Initial Vision padding or first-write VLESS 2B response header.
+            uint8_t* buf = shard.scratch_buf();
+            ssize_t n = ::recv(target_fd_, buf, 32768, MSG_DONTWAIT);
+            if (n == 0) {
+                target_eof_ = true;
+                break;
+            }
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                if (errno == EINTR) continue;
+                teardown(shard);
+                return;
+            }
+            const size_t got = static_cast<size_t>(n);
+            last_activity_ms_ = now_ms;
+            add_downlink(got);
+
+            const uint8_t kResp[2] = {vl::kVersion, 0};
+            if (!use_vision_) {
+                const bool need_resp = response_pending_;
+                response_pending_ = false;
+                if (!seal_prefix_to_client(need_resp ? kResp : nullptr, need_resp ? 2 : 0,
+                                           buf, got)) {
+                    teardown(shard);
+                    return;
+                }
+                if (!client_tx_pending_.empty()) break;
+                continue;
+            }
+
+            bool switch_write = false;
+            std::vector<uint8_t> direct_tail;
+            std::vector<uint8_t> framed =
+                vision_->seal_write(buf, got, switch_write, &direct_tail);
+            const bool need_resp = response_pending_;
+            response_pending_ = false;
+            if (!seal_prefix_to_client(need_resp ? kResp : nullptr, need_resp ? 2 : 0,
+                                       framed.data(), framed.size())) {
+                teardown(shard);
+                return;
+            }
+            if (switch_write) {
+                outer_write_direct_ = true;
+                if (!direct_tail.empty() &&
+                    !send_or_buffer(client_fd_, client_tx_pending_,
+                                    direct_tail.data(), direct_tail.size())) {
+                    teardown(shard);
+                    return;
+                }
+            }
+            if (!client_tx_pending_.empty()) break;
+        }
+
+        if (!closed && target_eof_ && client_tx_pending_.empty() && !client_shut_wr_) {
+            client_shut_wr_ = true;
+            ::shutdown(client_fd_, SHUT_WR);
+        }
+    }
+
+    void pump_uplink(vl::VlessRelayShard& shard, int64_t now_ms,
+                     bool only_buffered) noexcept {
+        for (int round = 0; round < 4 && !closed && !client_eof_; ++round) {
+            if (target_tx_pending_.size() >= kMaxPendingBytes) break;
+
+            // Fast Path A: Vision kCommandDirect raw zero-copy splice/relay.
+            if (outer_read_direct_) {
+                if (only_buffered) break;
+                if (!target_tx_pending_.empty()) {
+                    if (!flush_ring(target_fd_, target_tx_pending_)) {
+                        teardown(shard);
+                        return;
+                    }
+                    if (!target_tx_pending_.empty()) break;
+                }
+                int rc = pump_direct_one_round(client_fd_, target_fd_, target_tx_pending_,
+                                               shard, /*is_downlink=*/false);
+                if (rc == 1) {
+                    last_activity_ms_ = now_ms;
+                    continue;
+                }
+                if (rc == 0) {
+                    last_activity_ms_ = now_ms;
+                    break;
+                }
+                if (rc == -1) {
+                    client_eof_ = true;
+                    break;
+                }
+                teardown(shard);
+                return;
+            }
+
+            auto* reader = engine_->app_reader();
+            if (!reader || engine_->peer_closed()) {
+                client_eof_ = true;
+                break;
+            }
+
+            auto& wbuf = engine_->client_wire_buf();
+            size_t& head = engine_->client_wire_head();
+            size_t& tail = engine_->client_wire_tail();
+            if (wbuf.capacity() < 128 * 1024) {
+                wbuf.ensure_capacity(128 * 1024, tail);
+            }
+
+            if (!only_buffered) {
+                if (head >= tail) {
+                    head = 0;
+                    tail = 0;
+                } else if (head > 0 && wbuf.capacity() - tail < 16648) {
+                    const size_t avail = tail - head;
+                    std::memmove(wbuf.data(), wbuf.data() + head, avail);
+                    head = 0;
+                    tail = avail;
+                }
+                const size_t room = wbuf.capacity() - tail;
+                if (room > 0) {
+                    ssize_t r = ::recv(client_fd_, wbuf.data() + tail, room, MSG_DONTWAIT);
+                    if (r == 0) {
+                        client_eof_ = true;
+                    } else if (r < 0) {
+                        if (errno == EINTR) continue;
+                        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                            teardown(shard);
+                            return;
+                        }
+                        if (head >= tail) break;
+                    } else {
+                        tail += static_cast<size_t>(r);
+                        last_activity_ms_ = now_ms;
+                    }
+                }
+            }
+
+            // Fast Path B: Steady-state outer TLS 1.3 (non-Vision OR Vision unpad finished).
+            // In-place decrypt all complete records -> scatter ::writev directly to target_fd!
+            if (!use_vision_ || vision_->unpad_finished()) {
+                struct iovec iov[16];
+                int iov_cnt = 0;
+                size_t total_plain = 0;
+                bool tried_tail_coalesce = false;
+
+                for (;;) {
+                    const size_t avail = tail - head;
+                    if (avail < 5) {
+                        // Tail-coalesce on partial record without memmove if tail room >= 16648.
+                        if (!only_buffered && !tried_tail_coalesce && !client_eof_ &&
+                            avail > 0 && iov_cnt < 16 && (wbuf.capacity() - tail) >= 16648) {
+                            tried_tail_coalesce = true;
+                            ssize_t r = ::recv(client_fd_, wbuf.data() + tail,
+                                               wbuf.capacity() - tail, MSG_DONTWAIT);
+                            if (r > 0) {
+                                tail += static_cast<size_t>(r);
+                                continue;
+                            }
+                            if (r == 0) client_eof_ = true;
+                        }
+                        break;
+                    }
+                    uint8_t* rec = wbuf.data() + head;
+                    if (rec[0] != kRecordApplicationData || rec[1] != 0x03 || rec[2] != 0x03) {
+                        teardown(shard);
+                        return;
+                    }
+                    const size_t rlen = (size_t(rec[3]) << 8) | rec[4];
+                    if (rlen == 0 || rlen > 16640) {
+                        teardown(shard);
+                        return;
+                    }
+                    if (avail < 5 + rlen) {
+                        if (!only_buffered && !tried_tail_coalesce && !client_eof_ &&
+                            iov_cnt < 16 && (wbuf.capacity() - tail) >= (5 + rlen - avail)) {
+                            tried_tail_coalesce = true;
+                            ssize_t r = ::recv(client_fd_, wbuf.data() + tail,
+                                               wbuf.capacity() - tail, MSG_DONTWAIT);
+                            if (r > 0) {
+                                tail += static_cast<size_t>(r);
+                                continue;
+                            }
+                            if (r == 0) client_eof_ = true;
+                        }
+                        break;
+                    }
+
+                    head += 5 + rlen;
+                    uint8_t ct = 0;
+                    size_t plen = 0;
+                    if (!reader->open_inplace(rec, 5 + rlen, ct, plen)) {
+                        teardown(shard);
+                        return;
+                    }
+                    if (ct == kRecordApplicationData) [[likely]] {
+                        if (plen == 0) {
+                            if (++engine_->useless_records() > kMaxUselessRecords) {
+                                teardown(shard);
+                                return;
+                            }
+                            continue;
+                        }
+                        engine_->useless_records() = 0;
+                        iov[iov_cnt].iov_base = rec + 5;
+                        iov[iov_cnt].iov_len = plen;
+                        ++iov_cnt;
+                        total_plain += plen;
+                        if (iov_cnt == 16) {
+                            add_uplink(total_plain);
+                            if (!writev_or_buffer(target_fd_, target_tx_pending_, iov, iov_cnt)) {
+                                teardown(shard);
+                                return;
+                            }
+                            iov_cnt = 0;
+                            total_plain = 0;
+                            if (!target_tx_pending_.empty()) break;
+                        }
+                        continue;
+                    }
+                    if (ct == kRecordAlert) {
+                        engine_->set_peer_closed(true);
+                        client_eof_ = true;
+                        break;
+                    }
+                    if (ct == kRecordHandshake && plen > 0 && rec[5] == kHsNewSessionTicket) {
+                        continue;
+                    }
+                    teardown(shard);
+                    return;
+                }
+
+                // Flush ALL iov slices BEFORE any compaction/next recv!
+                if (iov_cnt > 0) {
+                    add_uplink(total_plain);
+                    if (!writev_or_buffer(target_fd_, target_tx_pending_, iov, iov_cnt)) {
+                        teardown(shard);
+                        return;
+                    }
+                }
+                if (head >= tail) {
+                    head = 0;
+                    tail = 0;
+                }
+                if (only_buffered || !target_tx_pending_.empty()) break;
+                continue;
+            }
+
+            // Path C: Initial Vision unpadding (processes ONE outer TLS record at a time
+            // so kCommandDirect stops outer TLS decryption at the exact record boundary!).
+            bool made_progress = false;
+            while (!closed && !outer_read_direct_) {
+                const size_t avail = tail - head;
+                if (avail < 5) break;
+                uint8_t* rec = wbuf.data() + head;
+                if (rec[0] != kRecordApplicationData || rec[1] != 0x03 || rec[2] != 0x03) {
+                    teardown(shard);
+                    return;
+                }
+                const size_t rlen = (size_t(rec[3]) << 8) | rec[4];
+                if (rlen == 0 || rlen > 16640) {
+                    teardown(shard);
+                    return;
+                }
+                if (avail < 5 + rlen) break;
+                head += 5 + rlen;
+                made_progress = true;
+
+                uint8_t ct = 0;
+                size_t plen = 0;
+                if (!reader->open_inplace(rec, 5 + rlen, ct, plen)) {
+                    teardown(shard);
+                    return;
+                }
+                if (ct == kRecordAlert) {
+                    engine_->set_peer_closed(true);
+                    client_eof_ = true;
+                    break;
+                }
+                if (ct == kRecordHandshake && plen > 0 && rec[5] == kHsNewSessionTicket) {
+                    continue;
+                }
+                if (ct != kRecordApplicationData) {
+                    teardown(shard);
+                    return;
+                }
+                if (plen == 0) {
+                    if (++engine_->useless_records() > kMaxUselessRecords) {
+                        teardown(shard);
+                        return;
+                    }
+                    continue;
+                }
+                engine_->useless_records() = 0;
+
+                bool switch_read = false;
+                vision_->push_wire(rec + 5, plen, switch_read);
+                uint8_t* scratch = shard.scratch_buf();
+                while (vision_->has_plain()) {
+                    size_t n = vision_->pop_plain(scratch, 65536);
+                    if (n == 0) break;
+                    add_uplink(n);
+                    if (!send_or_buffer(target_fd_, target_tx_pending_, scratch, n)) {
+                        teardown(shard);
+                        return;
+                    }
+                }
+                if (switch_read) {
+                    outer_read_direct_ = true;
+                    // Any remaining bytes in `[head .. tail)` are raw inner TLS!
+                    if (head < tail) {
+                        const size_t rem_raw = tail - head;
+                        add_uplink(rem_raw);
+                        if (!send_or_buffer(target_fd_, target_tx_pending_,
+                                            wbuf.data() + head, rem_raw)) {
+                            teardown(shard);
+                            return;
+                        }
+                    }
+                    head = 0;
+                    tail = 0;
+                    wbuf.release();
+                    break;
+                }
+            }
+            if (head >= tail) {
+                head = 0;
+                tail = 0;
+            }
+            if (only_buffered || !made_progress || !target_tx_pending_.empty()) break;
+        }
+
+        if (!closed && client_eof_ && target_tx_pending_.empty() && !target_shut_wr_) {
+            target_shut_wr_ = true;
+            ::shutdown(target_fd_, SHUT_WR);
+        }
+    }
+
+    void update_masks(vl::VlessRelayShard& shard) noexcept {
+        uint32_t cmask = 0;
+        if (!client_eof_ && target_tx_pending_.size() < kMaxPendingBytes) {
+            cmask |= vl::kEvRead;
+        }
+        if (!client_tx_pending_.empty()) cmask |= vl::kEvWrite;
+        shard.mod_fd(client_fd_, cmask);
+
+        uint32_t tmask = 0;
+        if (!target_eof_ && client_tx_pending_.size() < kMaxPendingBytes) {
+            tmask |= vl::kEvRead;
+        }
+        if (!target_tx_pending_.empty()) tmask |= vl::kEvWrite;
+        shard.mod_fd(target_fd_, tmask);
+    }
+
+    void close_fds_only() noexcept {
+        if (target_fd_ >= 0) {
+            ::close(target_fd_);
+            target_fd_ = -1;
+        }
+        if (client_fd_ >= 0) {
+            int cfd = client_fd_;
+            client_fd_ = -1;
+            if (on_client_close_) {
+                auto cb = std::move(on_client_close_);
+                cb(cfd);
+            }
+            ::close(cfd);
+        }
+    }
+
+    void teardown(vl::VlessRelayShard& shard) noexcept {
+        if (closed) return;
+        closed = true;
+        if (client_fd_ >= 0) shard.del_fd(client_fd_);
+        if (target_fd_ >= 0) shard.del_fd(target_fd_);
+        close_fds_only();
+        client_tx_pending_.release();
+        target_tx_pending_.release();
+        shard.detach_session(this);
+    }
+
+    int client_fd_{-1};
+    int target_fd_{-1};
+    std::shared_ptr<reality::SessionEngine> engine_;
+    std::unique_ptr<vision::VisionCodec> vision_;
+    bool use_vision_{true};
+    bool outer_read_direct_{false};
+    bool outer_write_direct_{false};
+    bool response_pending_{true};
+    bool client_eof_{false};
+    bool target_eof_{false};
+    bool client_shut_wr_{false};
+    bool target_shut_wr_{false};
+#ifdef __linux__
+    bool splice_disabled_{false};
+#endif
+
+    ContiguousByteRing client_tx_pending_;
+    ContiguousByteRing target_tx_pending_;
+    size_t pending_initial_uplink_{0};
+
+    TrafficCounters counters_;
+    int64_t idle_timeout_ms_{300'000};
+    int64_t last_activity_ms_{0};
+    std::function<void(int)> on_client_close_;
+};
+
 // =========================================== Server TCP/Vision Stream ======
 
 class VlessServerTcpStream : public InboundStream {
 public:
     VlessServerTcpStream(int fd, std::shared_ptr<reality::SessionEngine> engine,
                          const std::array<uint8_t, 16>& user_uuid, bool use_vision,
-                         const uint8_t* initial_data, size_t initial_len)
+                         const uint8_t* initial_data, size_t initial_len,
+                         void* reactor_owner = nullptr,
+                         bool* client_fd_adopted = nullptr,
+                         std::function<void(int)> on_client_close = {})
         : fd_(fd),
           engine_(std::move(engine)),
-          vision_(user_uuid),
-          use_vision_(use_vision) {
+          vision_(std::make_unique<vision::VisionCodec>(user_uuid)),
+          use_vision_(use_vision),
+          reactor_owner_(reactor_owner),
+          client_fd_adopted_(client_fd_adopted),
+          on_client_close_(std::move(on_client_close)) {
         if (initial_data != nullptr && initial_len > 0) {
             if (use_vision_) {
                 bool switch_read = false;
-                vision_.push_wire(initial_data, initial_len, switch_read);
+                vision_->push_wire(initial_data, initial_len, switch_read);
                 if (switch_read) {
                     auto unread = engine_->drain_unread_wire();
                     append_raw_pending(unread.data(), unread.size());
@@ -273,6 +1157,49 @@ public:
                 refresh_has_pending();
             }
         }
+    }
+
+    bool try_adopt_native_tcp_fd(int target_fd, const TrafficCounters& counters,
+                                 int idle_timeout_sec,
+                                 const uint8_t* initial_uplink = nullptr,
+                                 size_t initial_uplink_len = 0) override {
+        if (fd_ < 0 || target_fd < 0 || client_fd_adopted_ == nullptr) {
+            return false;
+        }
+        // Drain any already-decoded plain bytes in exact order BEFORE moving vision_.
+        std::vector<uint8_t> pre_plain;
+        if (initial_uplink != nullptr && initial_uplink_len > 0) {
+            pre_plain.insert(pre_plain.end(), initial_uplink,
+                             initial_uplink + initial_uplink_len);
+        }
+        if (use_vision_ && vision_ && vision_->has_plain()) {
+            uint8_t tmp[16384];
+            while (vision_->has_plain()) {
+                size_t n = vision_->pop_plain(tmp, sizeof(tmp));
+                if (n == 0) break;
+                pre_plain.insert(pre_plain.end(), tmp, tmp + n);
+            }
+        }
+        if (raw_pending_pos_ < raw_pending_.size()) {
+            pre_plain.insert(pre_plain.end(), raw_pending_.data() + raw_pending_pos_,
+                             raw_pending_.data() + raw_pending_.size());
+            raw_pending_.clear();
+            raw_pending_pos_ = 0;
+        }
+
+        auto sess = std::make_shared<VlessTcpReactorSession>(
+            fd_, target_fd, std::move(engine_), std::move(vision_), use_vision_,
+            outer_read_direct_.load(std::memory_order_acquire),
+            outer_write_direct_.load(std::memory_order_acquire),
+            response_pending_.load(std::memory_order_acquire),
+            counters, idle_timeout_sec, reactor_owner_, std::move(on_client_close_));
+        if (!pre_plain.empty()) {
+            sess->seed_target_tx(pre_plain.data(), pre_plain.size());
+        }
+        *client_fd_adopted_ = true;
+        fd_ = -1;
+        vl::VlessRelayReactor::instance().next_shard().post_attach(std::move(sess));
+        return true;
     }
 
     int splice_read_fd() const override {
@@ -294,11 +1221,11 @@ public:
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
-        if (capacity == 0) return 0;
+        if (capacity == 0 || fd_ < 0) return 0;
 
         for (;;) {
-            if (use_vision_ && vision_.has_plain()) {
-                size_t take = vision_.pop_plain(buffer, capacity);
+            if (use_vision_ && vision_->has_plain()) {
+                size_t take = vision_->pop_plain(buffer, capacity);
                 refresh_has_pending();
                 return take;
             }
@@ -319,28 +1246,26 @@ public:
                 }
             }
 
-            if (!engine_->read_client_into(fd_, read_record_scratch_)) {
+            const uint8_t* span_ptr = nullptr;
+            size_t span_len = 0;
+            if (!engine_->read_client_span(fd_, span_ptr, span_len)) {
                 return 0;
             }
             if (!use_vision_) {
-                size_t take = std::min(capacity, read_record_scratch_.size());
-                std::memcpy(buffer, read_record_scratch_.data(), take);
-                if (read_record_scratch_.size() > take) {
-                    append_raw_pending(read_record_scratch_.data() + take,
-                                       read_record_scratch_.size() - take);
+                size_t take = std::min(capacity, span_len);
+                std::memcpy(buffer, span_ptr, take);
+                if (span_len > take) {
+                    append_raw_pending(span_ptr + take, span_len - take);
                 }
                 refresh_has_pending();
                 return take;
             }
 
             bool switch_read = false;
-            vision_.push_wire(read_record_scratch_.data(), read_record_scratch_.size(),
-                              switch_read);
+            vision_->push_wire(span_ptr, span_len, switch_read);
             if (switch_read) {
                 auto unread = engine_->drain_unread_wire();
                 append_raw_pending(unread.data(), unread.size());
-                read_record_scratch_.clear();
-                read_record_scratch_.shrink_to_fit();
                 refresh_has_pending();
                 outer_read_direct_.store(true, std::memory_order_release);
             } else {
@@ -350,12 +1275,12 @@ public:
     }
 
     int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) override {
-        if (capacity == 0) return 0;
+        if (capacity == 0 || fd_ < 0) return 0;
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
         for (;;) {
-            if (use_vision_ && vision_.has_plain()) {
-                size_t take = vision_.pop_plain(buffer, capacity);
+            if (use_vision_ && vision_->has_plain()) {
+                size_t take = vision_->pop_plain(buffer, capacity);
                 refresh_has_pending();
                 return static_cast<int64_t>(take);
             }
@@ -388,29 +1313,27 @@ public:
                 return static_cast<int64_t>(n);
             }
 
-            int rc = engine_->read_client_into_timeout(fd_, read_record_scratch_, rem_ms);
+            const uint8_t* span_ptr = nullptr;
+            size_t span_len = 0;
+            int rc = engine_->read_client_span_timeout(fd_, span_ptr, span_len, rem_ms);
             if (rc == -1) return -1;
             if (rc == 0) return 0;
 
             if (!use_vision_) {
-                size_t take = std::min(capacity, read_record_scratch_.size());
-                std::memcpy(buffer, read_record_scratch_.data(), take);
-                if (read_record_scratch_.size() > take) {
-                    append_raw_pending(read_record_scratch_.data() + take,
-                                       read_record_scratch_.size() - take);
+                size_t take = std::min(capacity, span_len);
+                std::memcpy(buffer, span_ptr, take);
+                if (span_len > take) {
+                    append_raw_pending(span_ptr + take, span_len - take);
                 }
                 refresh_has_pending();
                 return static_cast<int64_t>(take);
             }
 
             bool switch_read = false;
-            vision_.push_wire(read_record_scratch_.data(), read_record_scratch_.size(),
-                              switch_read);
+            vision_->push_wire(span_ptr, span_len, switch_read);
             if (switch_read) {
                 auto unread = engine_->drain_unread_wire();
                 append_raw_pending(unread.data(), unread.size());
-                read_record_scratch_.clear();
-                read_record_scratch_.shrink_to_fit();
                 refresh_has_pending();
                 outer_read_direct_.store(true, std::memory_order_release);
             } else {
@@ -420,7 +1343,7 @@ public:
     }
 
     size_t write(const uint8_t* data, size_t length) override {
-        if (length == 0) return 0;
+        if (length == 0 || fd_ < 0) return 0;
         std::lock_guard<std::mutex> lock(write_mutex_);
 
         if (outer_write_direct_.load(std::memory_order_relaxed)) {
@@ -428,31 +1351,27 @@ public:
         }
 
         const bool need_resp = response_pending_.load(std::memory_order_relaxed);
-        if (!need_resp && (!use_vision_ || !vision_.writer_is_padding())) {
+        if (!need_resp && (!use_vision_ || !vision_->writer_is_padding())) {
             return engine_->write_client(fd_, data, length) ? length : 0;
+        }
+
+        const uint8_t kResp[2] = {vl::kVersion, 0};
+        if (!use_vision_) {
+            if (!engine_->write_client_prefix(fd_, kResp, 2, data, length)) {
+                return 0;
+            }
+            response_pending_.store(false, std::memory_order_release);
+            return length;
         }
 
         bool switch_write = false;
         std::vector<uint8_t> direct_tail;
-        std::vector<uint8_t> framed;
-        if (use_vision_) {
-            framed = vision_.seal_write(data, length, switch_write, &direct_tail);
-        } else {
-            framed.reserve(2 + length);
-        }
+        std::vector<uint8_t> framed =
+            vision_->seal_write(data, length, switch_write, &direct_tail);
 
-        if (need_resp) {
-            // Coalesce VLESS 2-byte response header [0x00, 0x00] with first downlink write!
-            const uint8_t kResp[2] = {vl::kVersion, 0};
-            if (use_vision_) {
-                framed.insert(framed.begin(), kResp, kResp + 2);
-            } else {
-                framed.insert(framed.end(), kResp, kResp + 2);
-                framed.insert(framed.end(), data, data + length);
-            }
-        }
-
-        if (!engine_->write_client(fd_, framed.data(), framed.size())) {
+        if (!engine_->write_client_prefix(fd_, need_resp ? kResp : nullptr,
+                                          need_resp ? 2 : 0,
+                                          framed.data(), framed.size())) {
             return 0;
         }
         if (need_resp) {
@@ -485,7 +1404,7 @@ public:
 
 private:
     void refresh_has_pending() noexcept {
-        const bool pending = (use_vision_ && vision_.has_plain()) ||
+        const bool pending = (use_vision_ && vision_ && vision_->has_plain()) ||
                              (raw_pending_pos_ < raw_pending_.size());
         has_pending_.store(pending, std::memory_order_release);
     }
@@ -533,12 +1452,14 @@ private:
 
     int fd_;
     std::shared_ptr<reality::SessionEngine> engine_;
-    vision::VisionCodec vision_;
+    std::unique_ptr<vision::VisionCodec> vision_;
     bool use_vision_{true};
+    void* reactor_owner_{nullptr};
+    bool* client_fd_adopted_{nullptr};
+    std::function<void(int)> on_client_close_;
 
     std::vector<uint8_t> raw_pending_;
     size_t raw_pending_pos_{0};
-    std::vector<uint8_t> read_record_scratch_;
     std::atomic<bool> has_pending_{false};
     std::atomic<bool> outer_read_direct_{false};
 
@@ -1166,6 +2087,7 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
     uint16_t bound_port{0};
     std::thread accept_thread;
     std::atomic<bool> stopping{false};
+    CompactWorkerPool worker_pool_{128};
 
     std::mutex active_fds_mutex;
     std::set<int> active_fds;
@@ -1352,10 +2274,13 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             }
             configure_tcp_socket(fd);
             register_fd(fd);
-            spawn_detached_worker([self, fd]() {
-                self->handle_connection(fd);
-                self->unregister_fd(fd);
-                ::close(fd);
+            worker_pool_.submit([self, fd]() {
+                bool fd_adopted = false;
+                self->handle_connection(fd, fd_adopted);
+                if (!fd_adopted) {
+                    self->unregister_fd(fd);
+                    ::close(fd);
+                }
             });
         }
     }
@@ -2028,7 +2953,7 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
         }
     }
 
-    void handle_connection(int fd) {
+    void handle_connection(int fd, bool& fd_adopted) {
         int dest = dial_tcp_endpoint(dest_host, dest_port, node_resolver());
         if (dest < 0) return;
         struct FdCloser {
@@ -2263,8 +3188,15 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             return;
         }
 
+        auto self = shared_from_this();
         auto stream = std::make_shared<VlessServerTcpStream>(
-            fd, engine, request.user_id, use_vision, tail, tail_len);
+            fd, engine, request.user_id, use_vision, tail, tail_len,
+            /*reactor_owner=*/this, &fd_adopted,
+            [wself = std::weak_ptr<Impl>(self)](int closed_fd) {
+                if (auto s = wself.lock()) {
+                    s->unregister_fd(closed_fd);
+                }
+            });
         Handoff flow{tag, email,
                      Destination{request.host, request.port, Transport::Tcp},
                      stream};
@@ -2291,6 +3223,12 @@ VlessInbound::~VlessInbound() {
         ::close(impl_->listen_fd);
         impl_->listen_fd = -1;
     }
+    if (impl_->accept_thread.joinable()) {
+        impl_->accept_thread.join();
+    }
+    // Synchronously close all threadless reactor sessions owned by this inbound
+    // BEFORE shutting down remaining handshake/fallback fds & worker pool!
+    vl::VlessRelayReactor::instance().close_owner_sync(impl_.get());
     std::vector<std::shared_ptr<xhttp::H2Connection>> h2s;
     {
         std::lock_guard<std::mutex> lock(impl_->active_fds_mutex);
@@ -2320,9 +3258,7 @@ VlessInbound::~VlessInbound() {
         }
         for (auto& s : subs) s->close_from_peer();
     }
-    if (impl_->accept_thread.joinable()) {
-        impl_->accept_thread.join();
-    }
+    impl_->worker_pool_.shutdown();
 }
 
 uint16_t VlessInbound::bound_port() const { return impl_->bound_port; }
