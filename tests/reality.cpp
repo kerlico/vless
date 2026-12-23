@@ -167,8 +167,16 @@ void verify_bad_finished_alert(const std::array<uint8_t, 32>& server_priv,
     std::thread srv([&]() {
         SessionEngine eng(server_priv, *parsed, offer->auth_key);
         eng.set_alpn({"h2"}, false);
+        // A split CCS after a consumed prefix. Exercise both a short tail
+        // that still fits a record and a tail that requires compaction.
+        const size_t capacity = eng.client_wire_buf().capacity();
+        eng.client_wire_head() = eng.client_wire_tail() =
+            capacity - (corrupt_aead ? 32 * 1024 : 1);
+        const uint8_t ccs_type = 0x14;
+        eng.seed_client_wire(&ccs_type, 1);
         std::vector<uint8_t> cap;
         outcome = eng.run_ex(cli_sp[0], dst_sp[0], cap);
+        assert(eng.client_wire_buf().capacity() == capacity);
         ::shutdown(cli_sp[0], SHUT_RDWR);
     });
 
@@ -212,7 +220,9 @@ void verify_bad_finished_alert(const std::array<uint8_t, 32>& server_priv,
     auto hs_plain = srv_hs_reader.open(enc_rec.data(), enc_rec.size(), hs_ctype);
     assert(hs_plain.has_value() && hs_ctype == 0x16);
 
-    // Send bad client Finished.
+    // Complete the split CCS before sending the bad client Finished.
+    const uint8_t ccs_tail[] = {0x03, 0x03, 0x00, 0x01, 0x01};
+    assert(write_all_fd_test(cli_sp[1], ccs_tail, sizeof(ccs_tail)));
     if (corrupt_aead) {
         std::vector<uint8_t> bad_rec(5 + 36 + 1 + 16, 0xCC);
         bad_rec[0] = 0x17;

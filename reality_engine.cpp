@@ -41,7 +41,8 @@ constexpr size_t kMaxUselessRecords = 32;
 constexpr int kHandshakeTimeoutMs = 12000;
 constexpr int64_t kSteadyIdleTimeoutMs = 300'000;
 constexpr int kSteadyPollSliceMs = 5000;
-constexpr size_t kWireReadChunk = 64 * 1024;  // 64 KiB per ::recv() syscall
+constexpr size_t kWireBufferSize = 128 * 1024;
+constexpr size_t kMaxRecordBody = 16640;
 
 int64_t steady_now_ms() noexcept {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -76,14 +77,18 @@ enum class RecvStatus : uint8_t {
     Malformed,
 };
 
-RecvStatus fd_recv_append_raw(int fd, AlignedRawBuf& out, size_t& tail,
-                              size_t max_read, int timeout_ms,
+RecvStatus fd_recv_append_raw(int fd, AlignedRawBuf& out, size_t& head,
+                              size_t& tail, int timeout_ms,
                               bool use_so_rcvtimeo = false) {
-    if (out.capacity() < tail + max_read) {
-        out.ensure_capacity(tail + max_read, tail);
+    // Both readers have already consumed every complete record. Keep at most
+    // one partial record, never grow the slab to preserve a consumed prefix.
+    if (head > 0 && out.capacity() - tail < 5 + kMaxRecordBody) {
+        tail -= head;
+        std::memmove(out.data(), out.data() + head, tail);
+        head = 0;
     }
-    const size_t avail_cap = out.capacity() - tail;
-    const size_t want = std::max(max_read, std::min<size_t>(avail_cap, kWireReadChunk));
+    const size_t want = out.capacity() - tail;
+    if (want == 0) return RecvStatus::Closed;
     for (;;) {
         if (timeout_ms >= 0 && !use_so_rcvtimeo) {
             pollfd pfd{fd, POLLIN, 0};
@@ -703,7 +708,7 @@ std::optional<std::vector<Record>> split_records(const uint8_t* data, size_t len
     std::vector<Record> out;
     while (offset + 5 <= length) {
         size_t record_length = (size_t(data[offset + 3]) << 8) | data[offset + 4];
-        if (record_length > 16640) return std::nullopt;
+        if (record_length > kMaxRecordBody) return std::nullopt;
         if (offset + 5 + record_length > length) break;
         Record record;
         record.type = data[offset];
@@ -742,7 +747,7 @@ struct SessionEngine::Impl {
     uint64_t seen_io_seq{0};
     std::atomic<int64_t> last_io_ms{steady_now_ms()};
 
-    Impl() : client_wire_(128 * 1024) {}
+    Impl() : client_wire_(kWireBufferSize) {}
 
     // Slices exactly ONE complete outer TLS record (5-byte header + body) in
     // place from `client_wire_` / `fd`, keeping any subsequent wire bytes
@@ -764,23 +769,12 @@ struct SessionEngine::Impl {
                     return RecvStatus::Malformed;
                 }
                 const size_t rlen = (size_t(hdr[3]) << 8) | hdr[4];
-                if (rlen == 0 || rlen > 16640) return RecvStatus::Malformed;
+                if (rlen == 0 || rlen > kMaxRecordBody) return RecvStatus::Malformed;
                 if (avail >= 5 + rlen) {
                     out.data = hdr;
                     out.length = 5 + rlen;
                     wire_head_ += 5 + rlen;
                     return RecvStatus::Ok;
-                }
-            }
-            if (wire_head_ > 0) {
-                if (avail == 0) {
-                    wire_head_ = 0;
-                    wire_tail_ = 0;
-                } else if (client_wire_.capacity() - wire_tail_ < 16648) {
-                    std::memmove(client_wire_.data(),
-                                 client_wire_.data() + wire_head_, avail);
-                    wire_head_ = 0;
-                    wire_tail_ = avail;
                 }
             }
             int slice_ms = timeout_ms;
@@ -799,9 +793,8 @@ struct SessionEngine::Impl {
                                    .count()));
                 }
             }
-            RecvStatus st = fd_recv_append_raw(fd, client_wire_, wire_tail_,
-                                               kWireReadChunk, slice_ms,
-                                               use_so_rcvtimeo);
+            RecvStatus st = fd_recv_append_raw(fd, client_wire_, wire_head_, wire_tail_,
+                                               slice_ms, use_so_rcvtimeo);
             if (st != RecvStatus::Ok) {
                 return st;
             }
@@ -1612,7 +1605,7 @@ struct ClientSessionEngine::Impl {
     bool peer_closed{false};
     size_t useless_records{0};
 
-    Impl() : server_wire_(128 * 1024) {}
+    Impl() : server_wire_(kWireBufferSize) {}
 
     bool next_raw_record(int fd, int timeout_ms, RawRecordSpan& out) {
         if (wire_head_ >= wire_tail_) {
@@ -1627,7 +1620,7 @@ struct ClientSessionEngine::Impl {
                     return false;
                 }
                 const size_t rlen = (size_t(hdr[3]) << 8) | hdr[4];
-                if (rlen == 0 || rlen > 16640) return false;
+                if (rlen == 0 || rlen > kMaxRecordBody) return false;
                 if (avail >= 5 + rlen) {
                     out.data = hdr;
                     out.length = 5 + rlen;
@@ -1635,18 +1628,7 @@ struct ClientSessionEngine::Impl {
                     return true;
                 }
             }
-            if (wire_head_ > 0) {
-                if (avail == 0) {
-                    wire_head_ = 0;
-                    wire_tail_ = 0;
-                } else if (server_wire_.capacity() - wire_tail_ < 16648) {
-                    std::memmove(server_wire_.data(),
-                                 server_wire_.data() + wire_head_, avail);
-                    wire_head_ = 0;
-                    wire_tail_ = avail;
-                }
-            }
-            if (fd_recv_append_raw(fd, server_wire_, wire_tail_, kWireReadChunk,
+            if (fd_recv_append_raw(fd, server_wire_, wire_head_, wire_tail_,
                                    timeout_ms) != RecvStatus::Ok) {
                 return false;
             }

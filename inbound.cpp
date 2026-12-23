@@ -303,7 +303,7 @@ public:
             // 16406B record phase drift across fixed-size PBUF_RING slots!).
             // Unframed plaintext downlink (`target_fd_`) uses L2-hot 512 KiB
             // PBUF_RING (`16384B`) multishot `IORING_OP_RECV` + in-place TLS
-            // 1.3 seal + wave-coalesced `IORING_OP_SENDMSG` (0 recv/send/copy!).
+            // 1.3 seal + wave-coalesced non-blocking sendmsg.
             shard.add_fd(client_fd_, vl::kEvRead, this, &on_fd_trampoline);
             shard.add_proactor_fd(target_fd_, !outer_write_direct_, this,
                                   &on_fd_trampoline, &on_proactor_recv_trampoline);
@@ -332,7 +332,7 @@ public:
             target_tx_pending_.size() < kMaxPendingBytes) {
             pump_uplink(shard, now_ms, /*only_buffered=*/true);
         }
-        if (!closed) update_masks(shard);
+        maybe_finish_or_update(shard);
     }
 
     void on_timer(vl::VlessRelayShard& shard, int64_t now_ms) noexcept override {
@@ -414,16 +414,16 @@ private:
             if (!client_send_inflight_) {
                 if (client_pbuf_q_.size() >= vl::VlessRelayShard::kMaxSendOpIovs) {
                     kick_client_tx(shard);
-                } else {
-                    // Defer until end of CQE wave so 4..8 sealed TLS records
-                    // coalesce into ONE `IORING_OP_SENDMSG` (64..128 KiB)!
+                } else if (client_pbuf_q_.size() == 1) {
+                    // Flush any short batch at the end of this CQE wave.
                     shard.schedule_tick_flush(this, &on_tick_flush_trampoline);
                 }
             }
             return false;  // bid held in wave queue / SendOp
         }
+        // A previous write hit EAGAIN. Let POLLOUT drain the ring instead of
+        // retrying the same blocked socket on every remaining CQE.
         client_tx_pending_.append(ptr, len);
-        kick_client_tx(shard);
         return true;  // copied to pending ring, recycle bid now
     }
 
@@ -467,10 +467,8 @@ private:
             for (size_t i = 0; i < cnt; ++i) {
                 shard.recycle_pbuf(bids[i]);
             }
-            if (!ok) {
-                teardown(shard);
-                return;
-            }
+            if (!ok) teardown(shard);
+            return;
         }
         if (!client_tx_pending_.empty()) {
             if (!flush_ring(client_fd_, client_tx_pending_)) {
@@ -1223,10 +1221,6 @@ private:
                     pump_downlink(shard, now_ms);
                     if (closed) return;
                 }
-                if (target_eof_ && client_tx_pending_.empty() && !client_shut_wr_) {
-                    client_shut_wr_ = true;
-                    ::shutdown(client_fd_, SHUT_WR);
-                }
             }
             if ((events & (vl::kEvRead | vl::kEvErr)) && !client_eof_) {
                 pump_uplink(shard, now_ms, /*only_buffered=*/false);
@@ -1243,10 +1237,6 @@ private:
                     pump_uplink(shard, now_ms, /*only_buffered=*/false);
                     if (closed) return;
                 }
-                if (client_eof_ && target_tx_pending_.empty() && !target_shut_wr_) {
-                    target_shut_wr_ = true;
-                    ::shutdown(target_fd_, SHUT_WR);
-                }
             }
             if ((events & (vl::kEvRead | vl::kEvErr)) && !target_eof_) {
                 pump_downlink(shard, now_ms);
@@ -1254,14 +1244,7 @@ private:
             }
         }
 
-        if (!closed) {
-            if (client_eof_ && target_eof_ &&
-                client_tx_pending_.empty() && target_tx_pending_.empty()) {
-                teardown(shard);
-                return;
-            }
-            update_masks(shard);
-        }
+        maybe_finish_or_update(shard);
     }
 
     // Zero-copy direct splice/copy helper (used when Vision entered kCommandDirect).
@@ -1312,7 +1295,10 @@ private:
                     drain_pipe_discard(p_rd, rem, shard.scratch_buf());
                     return -2;
                 }
-                return (pulled == 262144) ? 1 : 0;
+                // A pipe can run out of page slots before the byte limit.
+                // Multishot POLLIN may not fire again for the queued suffix.
+                // Drain to EAGAIN or carry the read past the four-round budget.
+                return (shard.has_uring() || pulled == 262144) ? 1 : 0;
             }
         }
 #endif
@@ -1328,7 +1314,8 @@ private:
         if (is_downlink) add_downlink(got);
         else add_uplink(got);
         if (!send_or_buffer(dst_fd, dst_ring, buf, got)) return -2;
-        return (dst_ring.empty() && got == vl::VlessRelayShard::kScratchSize) ? 1 : 0;
+        return (dst_ring.empty() &&
+                (shard.has_uring() || got == vl::VlessRelayShard::kScratchSize)) ? 1 : 0;
     }
 
 #ifdef __linux__
@@ -1359,6 +1346,16 @@ private:
 #endif
 
     void pump_downlink(vl::VlessRelayShard& shard, int64_t now_ms) noexcept {
+        // POLLOUT may arrive in the same wave as queued, already sealed
+        // records. Only the multishot reader may pull more data in this mode,
+        // even between -ENOBUFS and rearm. update_masks() resumes it.
+        if (shard.has_proactor() && !outer_write_direct_) return;
+        if (!client_pbuf_q_.empty() || shard.has_proactor_recv_inflight(target_fd_)) {
+            // Vision has switched to raw TCP. Finish cancellation and flush
+            // the last wave before splice, preserving the read notification.
+            shard.requeue_read(target_fd_);
+            return;
+        }
         bool hit_round_cap = false;
         for (int round = 0; round < 4 && !closed && !target_eof_; ++round) {
             if (client_tx_pending_.size() >= kMaxPendingBytes) break;
@@ -1368,7 +1365,7 @@ private:
             // socket splice to `io-wq` kernel threads, so direct 256 KiB
             // `::splice()` under persistent `POLL_ADD_MULTI` is >3x faster!
             if (outer_write_direct_) {
-                if (client_send_inflight_ || !client_pbuf_q_.empty()) break;
+                if (client_send_inflight_) break;
                 if (!client_tx_pending_.empty()) {
                     if (!flush_ring(client_fd_, client_tx_pending_)) {
                         teardown(shard);
@@ -1515,11 +1512,6 @@ private:
         if (hit_round_cap && !closed && !target_eof_ &&
             client_tx_pending_.size() < kMaxPendingBytes) {
             shard.requeue_read(target_fd_);
-        }
-
-        if (!closed && target_eof_ && client_tx_pending_.empty() && !client_shut_wr_) {
-            client_shut_wr_ = true;
-            ::shutdown(client_fd_, SHUT_WR);
         }
     }
 
@@ -1803,11 +1795,6 @@ private:
         if (hit_round_cap && !closed && !client_eof_ &&
             target_tx_pending_.size() < kMaxPendingBytes) {
             shard.requeue_read(client_fd_);
-        }
-
-        if (!closed && client_eof_ && target_tx_pending_.empty() && !target_shut_wr_) {
-            target_shut_wr_ = true;
-            ::shutdown(target_fd_, SHUT_WR);
         }
     }
 
@@ -2148,7 +2135,7 @@ public:
             if (!engine_->read_client_span(fd_, span_ptr, span_len)) {
                 return 0;
             }
-            if (!use_vision_) {
+            if (!use_vision_ || vision_->unpad_finished()) {
                 size_t take = std::min(capacity, span_len);
                 std::memcpy(buffer, span_ptr, take);
                 if (span_len > take) {
@@ -2216,7 +2203,7 @@ public:
             if (rc == -1) return -1;
             if (rc == 0) return 0;
 
-            if (!use_vision_) {
+            if (!use_vision_ || vision_->unpad_finished()) {
                 size_t take = std::min(capacity, span_len);
                 std::memcpy(buffer, span_ptr, take);
                 if (span_len > take) {
@@ -6282,10 +6269,9 @@ public:
                 }
             }
 
-            if (!engine_->read_server_into(fd_, read_record_scratch_)) return 0;
-
-            const uint8_t* payload = read_record_scratch_.data();
-            size_t payload_len = read_record_scratch_.size();
+            const uint8_t* payload;
+            size_t payload_len;
+            if (!engine_->read_server_span(fd_, payload, payload_len)) return 0;
             std::vector<uint8_t> stripped;
             if (!response_parsed_.load(std::memory_order_relaxed)) {
                 bool parsed_now = false;
@@ -6304,7 +6290,7 @@ public:
                 }
             }
 
-            if (!use_vision_) {
+            if (!use_vision_ || vision_.unpad_finished()) {
                 size_t take = std::min(capacity, payload_len);
                 std::memcpy(buffer, payload, take);
                 if (payload_len > take) {
@@ -6320,21 +6306,14 @@ public:
             bool switch_read = false;
             vision_.push_wire(payload, payload_len, switch_read);
             if (switch_read) {
-                auto unread = engine_->drain_unread_wire();
-                append_raw_pending(unread.data(), unread.size());
-                read_record_scratch_.clear();
-                read_record_scratch_.shrink_to_fit();
-                refresh_has_pending();
-                if (!response_parsed_.load(std::memory_order_relaxed)) {
-                    response_parsed_.store(true, std::memory_order_release);
-                }
-                outer_read_direct_.store(true, std::memory_order_release);
-            } else {
-                refresh_has_pending();
-                if (!response_parsed_.load(std::memory_order_relaxed)) {
-                    response_parsed_.store(true, std::memory_order_release);
-                }
+                raw_pending_ = engine_->drain_unread_wire();
+                raw_pending_pos_ = 0;
             }
+            refresh_has_pending();
+            if (!response_parsed_.load(std::memory_order_relaxed)) {
+                response_parsed_.store(true, std::memory_order_release);
+            }
+            if (switch_read) outer_read_direct_.store(true, std::memory_order_release);
         }
     }
 
@@ -6549,15 +6528,16 @@ private:
                 }
             }
 
-            if (!engine_->read_server_into(fd_, read_record_scratch_)) return 0;
+            const uint8_t* payload;
+            size_t payload_len;
+            if (!engine_->read_server_span(fd_, payload, payload_len)) return 0;
 
             if (!response_parsed_.load(std::memory_order_relaxed)) {
                 std::vector<uint8_t> rem_storage;
                 bool parsed_now = false;
                 const uint8_t* rem_ptr = nullptr;
                 size_t rem_len = 0;
-                if (!consume_response_header(read_record_scratch_.data(),
-                                             read_record_scratch_.size(),
+                if (!consume_response_header(payload, payload_len,
                                              rem_storage, parsed_now,
                                              rem_ptr, rem_len)) {
                     return 0;
@@ -6567,8 +6547,7 @@ private:
                     response_parsed_.store(true, std::memory_order_release);
                 }
             } else {
-                append_raw_pending(read_record_scratch_.data(),
-                                   read_record_scratch_.size());
+                append_raw_pending(payload, payload_len);
             }
         }
     }
@@ -6583,7 +6562,6 @@ private:
     std::vector<uint8_t> resp_buf_;
     std::vector<uint8_t> raw_pending_;
     size_t raw_pending_pos_{0};
-    std::vector<uint8_t> read_record_scratch_;
     std::atomic<bool> has_pending_{false};
     std::atomic<bool> outer_read_direct_{false};
 
