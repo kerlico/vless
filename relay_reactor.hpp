@@ -1218,6 +1218,7 @@ private:
         uint32_t recv_gen{0};
         uint32_t active_recv_gen{0};
         uint32_t uring_read_events{0};
+        uint32_t pending_poll_ev{0};
         bool uring_read_armed{false};
         bool uring_write_armed{false};
         bool proactor_recv_mode{false};
@@ -1358,6 +1359,11 @@ private:
             const bool want_w = (slot.desired_mask & kEvWrite) != 0;
             if (want_w && !slot.uring_write_armed) {
                 slot.write_gen = alloc_gen();
+                // NEVER use `IORING_POLL_ADD_MULTI` for `POLLOUT` on TCP sockets:
+                // Linux `tcp_write_space()` only wakes `sk_wq` when `SOCK_NOSPACE`
+                // is set by `tcp_poll()`; one-shot `POLLOUT` guarantees `tcp_poll()`
+                // runs on re-arm after `EAGAIN`, whereas multishot skips `tcp_poll()`
+                // and permanently deadlocks under `::splice()` / non-blocking TX!
                 if (uring_.prep_poll_add(
                         slot.fd, slot.fixed_idx, POLLOUT,
                         make_ud(kTagPollWrite, slot.write_gen, slot.fd),
@@ -1496,12 +1502,14 @@ private:
         if (use_uring_) {
             uint32_t carry_streak = 0;
             SmallVec<int, 32> enobufs_rearm;
+            SmallVec<int, 32> ready_polls;
             while (!stopping_.load(std::memory_order_acquire)) {
                 bool woke = false;
                 bool wake_needs_rearm = false;
                 int64_t now_ms = 0;
                 SmallVec<int, 32> serviced_reads;
                 enobufs_rearm.clear();
+                ready_polls.clear();
 
                 auto on_cqe = [&](uint64_t ud, int32_t res, uint32_t flags) noexcept {
                     if (now_ms == 0) now_ms = reactor_now_ms();
@@ -1678,6 +1686,20 @@ private:
                         if (!slot) return;
                         if (is_write) {
                             if (slot->write_gen != gen) return;
+                            if (res == -EINVAL && uring_.poll_multi_supported()) {
+                                uring_.disable_poll_multi();
+                                slot->uring_write_armed = false;
+                                if (slot->desired_mask & kEvWrite) {
+                                    slot->write_gen = alloc_gen();
+                                    if (uring_.prep_poll_add(
+                                            id, slot->fixed_idx, POLLOUT,
+                                            make_ud(kTagPollWrite, slot->write_gen, id),
+                                            false)) {
+                                        slot->uring_write_armed = true;
+                                    }
+                                }
+                                return;
+                            }
                             if (!has_more) slot->uring_write_armed = false;
                         } else {
                             if (slot->read_gen != gen) return;
@@ -1701,29 +1723,51 @@ private:
                                 slot->uring_read_events = 0;
                             }
                         }
+                        uint32_t ev_mask = 0;
                         if (res < 0) {
                             if (res == -ECANCELED) return;
-                            if (slot->fn) slot->fn(slot->ctx, id, kEvErr, now_ms, *this);
+                            ev_mask = kEvErr;
                         } else {
-                            uint32_t ev_mask = 0;
-                            if (res & POLLIN) {
-                                ev_mask |= kEvRead;
-                                serviced_reads.push_back(id);
-                            }
+                            if (res & POLLIN) ev_mask |= kEvRead;
                             if (res & POLLOUT) ev_mask |= kEvWrite;
 #ifdef POLLRDHUP
                             if (res & (POLLERR | POLLHUP | POLLNVAL | POLLRDHUP)) ev_mask |= kEvErr;
 #else
                             if (res & (POLLERR | POLLHUP | POLLNVAL)) ev_mask |= kEvErr;
 #endif
-                            if (slot->fn) slot->fn(slot->ctx, id, ev_mask, now_ms, *this);
                         }
-                        if (!has_more) {
-                            if (FdSlot* live = fd_map_.find(id); live) {
-                                apply_fd_mask(*live, /*is_new=*/false);
+                        if (ev_mask != 0) {
+                            if (slot->pending_poll_ev == 0) {
+                                ready_polls.push_back(id);
                             }
+                            slot->pending_poll_ev |= ev_mask;
+                        } else if (!has_more) {
+                            apply_fd_mask(*slot, /*is_new=*/false);
                         }
                     }
+                };
+
+                auto dispatch_ready_polls = [&]() noexcept {
+                    if (ready_polls.empty()) return;
+                    if (now_ms == 0) now_ms = reactor_now_ms();
+                    for (size_t i = 0; i < ready_polls.size(); ++i) {
+                        const int pfd = ready_polls[i];
+                        FdSlot* slot = fd_map_.find(pfd);
+                        if (!slot) continue;
+                        const uint32_t ev_mask = slot->pending_poll_ev;
+                        slot->pending_poll_ev = 0;
+                        if (ev_mask == 0) continue;
+                        if (ev_mask & kEvRead) {
+                            serviced_reads.push_back(pfd);
+                        }
+                        if (slot->fn) {
+                            slot->fn(slot->ctx, pfd, ev_mask, now_ms, *this);
+                        }
+                        if (FdSlot* live = fd_map_.find(pfd); live) {
+                            apply_fd_mask(*live, /*is_new=*/false);
+                        }
+                    }
+                    ready_polls.clear();
                 };
 
                 if (!carry_reads_.empty()) {
@@ -1737,6 +1781,7 @@ private:
                         uring_.cqe_ready()) {
                         carry_streak = 0;
                         uring_.submit_and_wait(0, on_cqe);
+                        dispatch_ready_polls();
                     }
                     if (now_ms == 0) now_ms = reactor_now_ms();
                     for (size_t i = 0; i < batch.size(); ++i) {
@@ -1757,6 +1802,7 @@ private:
                 } else {
                     carry_streak = 0;
                     uring_.submit_and_wait(1000, on_cqe);
+                    dispatch_ready_polls();
                 }
 
                 // Re-arm any multishot RECV slots that hit -ENOBUFS now that

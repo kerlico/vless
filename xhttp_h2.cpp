@@ -39,8 +39,8 @@ constexpr uint8_t kFlagPadded = 0x08;
 constexpr uint8_t kFlagPriority = 0x20;
 
 constexpr int64_t kDefaultH2Window = 65535;
-constexpr uint32_t kAdvertiseWindow = 16 * 1024 * 1024;  // 16 MiB
-constexpr uint32_t kWindowUpdateThreshold = 1024 * 1024; // 1 MiB
+constexpr uint32_t kAdvertiseWindow = 1536 * 1024;       // 1.5 MiB (stays <= 2 MiB pow2 ring slab while sustaining 1+ Gbps)
+constexpr uint32_t kWindowUpdateThreshold = 256 * 1024;  // 256 KiB
 constexpr size_t kDefaultMaxFrameSize = 16384;
 // 16375B H2 payload + 9B H2 frame header == 16384B == exact max TLS 1.3 record
 // (eliminates the 9-byte runt TLS record on every 16 KiB H2 DATA frame!).

@@ -258,6 +258,7 @@ private:
         //   r3 = r10 - 8                            ; &cookie
         //   r4 = 0                                  ; flags = 0 (TX egress)
         //   r0 = bpf_sk_redirect_hash(r1, r2, r3, r4) ; helper 72
+        //   r0 = SK_PASS (1)                        ; never drop TCP bytes on map miss
         //   exit
         struct bpf_insn insns[] = {
             {BPF_ALU64 | BPF_MOV | BPF_X, BPF_REG_6, BPF_REG_1, 0, 0},
@@ -278,6 +279,7 @@ private:
             {BPF_ALU64 | BPF_ADD | BPF_K, BPF_REG_3, 0, 0, -8},
             {BPF_ALU64 | BPF_MOV | BPF_K, BPF_REG_4, 0, 0, 0},
             {BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_sk_redirect_hash},
+            {BPF_ALU64 | BPF_MOV | BPF_K, BPF_REG_0, 0, 0, SK_PASS},
             {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
         };
 

@@ -339,21 +339,31 @@ public:
         if (closed) return;
         if (sockmap_active_) {
             const bool progressed = sync_sockmap_stats(now_ms);
-            if (!progressed && (fd_has_rx_ready(client_fd_) ||
-                                fd_has_rx_ready(target_fd_))) {
+            if (progressed) {
+                sockmap_stuck_ticks_ = 0;
+            } else if (now_ms - sockmap_attached_ms_ >= 2000 &&
+                       (fd_has_rx_ready(client_fd_) ||
+                        fd_has_rx_ready(target_fd_))) {
                 // Belt-and-suspenders guard against pre-queued bytes stuck in
                 // sk_receive_queue on an idle ping-pong stream after attach.
-                exit_sockmap();
-                if (!client_eof_) {
-                    pump_uplink(shard, now_ms, /*only_buffered=*/false);
-                    if (closed) return;
+                // Require >= 2s age AND two consecutive idle ticks with unread
+                // bytes so we NEVER detach mid-handshake or race an active
+                // `sk_psock_backlog` redirect!
+                if (++sockmap_stuck_ticks_ >= 2) {
+                    exit_sockmap();
+                    if (!client_eof_) {
+                        pump_uplink(shard, now_ms, /*only_buffered=*/false);
+                        if (closed) return;
+                    }
+                    if (!target_eof_) {
+                        pump_downlink(shard, now_ms);
+                        if (closed) return;
+                    }
+                    maybe_finish_or_update(shard);
+                    return;
                 }
-                if (!target_eof_) {
-                    pump_downlink(shard, now_ms);
-                    if (closed) return;
-                }
-                maybe_finish_or_update(shard);
-                return;
+            } else {
+                sockmap_stuck_ticks_ = 0;
             }
         }
         if (now_ms - last_activity_ms_ >= idle_timeout_ms_) {
@@ -439,8 +449,7 @@ private:
     void kick_client_tx(vl::VlessRelayShard& shard) noexcept {
         if (closed || client_send_inflight_) return;
         if (!client_pbuf_q_.empty()) {
-            const size_t cnt = std::min<size_t>(
-                client_pbuf_q_.size(), vl::VlessRelayShard::kMaxSendOpIovs);
+            const size_t cnt = client_pbuf_q_.size();
             struct iovec iovs[vl::VlessRelayShard::kMaxSendOpIovs];
             uint16_t bids[vl::VlessRelayShard::kMaxSendOpIovs];
             for (size_t i = 0; i < cnt; ++i) {
@@ -448,45 +457,25 @@ private:
                 iovs[i].iov_len = client_pbuf_q_[i].len;
                 bids[i] = client_pbuf_q_[i].bid;
             }
-            for (size_t i = cnt; i < client_pbuf_q_.size(); ++i) {
-                client_pbuf_q_[i - cnt] = client_pbuf_q_[i];
-            }
-            for (size_t i = 0; i < cnt; ++i) client_pbuf_q_.pop_back();
-            if (shard.submit_proactor_send_pbuf_batch(
-                    client_fd_, iovs, bids, cnt, this,
-                    &on_proactor_send_trampoline)) {
-                client_send_inflight_ = true;
-                return;
-            }
+            client_pbuf_q_.clear();
+            // Direct non-blocking scatter `::sendmsg` out of sealed PBUF_RING
+            // slots + immediate recycle avoids a second `IORING_OP_SENDMSG`
+            // SQE/CQE round-trip and eliminates `client_send_inflight_` stalls
+            // over 1500B-MTU real WAN!
+            const bool ok = sendmsg_iov_or_buffer(
+                client_fd_, client_tx_pending_, iovs, cnt);
             for (size_t i = 0; i < cnt; ++i) {
-                const bool ok = send_or_buffer(
-                    client_fd_, client_tx_pending_,
-                    static_cast<const uint8_t*>(iovs[i].iov_base), iovs[i].iov_len);
                 shard.recycle_pbuf(bids[i]);
-                if (!ok) {
-                    for (size_t j = i + 1; j < cnt; ++j) shard.recycle_pbuf(bids[j]);
-                    teardown(shard);
-                    return;
-                }
+            }
+            if (!ok) {
+                teardown(shard);
+                return;
             }
         }
         if (!client_tx_pending_.empty()) {
-            struct iovec iov[2];
-            int niov = client_tx_pending_.readable_iov(iov);
-            if (niov > 0) {
-                const uint32_t take = static_cast<uint32_t>(
-                    std::min<size_t>(iov[0].iov_len, 65536u));
-                if (shard.submit_proactor_send_copy(
-                        client_fd_, static_cast<const uint8_t*>(iov[0].iov_base),
-                        take, this, &on_proactor_send_trampoline)) {
-                    client_tx_pending_.consume(take);
-                    client_send_inflight_ = true;
-                    return;
-                }
-                if (!flush_ring(client_fd_, client_tx_pending_)) {
-                    teardown(shard);
-                    return;
-                }
+            if (!flush_ring(client_fd_, client_tx_pending_)) {
+                teardown(shard);
+                return;
             }
         }
     }
@@ -494,8 +483,7 @@ private:
     void kick_target_tx(vl::VlessRelayShard& shard) noexcept {
         if (closed || target_send_inflight_) return;
         if (!target_pbuf_q_.empty()) {
-            const size_t cnt = std::min<size_t>(
-                target_pbuf_q_.size(), vl::VlessRelayShard::kMaxSendOpIovs);
+            const size_t cnt = target_pbuf_q_.size();
             struct iovec iovs[vl::VlessRelayShard::kMaxSendOpIovs];
             uint16_t bids[vl::VlessRelayShard::kMaxSendOpIovs];
             for (size_t i = 0; i < cnt; ++i) {
@@ -503,45 +491,21 @@ private:
                 iovs[i].iov_len = target_pbuf_q_[i].len;
                 bids[i] = target_pbuf_q_[i].bid;
             }
-            for (size_t i = cnt; i < target_pbuf_q_.size(); ++i) {
-                target_pbuf_q_[i - cnt] = target_pbuf_q_[i];
-            }
-            for (size_t i = 0; i < cnt; ++i) target_pbuf_q_.pop_back();
-            if (shard.submit_proactor_send_pbuf_batch(
-                    target_fd_, iovs, bids, cnt, this,
-                    &on_proactor_send_trampoline)) {
-                target_send_inflight_ = true;
-                return;
-            }
+            target_pbuf_q_.clear();
+            const bool ok = sendmsg_iov_or_buffer(
+                target_fd_, target_tx_pending_, iovs, cnt);
             for (size_t i = 0; i < cnt; ++i) {
-                const bool ok = send_or_buffer(
-                    target_fd_, target_tx_pending_,
-                    static_cast<const uint8_t*>(iovs[i].iov_base), iovs[i].iov_len);
                 shard.recycle_pbuf(bids[i]);
-                if (!ok) {
-                    for (size_t j = i + 1; j < cnt; ++j) shard.recycle_pbuf(bids[j]);
-                    teardown(shard);
-                    return;
-                }
+            }
+            if (!ok) {
+                teardown(shard);
+                return;
             }
         }
         if (!target_tx_pending_.empty()) {
-            struct iovec iov[2];
-            int niov = target_tx_pending_.readable_iov(iov);
-            if (niov > 0) {
-                const uint32_t take = static_cast<uint32_t>(
-                    std::min<size_t>(iov[0].iov_len, 65536u));
-                if (shard.submit_proactor_send_copy(
-                        target_fd_, static_cast<const uint8_t*>(iov[0].iov_base),
-                        take, this, &on_proactor_send_trampoline)) {
-                    target_tx_pending_.consume(take);
-                    target_send_inflight_ = true;
-                    return;
-                }
-                if (!flush_ring(target_fd_, target_tx_pending_)) {
-                    teardown(shard);
-                    return;
-                }
+            if (!flush_ring(target_fd_, target_tx_pending_)) {
+                teardown(shard);
+                return;
             }
         }
     }
@@ -1091,6 +1055,54 @@ private:
         return true;
     }
 
+    // Scatter-writes `iov[0..cnt)` via non-blocking `::sendmsg` (`MSG_NOSIGNAL |
+    // MSG_DONTWAIT`), spilling only unwritten tail bytes into `ring`.
+    static bool sendmsg_iov_or_buffer(int fd, ContiguousByteRing& ring,
+                                      struct iovec* iov, size_t cnt) noexcept {
+        if (cnt == 0) return true;
+        if (!ring.empty()) {
+            for (size_t i = 0; i < cnt; ++i) {
+                ring.append(static_cast<const uint8_t*>(iov[i].iov_base),
+                            iov[i].iov_len);
+            }
+            return flush_ring(fd, ring);
+        }
+        size_t idx = 0;
+        const int fl = vl::vless_send_flags();
+        while (idx < cnt) {
+            struct msghdr mh{};
+            mh.msg_iov = iov + idx;
+            mh.msg_iovlen = cnt - idx;
+            ssize_t w = ::sendmsg(fd, &mh, fl);
+            if (w > 0) {
+                size_t rem = static_cast<size_t>(w);
+                while (idx < cnt && rem > 0) {
+                    if (rem >= iov[idx].iov_len) {
+                        rem -= iov[idx].iov_len;
+                        ++idx;
+                    } else {
+                        iov[idx].iov_base =
+                            static_cast<uint8_t*>(iov[idx].iov_base) + rem;
+                        iov[idx].iov_len -= rem;
+                        rem = 0;
+                    }
+                }
+                continue;
+            }
+            if (w == 0) return false;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                for (size_t i = idx; i < cnt; ++i) {
+                    ring.append(static_cast<const uint8_t*>(iov[i].iov_base),
+                                iov[i].iov_len);
+                }
+                return true;
+            }
+            return false;
+        }
+        return true;
+    }
+
     // Writes scatter iov[0..cnt) to `fd`, spilling unwritten remainder into `ring`.
     static bool writev_or_buffer(int fd, ContiguousByteRing& ring,
                                  struct iovec* iov, int cnt) noexcept {
@@ -1178,6 +1190,10 @@ private:
                      vl::VlessRelayShard& shard) noexcept {
         if (closed) return;
         if (sockmap_active_) {
+            // Ignore any stale pre-attach kEvRead/kEvWrite event still in the
+            // current `epoll_wait` / `ready_polls` batch! Only detach on genuine
+            // peer half-close or error (POLLRDHUP / POLLHUP / POLLERR).
+            if ((events & vl::kEvErr) == 0) return;
             // Peer half-closed (POLLRDHUP / POLLHUP) or errored (POLLERR):
             // detach from kernel SOCKHASH and drain via normal ::splice() so
             // residual buffered bytes and TCP half-close complete losslessly.
@@ -1354,10 +1370,6 @@ private:
             if (outer_write_direct_) {
                 if (client_send_inflight_ || !client_pbuf_q_.empty()) break;
                 if (!client_tx_pending_.empty()) {
-                    if (shard.has_proactor()) {
-                        kick_client_tx(shard);
-                        break;
-                    }
                     if (!flush_ring(client_fd_, client_tx_pending_)) {
                         teardown(shard);
                         return;
@@ -1522,10 +1534,6 @@ private:
                 if (only_buffered) break;
                 if (target_send_inflight_ || !target_pbuf_q_.empty()) break;
                 if (!target_tx_pending_.empty()) {
-                    if (shard.has_proactor()) {
-                        kick_target_tx(shard);
-                        break;
-                    }
                     if (!flush_ring(target_fd_, target_tx_pending_)) {
                         teardown(shard);
                         return;
@@ -1849,6 +1857,8 @@ private:
         }
         sockmap_attempted_ = true;
         sockmap_active_ = true;
+        sockmap_attached_ms_ = vl::reactor_now_ms();
+        sockmap_stuck_ticks_ = 0;
         sockmap_last_up_ = 0;
         sockmap_last_dn_ = 0;
         shard.mod_fd(client_fd_, vl::kEvCloseOnly);
@@ -1988,6 +1998,8 @@ private:
     bool splice_up_inflight_{false};
     bool sockmap_active_{false};
     bool sockmap_attempted_{false};
+    int64_t sockmap_attached_ms_{0};
+    uint8_t sockmap_stuck_ticks_{0};
     uint64_t sockmap_cookie_c_{0};
     uint64_t sockmap_cookie_t_{0};
     uint64_t sockmap_last_up_{0};
@@ -4163,12 +4175,14 @@ void VlessXhttpReactorSession::on_fd_event(int fd, uint32_t events, int64_t now_
         bool write_err = false;
         {
             std::lock_guard<std::mutex> lk(tx_mu_);
+            size_t drained = 0;
             while (!target_tx_pending_.empty()) {
                 struct iovec iov[2];
                 int niov = target_tx_pending_.readable_iov(iov);
                 ssize_t w = ::writev(target_fd_, iov, niov);
                 if (w > 0) {
                     target_tx_pending_.consume(static_cast<size_t>(w));
+                    drained += static_cast<size_t>(w);
                     continue;
                 }
                 if (w < 0 && errno == EINTR) continue;
@@ -4184,6 +4198,11 @@ void VlessXhttpReactorSession::on_fd_event(int fd, uint32_t events, int64_t now_
                     target_shut_wr_ = true;
                     ::shutdown(target_fd_, SHUT_WR);
                 }
+            } else if (drained > 0 && unacked_h2_rx_ > 0 &&
+                       target_tx_pending_.size() <= 512 * 1024) {
+                to_refund = static_cast<uint32_t>(
+                    std::min<size_t>(drained, unacked_h2_rx_));
+                unacked_h2_rx_ -= to_refund;
             }
         }
         if (write_err) {
