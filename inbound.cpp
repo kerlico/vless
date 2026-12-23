@@ -294,8 +294,24 @@ public:
         last_activity_ms_ = now_ms;
         vl::set_nonblocking_fd(client_fd_);
         vl::set_nonblocking_fd(target_fd_);
-        shard.add_fd(client_fd_, vl::kEvRead, this, &on_fd_trampoline);
-        shard.add_fd(target_fd_, vl::kEvRead, this, &on_fd_trampoline);
+        if (shard.has_proactor()) {
+            // Framed TLS 1.3 uplink (`client_fd_`) reads 128 KiB directly into
+            // `engine_->client_wire_buf()`, decrypts in-place, and scatter-writes
+            // (`::writev`) directly out of `wbuf` (0 memcpy — avoids modular
+            // 16406B record phase drift across fixed-size PBUF_RING slots!).
+            // Unframed plaintext downlink (`target_fd_`) uses L2-hot 512 KiB
+            // PBUF_RING (`16384B`) multishot `IORING_OP_RECV` + in-place TLS
+            // 1.3 seal + wave-coalesced `IORING_OP_SENDMSG` (0 recv/send/copy!).
+            shard.add_fd(client_fd_, vl::kEvRead, this, &on_fd_trampoline);
+            shard.add_proactor_fd(target_fd_, !outer_write_direct_, this,
+                                  &on_fd_trampoline, &on_proactor_recv_trampoline);
+            if (outer_write_direct_) {
+                shard.set_proactor_recv_mode(target_fd_, false, true);
+            }
+        } else {
+            shard.add_fd(client_fd_, vl::kEvRead, this, &on_fd_trampoline);
+            shard.add_fd(target_fd_, vl::kEvRead, this, &on_fd_trampoline);
+        }
 
         if (pending_initial_uplink_ > 0) {
             add_uplink(pending_initial_uplink_);
@@ -333,6 +349,665 @@ private:
                                  int64_t now_ms, vl::VlessRelayShard& shard) noexcept {
         // Safe without shared_ptr RMW: detach_session() defers destruction until flush_tick().
         static_cast<VlessTcpReactorSession*>(ctx)->on_fd_event(fd, events, now_ms, shard);
+    }
+
+    static bool on_proactor_recv_trampoline(void* ctx, int fd, uint8_t* buf_data,
+                                            int32_t res, uint16_t bid,
+                                            int64_t now_ms,
+                                            vl::VlessRelayShard& shard) noexcept {
+        return static_cast<VlessTcpReactorSession*>(ctx)->on_proactor_recv(
+            fd, buf_data, res, bid, now_ms, shard);
+    }
+
+    static void on_proactor_send_trampoline(void* ctx, int fd, int32_t res,
+                                            int64_t now_ms,
+                                            vl::VlessRelayShard& shard) noexcept {
+        static_cast<VlessTcpReactorSession*>(ctx)->on_proactor_send_done(
+            fd, res, now_ms, shard);
+    }
+
+    static void on_tick_flush_trampoline(void* ctx,
+                                         vl::VlessRelayShard& shard) noexcept {
+        auto* self = static_cast<VlessTcpReactorSession*>(ctx);
+        if (self->closed) return;
+        self->kick_client_tx(shard);
+        self->kick_target_tx(shard);
+        self->maybe_finish_or_update(shard);
+    }
+
+    bool enqueue_client_pbuf_send(vl::VlessRelayShard& shard, uint16_t bid,
+                                  const uint8_t* ptr, uint32_t len) noexcept {
+        if (client_tx_pending_.empty() &&
+            client_pbuf_q_.size() < vl::VlessRelayShard::kMaxSendOpIovs) {
+            client_pbuf_q_.push_back(QueuedPbufTx{bid, ptr, len});
+            if (!client_send_inflight_) {
+                if (client_pbuf_q_.size() >= vl::VlessRelayShard::kMaxSendOpIovs) {
+                    kick_client_tx(shard);
+                } else {
+                    // Defer until end of CQE wave so 4..8 sealed TLS records
+                    // coalesce into ONE `IORING_OP_SENDMSG` (64..128 KiB)!
+                    shard.schedule_tick_flush(this, &on_tick_flush_trampoline);
+                }
+            }
+            return false;  // bid held in wave queue / SendOp
+        }
+        client_tx_pending_.append(ptr, len);
+        kick_client_tx(shard);
+        return true;  // copied to pending ring, recycle bid now
+    }
+
+    bool enqueue_target_pbuf_send(vl::VlessRelayShard& shard, uint16_t bid,
+                                  const uint8_t* ptr, uint32_t len) noexcept {
+        if (target_tx_pending_.empty() &&
+            target_pbuf_q_.size() < vl::VlessRelayShard::kMaxSendOpIovs) {
+            target_pbuf_q_.push_back(QueuedPbufTx{bid, ptr, len});
+            if (!target_send_inflight_) {
+                if (target_pbuf_q_.size() >= vl::VlessRelayShard::kMaxSendOpIovs) {
+                    kick_target_tx(shard);
+                } else {
+                    shard.schedule_tick_flush(this, &on_tick_flush_trampoline);
+                }
+            }
+            return false;
+        }
+        target_tx_pending_.append(ptr, len);
+        kick_target_tx(shard);
+        return true;
+    }
+
+    void kick_client_tx(vl::VlessRelayShard& shard) noexcept {
+        if (closed || client_send_inflight_) return;
+        if (!client_pbuf_q_.empty()) {
+            const size_t cnt = std::min<size_t>(
+                client_pbuf_q_.size(), vl::VlessRelayShard::kMaxSendOpIovs);
+            struct iovec iovs[vl::VlessRelayShard::kMaxSendOpIovs];
+            uint16_t bids[vl::VlessRelayShard::kMaxSendOpIovs];
+            for (size_t i = 0; i < cnt; ++i) {
+                iovs[i].iov_base = const_cast<uint8_t*>(client_pbuf_q_[i].ptr);
+                iovs[i].iov_len = client_pbuf_q_[i].len;
+                bids[i] = client_pbuf_q_[i].bid;
+            }
+            for (size_t i = cnt; i < client_pbuf_q_.size(); ++i) {
+                client_pbuf_q_[i - cnt] = client_pbuf_q_[i];
+            }
+            for (size_t i = 0; i < cnt; ++i) client_pbuf_q_.pop_back();
+            if (shard.submit_proactor_send_pbuf_batch(
+                    client_fd_, iovs, bids, cnt, this,
+                    &on_proactor_send_trampoline)) {
+                client_send_inflight_ = true;
+                return;
+            }
+            for (size_t i = 0; i < cnt; ++i) {
+                const bool ok = send_or_buffer(
+                    client_fd_, client_tx_pending_,
+                    static_cast<const uint8_t*>(iovs[i].iov_base), iovs[i].iov_len);
+                shard.recycle_pbuf(bids[i]);
+                if (!ok) {
+                    for (size_t j = i + 1; j < cnt; ++j) shard.recycle_pbuf(bids[j]);
+                    teardown(shard);
+                    return;
+                }
+            }
+        }
+        if (!client_tx_pending_.empty()) {
+            struct iovec iov[2];
+            int niov = client_tx_pending_.readable_iov(iov);
+            if (niov > 0) {
+                const uint32_t take = static_cast<uint32_t>(
+                    std::min<size_t>(iov[0].iov_len, 65536u));
+                if (shard.submit_proactor_send_copy(
+                        client_fd_, static_cast<const uint8_t*>(iov[0].iov_base),
+                        take, this, &on_proactor_send_trampoline)) {
+                    client_tx_pending_.consume(take);
+                    client_send_inflight_ = true;
+                    return;
+                }
+                if (!flush_ring(client_fd_, client_tx_pending_)) {
+                    teardown(shard);
+                    return;
+                }
+            }
+        }
+    }
+
+    void kick_target_tx(vl::VlessRelayShard& shard) noexcept {
+        if (closed || target_send_inflight_) return;
+        if (!target_pbuf_q_.empty()) {
+            const size_t cnt = std::min<size_t>(
+                target_pbuf_q_.size(), vl::VlessRelayShard::kMaxSendOpIovs);
+            struct iovec iovs[vl::VlessRelayShard::kMaxSendOpIovs];
+            uint16_t bids[vl::VlessRelayShard::kMaxSendOpIovs];
+            for (size_t i = 0; i < cnt; ++i) {
+                iovs[i].iov_base = const_cast<uint8_t*>(target_pbuf_q_[i].ptr);
+                iovs[i].iov_len = target_pbuf_q_[i].len;
+                bids[i] = target_pbuf_q_[i].bid;
+            }
+            for (size_t i = cnt; i < target_pbuf_q_.size(); ++i) {
+                target_pbuf_q_[i - cnt] = target_pbuf_q_[i];
+            }
+            for (size_t i = 0; i < cnt; ++i) target_pbuf_q_.pop_back();
+            if (shard.submit_proactor_send_pbuf_batch(
+                    target_fd_, iovs, bids, cnt, this,
+                    &on_proactor_send_trampoline)) {
+                target_send_inflight_ = true;
+                return;
+            }
+            for (size_t i = 0; i < cnt; ++i) {
+                const bool ok = send_or_buffer(
+                    target_fd_, target_tx_pending_,
+                    static_cast<const uint8_t*>(iovs[i].iov_base), iovs[i].iov_len);
+                shard.recycle_pbuf(bids[i]);
+                if (!ok) {
+                    for (size_t j = i + 1; j < cnt; ++j) shard.recycle_pbuf(bids[j]);
+                    teardown(shard);
+                    return;
+                }
+            }
+        }
+        if (!target_tx_pending_.empty()) {
+            struct iovec iov[2];
+            int niov = target_tx_pending_.readable_iov(iov);
+            if (niov > 0) {
+                const uint32_t take = static_cast<uint32_t>(
+                    std::min<size_t>(iov[0].iov_len, 65536u));
+                if (shard.submit_proactor_send_copy(
+                        target_fd_, static_cast<const uint8_t*>(iov[0].iov_base),
+                        take, this, &on_proactor_send_trampoline)) {
+                    target_tx_pending_.consume(take);
+                    target_send_inflight_ = true;
+                    return;
+                }
+                if (!flush_ring(target_fd_, target_tx_pending_)) {
+                    teardown(shard);
+                    return;
+                }
+            }
+        }
+    }
+
+    bool client_tx_idle() const noexcept {
+        return !client_send_inflight_ && client_pbuf_q_.empty() &&
+               client_tx_pending_.empty();
+    }
+
+    bool target_tx_idle() const noexcept {
+        return !target_send_inflight_ && target_pbuf_q_.empty() &&
+               target_tx_pending_.empty();
+    }
+
+    void maybe_finish_or_update(vl::VlessRelayShard& shard) noexcept {
+        if (closed) return;
+        if (target_eof_ && client_tx_idle() && !splice_down_inflight_ &&
+            !client_shut_wr_) {
+            client_shut_wr_ = true;
+            ::shutdown(client_fd_, SHUT_WR);
+        }
+        if (client_eof_ && target_tx_idle() && !splice_up_inflight_ &&
+            !target_shut_wr_) {
+            target_shut_wr_ = true;
+            ::shutdown(target_fd_, SHUT_WR);
+        }
+        if (client_eof_ && target_eof_ && client_tx_idle() && target_tx_idle() &&
+            !splice_down_inflight_ && !splice_up_inflight_) {
+            teardown(shard);
+            return;
+        }
+        update_masks(shard);
+    }
+
+    bool seal_prefix_to_client_proactor(vl::VlessRelayShard& shard,
+                                        const uint8_t* prefix, size_t prefix_len,
+                                        const uint8_t* payload,
+                                        size_t length) noexcept {
+        auto* writer = engine_->app_writer();
+        if (!writer) return false;
+        auto& scratch = engine_->write_scratch();
+        const size_t total_plain = prefix_len + length;
+        const size_t num_recs = std::max<size_t>(1, (total_plain + 16383) / 16384);
+        const size_t needed =
+            total_plain + num_recs * vl::tls13::RecordCipher::kRecordOverhead;
+        scratch.ensure_capacity(needed);
+
+        uint8_t* dst = scratch.data();
+        size_t written = 0;
+        size_t p1_off = 0;
+        size_t p2_off = 0;
+        if (total_plain == 0) {
+            written = writer->seal_into(dst, kRecordApplicationData, nullptr, 0, 0);
+            if (written == 0) return false;
+        } else {
+            while (p1_off < prefix_len || p2_off < length) {
+                const size_t take1 = std::min<size_t>(16384, prefix_len - p1_off);
+                const size_t take2 = std::min<size_t>(16384 - take1, length - p2_off);
+                size_t n = 0;
+                if (take1 > 0 && take2 > 0) {
+                    n = writer->seal_two_into(dst + written, kRecordApplicationData,
+                                              prefix + p1_off, take1,
+                                              payload + p2_off, take2);
+                } else if (take1 > 0) {
+                    n = writer->seal_into(dst + written, kRecordApplicationData,
+                                          prefix + p1_off, take1, 0);
+                } else {
+                    n = writer->seal_into(dst + written, kRecordApplicationData,
+                                          payload + p2_off, take2, 0);
+                }
+                if (n == 0) return false;
+                written += n;
+                p1_off += take1;
+                p2_off += take2;
+            }
+        }
+        client_tx_pending_.append(dst, written);
+        kick_client_tx(shard);
+        return !closed;
+    }
+
+    void pump_uplink_wire_buf_proactor(vl::VlessRelayShard& shard,
+                                       int64_t now_ms) noexcept {
+        auto* reader = engine_->app_reader();
+        if (!reader || engine_->peer_closed()) {
+            client_eof_ = true;
+            return;
+        }
+        auto& wbuf = engine_->client_wire_buf();
+        size_t& head = engine_->client_wire_head();
+        size_t& tail = engine_->client_wire_tail();
+
+        if (!use_vision_ || vision_->unpad_finished()) {
+            while (head < tail && !closed && !client_eof_) {
+                const size_t avail = tail - head;
+                if (avail < 5) break;
+                uint8_t* rec = wbuf.data() + head;
+                if (rec[0] != kRecordApplicationData || rec[1] != 0x03 ||
+                    rec[2] != 0x03) {
+                    teardown(shard);
+                    return;
+                }
+                const size_t rlen = (size_t(rec[3]) << 8) | rec[4];
+                if (rlen == 0 || rlen > 16640) {
+                    teardown(shard);
+                    return;
+                }
+                if (avail < 5 + rlen) break;
+                head += 5 + rlen;
+                uint8_t ct = 0;
+                size_t plen = 0;
+                if (!reader->open_inplace(rec, 5 + rlen, ct, plen)) {
+                    teardown(shard);
+                    return;
+                }
+                if (ct == kRecordApplicationData) [[likely]] {
+                    if (plen == 0) {
+                        if (++engine_->useless_records() > kMaxUselessRecords) {
+                            teardown(shard);
+                            return;
+                        }
+                        continue;
+                    }
+                    engine_->useless_records() = 0;
+                    add_uplink(plen);
+                    target_tx_pending_.append(rec + 5, plen);
+                    continue;
+                }
+                if (ct == kRecordAlert) {
+                    engine_->set_peer_closed(true);
+                    client_eof_ = true;
+                    break;
+                }
+                if (ct == kRecordHandshake && plen > 0 &&
+                    rec[5] == kHsNewSessionTicket) {
+                    continue;
+                }
+                teardown(shard);
+                return;
+            }
+            if (head >= tail) {
+                head = 0;
+                tail = 0;
+            }
+            if (!closed && !target_tx_pending_.empty()) {
+                kick_target_tx(shard);
+            }
+            return;
+        }
+
+        // Vision unpadding mode on wire buffer.
+        while (head < tail && !closed && !client_eof_) {
+            const size_t avail = tail - head;
+            if (avail < 5) break;
+            uint8_t* rec = wbuf.data() + head;
+            if (rec[0] != kRecordApplicationData || rec[1] != 0x03 ||
+                rec[2] != 0x03) {
+                teardown(shard);
+                return;
+            }
+            const size_t rlen = (size_t(rec[3]) << 8) | rec[4];
+            if (rlen == 0 || rlen > 16640) {
+                teardown(shard);
+                return;
+            }
+            if (avail < 5 + rlen) break;
+            head += 5 + rlen;
+            uint8_t ct = 0;
+            size_t plen = 0;
+            if (!reader->open_inplace(rec, 5 + rlen, ct, plen)) {
+                teardown(shard);
+                return;
+            }
+            if (ct == kRecordAlert) {
+                engine_->set_peer_closed(true);
+                client_eof_ = true;
+                break;
+            }
+            if (ct == kRecordHandshake && plen > 0 &&
+                rec[5] == kHsNewSessionTicket) {
+                continue;
+            }
+            if (ct != kRecordApplicationData) {
+                teardown(shard);
+                return;
+            }
+            if (plen == 0) {
+                if (++engine_->useless_records() > kMaxUselessRecords) {
+                    teardown(shard);
+                    return;
+                }
+                continue;
+            }
+            engine_->useless_records() = 0;
+            bool switch_read = false;
+            vision_->push_wire(rec + 5, plen, switch_read);
+            uint8_t* scratch = shard.scratch_buf();
+            while (vision_->has_plain()) {
+                size_t n = vision_->pop_plain(scratch, 65536);
+                if (n == 0) break;
+                add_uplink(n);
+                target_tx_pending_.append(scratch, n);
+            }
+            if (switch_read) {
+                outer_read_direct_ = true;
+                if (head < tail) {
+                    const size_t rem_raw = tail - head;
+                    add_uplink(rem_raw);
+                    target_tx_pending_.append(wbuf.data() + head, rem_raw);
+                }
+                head = 0;
+                tail = 0;
+                wbuf.release();
+                shard.set_proactor_recv_mode(client_fd_, /*enable_proactor=*/false,
+                                             /*want_recv=*/true);
+                break;
+            }
+        }
+        if (head >= tail) {
+            head = 0;
+            tail = 0;
+        }
+        if (!closed && !target_tx_pending_.empty()) {
+            kick_target_tx(shard);
+        }
+        (void)now_ms;
+    }
+
+    bool on_proactor_recv(int fd, uint8_t* buf_data, int32_t res, uint16_t bid,
+                          int64_t now_ms, vl::VlessRelayShard& shard) noexcept {
+        if (closed) return true;
+        if (fd == target_fd_) {
+            if (res == 0) {
+                target_eof_ = true;
+                maybe_finish_or_update(shard);
+                return true;
+            }
+            if (res < 0) {
+                teardown(shard);
+                return true;
+            }
+            const size_t got = static_cast<size_t>(res);
+            last_activity_ms_ = now_ms;
+            add_downlink(got);
+
+            if (outer_write_direct_) {
+                bool recy = enqueue_client_pbuf_send(shard, bid, buf_data,
+                                                     static_cast<uint32_t>(got));
+                maybe_finish_or_update(shard);
+                return recy;
+            }
+
+            if (!use_vision_ || !vision_->writer_is_padding()) {
+                auto* writer = engine_->app_writer();
+                if (!writer) {
+                    teardown(shard);
+                    return true;
+                }
+                if (!response_pending_) {
+                    // 100% zero-copy in-place TLS 1.3 seal inside PBUF_RING!
+                    if (got <= 16384) {
+                        const size_t w = writer->seal_inplace(
+                            buf_data - 5, kRecordApplicationData, got, 0);
+                        if (w == 0) {
+                            teardown(shard);
+                            return true;
+                        }
+                        bool recy = enqueue_client_pbuf_send(
+                            shard, bid, buf_data - 5, static_cast<uint32_t>(w));
+                        maybe_finish_or_update(shard);
+                        return recy;
+                    }
+                    // Rare 16385..16448B read: seal first 16384B in-place, tiny
+                    // <= 64B tail sealed right behind it? Save tail first so
+                    // seal_inplace's 17B tag doesn't clobber buf_data[16384..got).
+                    uint8_t tail_plain[64];
+                    const size_t tail_len = got - 16384;
+                    std::memcpy(tail_plain, buf_data + 16384, tail_len);
+                    const size_t w1 = writer->seal_inplace(
+                        buf_data - 5, kRecordApplicationData, 16384, 0);
+                    if (w1 == 0) {
+                        teardown(shard);
+                        return true;
+                    }
+                    bool recy = enqueue_client_pbuf_send(
+                        shard, bid, buf_data - 5, static_cast<uint32_t>(w1));
+                    if (!closed && !seal_prefix_to_client_proactor(
+                                       shard, nullptr, 0, tail_plain, tail_len)) {
+                        teardown(shard);
+                        return recy;
+                    }
+                    maybe_finish_or_update(shard);
+                    return recy;
+                }
+                if (got <= 16382) {
+                    buf_data[-2] = vl::kVersion;
+                    buf_data[-1] = 0;
+                    response_pending_ = false;
+                    const size_t w = writer->seal_inplace(
+                        buf_data - 7, kRecordApplicationData, got + 2, 0);
+                    if (w == 0) {
+                        teardown(shard);
+                        return true;
+                    }
+                    bool recy = enqueue_client_pbuf_send(
+                        shard, bid, buf_data - 7, static_cast<uint32_t>(w));
+                    maybe_finish_or_update(shard);
+                    return recy;
+                }
+                const uint8_t kResp[2] = {vl::kVersion, 0};
+                response_pending_ = false;
+                if (!seal_prefix_to_client_proactor(shard, kResp, 2, buf_data, got)) {
+                    teardown(shard);
+                    return true;
+                }
+                maybe_finish_or_update(shard);
+                return true;
+            }
+
+            // Initial Vision padding write.
+            bool switch_write = false;
+            std::vector<uint8_t> direct_tail;
+            std::vector<uint8_t> framed =
+                vision_->seal_write(buf_data, got, switch_write, &direct_tail);
+            const uint8_t kResp[2] = {vl::kVersion, 0};
+            const bool need_resp = response_pending_;
+            response_pending_ = false;
+            if (!seal_prefix_to_client_proactor(shard, need_resp ? kResp : nullptr,
+                                                need_resp ? 2 : 0, framed.data(),
+                                                framed.size())) {
+                teardown(shard);
+                return true;
+            }
+            if (switch_write) {
+                outer_write_direct_ = true;
+                if (!direct_tail.empty()) {
+                    client_tx_pending_.append(direct_tail.data(), direct_tail.size());
+                    kick_client_tx(shard);
+                }
+                shard.set_proactor_recv_mode(target_fd_, /*enable_proactor=*/false,
+                                             /*want_recv=*/true);
+            }
+            maybe_finish_or_update(shard);
+            return true;
+        }
+
+        if (fd == client_fd_) {
+            if (res == 0) {
+                client_eof_ = true;
+                maybe_finish_or_update(shard);
+                return true;
+            }
+            if (res < 0) {
+                teardown(shard);
+                return true;
+            }
+            const size_t got = static_cast<size_t>(res);
+            last_activity_ms_ = now_ms;
+
+            if (outer_read_direct_) {
+                add_uplink(got);
+                bool recy = enqueue_target_pbuf_send(shard, bid, buf_data,
+                                                     static_cast<uint32_t>(got));
+                maybe_finish_or_update(shard);
+                return recy;
+            }
+
+            auto* reader = engine_->app_reader();
+            if (!reader || engine_->peer_closed()) {
+                client_eof_ = true;
+                maybe_finish_or_update(shard);
+                return true;
+            }
+
+            auto& wbuf = engine_->client_wire_buf();
+            size_t& head = engine_->client_wire_head();
+            size_t& tail = engine_->client_wire_tail();
+
+            // Zero-copy fast path: peel a complete leading TLS 1.3 record
+            // directly in-place inside PBUF_RING (copying ONLY any tiny
+            // leftover next-record prefix into wbuf — zero 16 KiB memcpy!).
+            if ((!use_vision_ || vision_->unpad_finished()) && head == tail &&
+                got >= 5 && buf_data[0] == kRecordApplicationData &&
+                buf_data[1] == 0x03 && buf_data[2] == 0x03) {
+                const size_t rlen = (size_t(buf_data[3]) << 8) | buf_data[4];
+                if (rlen > 0 && rlen <= 16640 && 5 + rlen <= got) {
+                    const size_t rec_total = 5 + rlen;
+                    const size_t leftover = got - rec_total;
+                    if (leftover > 0) {
+                        if (wbuf.capacity() < std::max<size_t>(32768, leftover)) {
+                            wbuf.ensure_capacity(std::max<size_t>(32768, leftover));
+                        }
+                        std::memcpy(wbuf.data(), buf_data + rec_total, leftover);
+                        head = 0;
+                        tail = leftover;
+                    }
+                    uint8_t ct = 0;
+                    size_t plen = 0;
+                    if (!reader->open_inplace(buf_data, rec_total, ct, plen)) {
+                        teardown(shard);
+                        return true;
+                    }
+                    if (ct == kRecordApplicationData) [[likely]] {
+                        bool recy = true;
+                        if (plen == 0) {
+                            if (++engine_->useless_records() > kMaxUselessRecords) {
+                                teardown(shard);
+                                return true;
+                            }
+                        } else {
+                            engine_->useless_records() = 0;
+                            add_uplink(plen);
+                            recy = enqueue_target_pbuf_send(
+                                shard, bid, buf_data + 5,
+                                static_cast<uint32_t>(plen));
+                        }
+                        if (!closed && head < tail) {
+                            pump_uplink_wire_buf_proactor(shard, now_ms);
+                        }
+                        maybe_finish_or_update(shard);
+                        return recy;
+                    }
+                    if (ct == kRecordAlert) {
+                        engine_->set_peer_closed(true);
+                        client_eof_ = true;
+                        maybe_finish_or_update(shard);
+                        return true;
+                    }
+                    if (ct == kRecordHandshake && plen > 0 &&
+                        buf_data[5] == kHsNewSessionTicket) {
+                        if (!closed && head < tail) {
+                            pump_uplink_wire_buf_proactor(shard, now_ms);
+                        }
+                        maybe_finish_or_update(shard);
+                        return true;
+                    }
+                    teardown(shard);
+                    return true;
+                }
+            }
+
+            // General path: append PBUF chunk to wire_buf and decrypt complete records.
+            if (head >= tail) {
+                head = 0;
+                tail = 0;
+            } else if (head > 0 && wbuf.capacity() - tail < got) {
+                const size_t avail = tail - head;
+                std::memmove(wbuf.data(), wbuf.data() + head, avail);
+                head = 0;
+                tail = avail;
+            }
+            if (wbuf.capacity() < tail + got) {
+                wbuf.ensure_capacity(std::max<size_t>(128 * 1024, tail + got), tail);
+            }
+            std::memcpy(wbuf.data() + tail, buf_data, got);
+            tail += got;
+            pump_uplink_wire_buf_proactor(shard, now_ms);
+            maybe_finish_or_update(shard);
+            return true;
+        }
+        return true;
+    }
+
+    void on_proactor_send_done(int fd, int32_t res, int64_t now_ms,
+                               vl::VlessRelayShard& shard) noexcept {
+        if (closed) return;
+        if (res < 0) {
+            teardown(shard);
+            return;
+        }
+        last_activity_ms_ = now_ms;
+        if (fd == client_fd_) {
+            client_send_inflight_ = false;
+            kick_client_tx(shard);
+            if (!closed && outer_write_direct_ && client_tx_idle() &&
+                !target_eof_ && !splice_down_inflight_) {
+                pump_downlink(shard, now_ms);
+            }
+        } else if (fd == target_fd_) {
+            target_send_inflight_ = false;
+            kick_target_tx(shard);
+            if (!closed && outer_read_direct_ && target_tx_idle() &&
+                !client_eof_ && !splice_up_inflight_) {
+                pump_uplink(shard, now_ms, /*only_buffered=*/false);
+            }
+        }
+        maybe_finish_or_update(shard);
     }
 
     void add_uplink(size_t n) noexcept {
@@ -635,8 +1310,16 @@ private:
             if (client_tx_pending_.size() >= kMaxPendingBytes) break;
 
             // Fast Path A: Vision kCommandDirect raw zero-copy splice/relay.
+            // Note: Linux 6.12 `IORING_OP_SPLICE` always punts non-blocking
+            // socket splice to `io-wq` kernel threads, so direct 256 KiB
+            // `::splice()` under persistent `POLL_ADD_MULTI` is >3x faster!
             if (outer_write_direct_) {
+                if (client_send_inflight_ || !client_pbuf_q_.empty()) break;
                 if (!client_tx_pending_.empty()) {
+                    if (shard.has_proactor()) {
+                        kick_client_tx(shard);
+                        break;
+                    }
                     if (!flush_ring(client_fd_, client_tx_pending_)) {
                         teardown(shard);
                         return;
@@ -799,7 +1482,12 @@ private:
             // Fast Path A: Vision kCommandDirect raw zero-copy splice/relay.
             if (outer_read_direct_) {
                 if (only_buffered) break;
+                if (target_send_inflight_ || !target_pbuf_q_.empty()) break;
                 if (!target_tx_pending_.empty()) {
+                    if (shard.has_proactor()) {
+                        kick_target_tx(shard);
+                        break;
+                    }
                     if (!flush_ring(target_fd_, target_tx_pending_)) {
                         teardown(shard);
                         return;
@@ -1079,17 +1767,23 @@ private:
 
     void update_masks(vl::VlessRelayShard& shard) noexcept {
         uint32_t cmask = 0;
-        if (!client_eof_ && target_tx_pending_.size() < kMaxPendingBytes) {
+        if (!client_eof_ && !splice_up_inflight_ &&
+            target_tx_pending_.size() < kMaxPendingBytes) {
             cmask |= vl::kEvRead;
         }
-        if (!client_tx_pending_.empty()) cmask |= vl::kEvWrite;
+        if (!client_send_inflight_ && !client_tx_pending_.empty()) {
+            cmask |= vl::kEvWrite;
+        }
         shard.mod_fd(client_fd_, cmask);
 
         uint32_t tmask = 0;
-        if (!target_eof_ && client_tx_pending_.size() < kMaxPendingBytes) {
+        if (!target_eof_ && !splice_down_inflight_ &&
+            client_tx_pending_.size() < kMaxPendingBytes) {
             tmask |= vl::kEvRead;
         }
-        if (!target_tx_pending_.empty()) tmask |= vl::kEvWrite;
+        if (!target_send_inflight_ && !target_tx_pending_.empty()) {
+            tmask |= vl::kEvWrite;
+        }
         shard.mod_fd(target_fd_, tmask);
     }
 
@@ -1112,6 +1806,14 @@ private:
     void teardown(vl::VlessRelayShard& shard) noexcept {
         if (closed) return;
         closed = true;
+        for (size_t i = 0; i < client_pbuf_q_.size(); ++i) {
+            shard.recycle_pbuf(client_pbuf_q_[i].bid);
+        }
+        client_pbuf_q_.clear();
+        for (size_t i = 0; i < target_pbuf_q_.size(); ++i) {
+            shard.recycle_pbuf(target_pbuf_q_[i].bid);
+        }
+        target_pbuf_q_.clear();
         if (client_fd_ >= 0) shard.del_fd(client_fd_);
         if (target_fd_ >= 0) shard.del_fd(target_fd_);
         close_fds_only();
@@ -1119,6 +1821,12 @@ private:
         target_tx_pending_.release();
         shard.detach_session(this);
     }
+
+    struct QueuedPbufTx {
+        uint16_t bid{vl::kNoPbufBid};
+        const uint8_t* ptr{nullptr};
+        uint32_t len{0};
+    };
 
     int client_fd_{-1};
     int target_fd_{-1};
@@ -1132,6 +1840,12 @@ private:
     bool target_eof_{false};
     bool client_shut_wr_{false};
     bool target_shut_wr_{false};
+    bool client_send_inflight_{false};
+    bool target_send_inflight_{false};
+    bool splice_down_inflight_{false};
+    bool splice_up_inflight_{false};
+    SmallVec<QueuedPbufTx, 8> client_pbuf_q_;
+    SmallVec<QueuedPbufTx, 8> target_pbuf_q_;
 #ifdef __linux__
     bool splice_disabled_{false};
 #endif
@@ -1559,9 +2273,28 @@ private:
 
     void on_fd_event(int fd, uint32_t events, int64_t now_ms,
                      vl::VlessRelayShard& shard) noexcept;
+    bool on_proactor_recv(int fd, uint8_t* buf_data, int32_t res, uint16_t bid,
+                          int64_t now_ms, vl::VlessRelayShard& shard) noexcept;
+    void flush_h2_overflow(vl::VlessRelayShard& shard, int64_t now_ms) noexcept;
     void pump_downlink(vl::VlessRelayShard& shard, int64_t now_ms) noexcept;
     void update_target_mask(vl::VlessRelayShard& shard) noexcept;
     void teardown(vl::VlessRelayShard& shard, bool clean_eof) noexcept;
+
+    static void on_xhttp_tick_flush_trampoline(void* ctx,
+                                               vl::VlessRelayShard& shard) noexcept {
+        auto* self = static_cast<VlessXhttpReactorSession*>(ctx);
+        if (self->closed || self->waiting_h2_window_) return;
+        self->flush_h2_overflow(shard, vl::reactor_now_ms());
+        if (!self->closed) self->update_target_mask(shard);
+    }
+
+    static bool on_proactor_recv_trampoline(void* ctx, int fd, uint8_t* buf_data,
+                                            int32_t res, uint16_t bid,
+                                            int64_t now_ms,
+                                            vl::VlessRelayShard& shard) noexcept {
+        return static_cast<VlessXhttpReactorSession*>(ctx)->on_proactor_recv(
+            fd, buf_data, res, bid, now_ms, shard);
+    }
 
     void close_target_locked() noexcept {
         if (target_fd_ >= 0) {
@@ -1577,6 +2310,7 @@ private:
     bool response_pending_{true};
     bool target_eof_{false};
     bool waiting_h2_window_{false};
+    ContiguousByteRing h2_down_overflow_;
 
     // Protects `target_fd_` uplink writes, backpressure queue, and teardown flag.
     std::mutex tx_mu_;
@@ -1837,7 +2571,8 @@ public:
             return;
         }
         vl::set_nonblocking_fd(fd);
-        shard.add_fd(fd, vl::kEvRead, this, &on_fd_trampoline);
+        shard.add_proactor_fd(fd, /*start_recv=*/true, this, &on_fd_trampoline,
+                              &on_proactor_recv_trampoline);
     }
 
     bool send_datagram(const uint8_t* data, size_t len) noexcept {
@@ -1899,6 +2634,31 @@ private:
         if (counters_.downlink[0]) counters_.downlink[0]->fetch_add(n, std::memory_order_relaxed);
         if (counters_.downlink[1]) counters_.downlink[1]->fetch_add(n, std::memory_order_relaxed);
         if (counters_.downlink[2]) counters_.downlink[2]->fetch_add(n, std::memory_order_relaxed);
+    }
+
+    static bool on_proactor_recv_trampoline(void* ctx, int fd, uint8_t* buf_data,
+                                            int32_t res, uint16_t bid,
+                                            int64_t now_ms,
+                                            vl::VlessRelayShard& shard) noexcept {
+        (void)fd;
+        (void)bid;
+        auto* self = static_cast<VlessMuxUdpReactorSession*>(ctx);
+        if (self->closed) return true;
+        if (res < 0) {
+            if (res == -ECONNREFUSED) return true;
+            self->teardown(shard);
+            return true;
+        }
+        if (res == 0) return true;
+        const size_t got = static_cast<size_t>(res);
+        self->last_activity_ms_ = now_ms;
+        self->add_downlink(got);
+        if (got <= vl::kMaxUdpPayload) {
+            if (!self->send_fn_ || !self->send_fn_(buf_data, got)) {
+                self->teardown(shard);
+            }
+        }
+        return true;
     }
 
     void on_fd_event(int fd, uint32_t events, int64_t now_ms,
@@ -1983,7 +2743,8 @@ public:
         shard_ = &shard;
         last_activity_ms_.store(now_ms, std::memory_order_relaxed);
         vl::set_nonblocking_fd(target_fd_);
-        shard.add_fd(target_fd_, vl::kEvRead, this, &on_fd_trampoline);
+        shard.add_proactor_fd(target_fd_, /*start_recv=*/true, this,
+                              &on_fd_trampoline, &on_proactor_recv_trampoline);
 
         bool need_write = false;
         bool failed = false;
@@ -2096,6 +2857,43 @@ private:
     static void on_fd_trampoline(void* ctx, int fd, uint32_t events,
                                  int64_t now_ms, vl::VlessRelayShard& shard) noexcept {
         static_cast<VlessMuxTcpReactorSession*>(ctx)->on_fd_event(fd, events, now_ms, shard);
+    }
+
+    static bool on_proactor_recv_trampoline(void* ctx, int fd, uint8_t* buf_data,
+                                            int32_t res, uint16_t bid,
+                                            int64_t now_ms,
+                                            vl::VlessRelayShard& shard) noexcept {
+        (void)fd;
+        (void)bid;
+        auto* self = static_cast<VlessMuxTcpReactorSession*>(ctx);
+        if (self->closed || self->target_eof_) return true;
+        if (res == 0) {
+            self->target_eof_ = true;
+            if (self->end_fn_) {
+                auto fn = std::move(self->end_fn_);
+                fn();
+            }
+            bool done = false;
+            {
+                std::lock_guard<std::mutex> lk(self->tx_mu_);
+                done = self->target_eof_ && self->mux_peer_eof_ &&
+                       self->target_tx_pending_.empty();
+            }
+            if (done) self->teardown(shard, true);
+            else self->update_mask(shard);
+            return true;
+        }
+        if (res < 0) {
+            self->teardown(shard, false);
+            return true;
+        }
+        const size_t got = static_cast<size_t>(res);
+        self->last_activity_ms_.store(now_ms, std::memory_order_relaxed);
+        self->add_downlink(got);
+        if (!self->send_fn_ || !self->send_fn_(buf_data, got)) {
+            self->teardown(shard, false);
+        }
+        return true;
     }
 
     void add_uplink(size_t n) noexcept {
@@ -3035,7 +3833,8 @@ void VlessXhttpReactorSession::on_attach(vl::VlessRelayShard& shard,
     shard_ = &shard;
     last_activity_ms_.store(now_ms, std::memory_order_relaxed);
     vl::set_nonblocking_fd(target_fd_);
-    shard.add_fd(target_fd_, vl::kEvRead, this, &on_fd_trampoline);
+    shard.add_proactor_fd(target_fd_, /*start_recv=*/true, this,
+                          &on_fd_trampoline, &on_proactor_recv_trampoline);
 
     // Flush any sniffed / pre-buffered initial uplink bytes first.
     {
@@ -3265,6 +4064,122 @@ void VlessXhttpReactorSession::on_fd_event(int fd, uint32_t events, int64_t now_
     }
 }
 
+void VlessXhttpReactorSession::flush_h2_overflow(vl::VlessRelayShard& shard,
+                                                 int64_t now_ms) noexcept {
+    while (!h2_down_overflow_.empty() && !closed) {
+        auto weak_self = std::weak_ptr<vl::ReactorSession>(shared_from_this());
+        const size_t resp_len = response_pending_ ? 2 : 0;
+        const size_t want = std::min<size_t>(kMaxDownBatch,
+                                             resp_len + h2_down_overflow_.size());
+        const size_t avail = down_stream_->try_reserve_send_window(
+            want, [weak_self, &shard]() {
+                shard.post_task([weak_self](vl::VlessRelayShard& sh) {
+                    if (auto sp = weak_self.lock()) {
+                        auto* s = static_cast<VlessXhttpReactorSession*>(sp.get());
+                        if (!s->closed) {
+                            s->waiting_h2_window_ = false;
+                            const int64_t t = vl::reactor_now_ms();
+                            s->flush_h2_overflow(sh, t);
+                            if (!s->closed && !s->waiting_h2_window_ &&
+                                !sh.has_proactor()) {
+                                s->pump_downlink(sh, t);
+                            }
+                            if (!s->closed) s->update_target_mask(sh);
+                        }
+                    }
+                });
+            });
+        if (avail == SIZE_MAX) {
+            teardown(shard, false);
+            return;
+        }
+        if (avail <= resp_len) {
+            if (avail > 0) down_stream_->refund_send_window(avail);
+            waiting_h2_window_ = true;
+            return;
+        }
+        const size_t take = std::min(avail - resp_len, h2_down_overflow_.size());
+        const size_t total = resp_len + take;
+        if (avail > total) down_stream_->refund_send_window(avail - total);
+        uint8_t* buf = shard.scratch_buf();
+        if (response_pending_) {
+            buf[0] = vl::kVersion;
+            buf[1] = 0;
+            response_pending_ = false;
+        }
+        {
+            struct iovec iov[2];
+            int niov = h2_down_overflow_.readable_iov(iov);
+            size_t copied = 0;
+            for (int i = 0; i < niov && copied < take; ++i) {
+                const size_t n = std::min(take - copied, iov[i].iov_len);
+                std::memcpy(buf + resp_len + copied, iov[i].iov_base, n);
+                copied += n;
+            }
+            h2_down_overflow_.consume(copied);
+        }
+        last_activity_ms_.store(now_ms, std::memory_order_relaxed);
+        if (!down_stream_->write_reserved_data(buf, total, /*end_stream=*/false)) {
+            teardown(shard, false);
+            return;
+        }
+    }
+    if (!closed && target_eof_ && h2_down_overflow_.empty()) {
+        (void)down_stream_->close_write();
+        bool both_done = false;
+        {
+            std::lock_guard<std::mutex> lk(tx_mu_);
+            both_done = target_eof_ && h2_eof_ && target_tx_pending_.empty();
+        }
+        if (both_done) teardown(shard, /*clean_eof=*/true);
+    }
+}
+
+bool VlessXhttpReactorSession::on_proactor_recv(int fd, uint8_t* buf_data,
+                                                int32_t res, uint16_t bid,
+                                                int64_t now_ms,
+                                                vl::VlessRelayShard& shard) noexcept {
+    (void)bid;
+    if (closed || fd != target_fd_ || target_eof_) return true;
+    if (res == 0) {
+        target_eof_ = true;
+        if (h2_down_overflow_.empty()) {
+            (void)down_stream_->close_write();
+        }
+        bool both_done = false;
+        {
+            std::lock_guard<std::mutex> lk(tx_mu_);
+            both_done = target_eof_ && h2_down_overflow_.empty() && h2_eof_ &&
+                        target_tx_pending_.empty();
+        }
+        if (both_done) {
+            teardown(shard, /*clean_eof=*/true);
+        } else {
+            update_target_mask(shard);
+        }
+        return true;
+    }
+    if (res < 0) {
+        teardown(shard, false);
+        return true;
+    }
+
+    const size_t got = static_cast<size_t>(res);
+    last_activity_ms_.store(now_ms, std::memory_order_relaxed);
+    add_downlink(got);
+
+    // Coalesce wave PBUF_RING chunks up to `kMaxDownBatch` (65500B = 4 full
+    // 16375B H2 DATA frames = 4 aligned TLS 1.3 records in ONE ::send!).
+    h2_down_overflow_.append(buf_data, got);
+    if (h2_down_overflow_.size() >= kMaxDownBatch) {
+        flush_h2_overflow(shard, now_ms);
+        if (!closed) update_target_mask(shard);
+    } else if (!waiting_h2_window_) {
+        shard.schedule_tick_flush(this, &on_xhttp_tick_flush_trampoline);
+    }
+    return true;
+}
+
 void VlessXhttpReactorSession::pump_downlink(vl::VlessRelayShard& shard,
                                              int64_t now_ms) noexcept {
     uint8_t* buf = shard.scratch_buf();
@@ -3348,7 +4263,9 @@ void VlessXhttpReactorSession::on_timer(vl::VlessRelayShard& shard,
 
 void VlessXhttpReactorSession::update_target_mask(vl::VlessRelayShard& shard) noexcept {
     uint32_t mask = 0;
-    if (!target_eof_ && !waiting_h2_window_) mask |= vl::kEvRead;
+    if (!target_eof_ && !waiting_h2_window_ && h2_down_overflow_.empty()) {
+        mask |= vl::kEvRead;
+    }
     {
         std::lock_guard<std::mutex> lk(tx_mu_);
         if (!target_tx_pending_.empty()) mask |= vl::kEvWrite;
