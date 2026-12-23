@@ -49,3 +49,7 @@ ctest --test-dir build --output-on-failure
 
 - `KERLICO_NO_URING=1`：在 Linux 上强制回落 `epoll` 后端。
 - `KERLICO_NO_SOCKMAP=1`：在 Linux 上禁用 eBPF `SOCKHASH` 内核直通，回落 256 KiB `::splice()`。
+
+## License
+
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`)
