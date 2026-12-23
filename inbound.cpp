@@ -1775,6 +1775,156 @@ private:
 
 class MuxSubStream;
 
+// Threadless reactor session for adopted Mux UDP / XUDP legs:
+// eliminates 2 threads + futex wakeups per UDP leg; uplink writes directly to
+// `target_fd_` from the Mux carrier thread and downlink arrives via io_uring/kqueue.
+class VlessMuxUdpReactorSession final : public vl::ReactorSession {
+public:
+    VlessMuxUdpReactorSession(int target_fd, std::weak_ptr<MuxSubStream> sub,
+                              std::function<bool(const uint8_t*, size_t)> send_fn,
+                              std::function<void()> on_closed,
+                              TrafficCounters counters, int idle_timeout_sec,
+                              void* owner)
+        : sub_(std::move(sub)),
+          send_fn_(std::move(send_fn)),
+          on_closed_(std::move(on_closed)),
+          target_fd_(target_fd),
+          counters_(std::move(counters)),
+          idle_timeout_ms_(std::max<int64_t>(1000, int64_t(idle_timeout_sec) * 1000)) {
+        owner_tag = owner;
+    }
+
+    ~VlessMuxUdpReactorSession() override {
+        if (target_fd_ >= 0) {
+            ::close(target_fd_);
+            target_fd_ = -1;
+        }
+    }
+
+    void on_attach(vl::VlessRelayShard& shard, int64_t now_ms) noexcept override {
+        shard_ = &shard;
+        last_activity_ms_ = now_ms;
+        last_seen_tx_seq_ = tx_seq_.load(std::memory_order_relaxed);
+        if (close_requested_.load(std::memory_order_acquire)) {
+            teardown(shard);
+            return;
+        }
+        int fd = -1;
+        {
+            std::lock_guard<std::mutex> lk(fd_mu_);
+            fd = target_fd_;
+        }
+        if (fd < 0) {
+            teardown(shard);
+            return;
+        }
+        vl::set_nonblocking_fd(fd);
+        shard.add_fd(fd, vl::kEvRead, this, &on_fd_trampoline);
+    }
+
+    bool send_datagram(const uint8_t* data, size_t len) noexcept {
+        if (data == nullptr || len == 0 || len > vl::kMaxUdpPayload) return true;
+        std::lock_guard<std::mutex> lk(fd_mu_);
+        if (target_fd_ < 0) return false;
+        ssize_t w = ::send(target_fd_, data, len, vl::vless_send_flags());
+        if (w > 0) {
+            add_uplink(static_cast<size_t>(w));
+            tx_seq_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return true;
+    }
+
+    void close_from_mux_peer() noexcept {
+        close_requested_.store(true, std::memory_order_release);
+        if (shard_ != nullptr) {
+            auto weak_self = std::weak_ptr<vl::ReactorSession>(shared_from_this());
+            shard_->post_task([weak_self](vl::VlessRelayShard& sh) {
+                if (auto sp = weak_self.lock()) {
+                    static_cast<VlessMuxUdpReactorSession*>(sp.get())->teardown(sh);
+                }
+            });
+        }
+    }
+
+    void on_timer(vl::VlessRelayShard& shard, int64_t now_ms) noexcept override {
+        if (closed) return;
+        uint64_t seq = tx_seq_.load(std::memory_order_relaxed);
+        if (seq != last_seen_tx_seq_) {
+            last_seen_tx_seq_ = seq;
+            last_activity_ms_ = now_ms;
+            return;
+        }
+        if (now_ms - last_activity_ms_ >= idle_timeout_ms_) {
+            teardown(shard);
+        }
+    }
+
+    void force_close(vl::VlessRelayShard& shard) noexcept override {
+        teardown(shard);
+    }
+
+private:
+    static void on_fd_trampoline(void* ctx, int fd, uint32_t events,
+                                 int64_t now_ms, vl::VlessRelayShard& shard) noexcept {
+        static_cast<VlessMuxUdpReactorSession*>(ctx)->on_fd_event(fd, events, now_ms, shard);
+    }
+
+    void add_uplink(size_t n) noexcept {
+        if (n == 0) return;
+        if (counters_.uplink[0]) counters_.uplink[0]->fetch_add(n, std::memory_order_relaxed);
+        if (counters_.uplink[1]) counters_.uplink[1]->fetch_add(n, std::memory_order_relaxed);
+        if (counters_.uplink[2]) counters_.uplink[2]->fetch_add(n, std::memory_order_relaxed);
+    }
+
+    void add_downlink(size_t n) noexcept {
+        if (n == 0) return;
+        if (counters_.downlink[0]) counters_.downlink[0]->fetch_add(n, std::memory_order_relaxed);
+        if (counters_.downlink[1]) counters_.downlink[1]->fetch_add(n, std::memory_order_relaxed);
+        if (counters_.downlink[2]) counters_.downlink[2]->fetch_add(n, std::memory_order_relaxed);
+    }
+
+    void on_fd_event(int fd, uint32_t events, int64_t now_ms,
+                     vl::VlessRelayShard& shard) noexcept {
+        if (closed) return;
+        if (!(events & (vl::kEvRead | vl::kEvErr))) return;
+        uint8_t* buf = shard.scratch_buf();
+        for (int i = 0; i < 16 && !closed; ++i) {
+            ssize_t n = ::recv(fd, buf, vl::kMaxUdpPayload, MSG_DONTWAIT);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                if (errno == ECONNREFUSED) continue;
+                teardown(shard);
+                return;
+            }
+            if (n == 0) break;
+            last_activity_ms_ = now_ms;
+            add_downlink(static_cast<size_t>(n));
+            if (!send_fn_ || !send_fn_(buf, static_cast<size_t>(n))) {
+                teardown(shard);
+                return;
+            }
+        }
+    }
+
+    void teardown(vl::VlessRelayShard& shard) noexcept;
+
+    vl::VlessRelayShard* shard_{nullptr};
+    std::weak_ptr<MuxSubStream> sub_;
+    std::function<bool(const uint8_t*, size_t)> send_fn_;
+    std::function<void()> on_closed_;
+
+    std::mutex fd_mu_;
+    int target_fd_{-1};
+    std::atomic<bool> close_requested_{false};
+    std::atomic<uint64_t> tx_seq_{0};
+    uint64_t last_seen_tx_seq_{0};
+
+    TrafficCounters counters_;
+    int64_t idle_timeout_ms_{300'000};
+    int64_t last_activity_ms_{0};
+};
+
 // Threadless reactor session for adopted Mux TCP substreams (`CommandMux` TCP):
 // eliminates 2 forwarding threads per Mux TCP substream!
 class VlessMuxTcpReactorSession final : public vl::ReactorSession {
@@ -2066,13 +2216,64 @@ public:
     MuxSubStream(bool is_udp, SendFn send_fn, EndFn end_fn = {},
                  size_t max_queue_bytes = kDefaultMaxQueueBytes,
                  int push_timeout_ms = kDefaultPushTimeoutMs,
-                 void* reactor_owner = nullptr)
+                 void* reactor_owner = nullptr,
+                 std::function<void()> on_adopted_closed = {})
         : is_udp_(is_udp),
           send_fn_(std::move(send_fn)),
           end_fn_(std::move(end_fn)),
+          on_adopted_closed_(std::move(on_adopted_closed)),
           max_queue_bytes_(max_queue_bytes),
           push_timeout_ms_(push_timeout_ms),
           reactor_owner_(reactor_owner) {}
+
+    void set_on_adopted_closed(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        on_adopted_closed_ = std::move(cb);
+    }
+
+    bool try_adopt_native_udp_fd(int target_fd, const TrafficCounters& counters,
+                                 int idle_timeout_sec,
+                                 const uint8_t* initial_datagram = nullptr,
+                                 size_t initial_datagram_len = 0) override {
+        if (!is_udp_ || target_fd < 0 || reactor_owner_ == nullptr) return false;
+        vl::set_nonblocking_fd(target_fd);
+        std::shared_ptr<VlessMuxUdpReactorSession> sess;
+        bool already_peer_closed = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (local_closed_ || adopted_udp_sess_) return false;
+            sess = std::make_shared<VlessMuxUdpReactorSession>(
+                target_fd, weak_from_this(), send_fn_, std::move(on_adopted_closed_),
+                counters, idle_timeout_sec, reactor_owner_);
+            if (initial_datagram != nullptr && initial_datagram_len > 0) {
+                (void)sess->send_datagram(initial_datagram, initial_datagram_len);
+            }
+            if (!ring_.empty()) {
+                uint8_t tmp[vl::kMaxUdpPayload];
+                while (ring_.size() >= 2) {
+                    uint8_t hdr[2];
+                    (void)ring_.pop(hdr, 2);
+                    const size_t plen = (size_t(hdr[0]) << 8) | hdr[1];
+                    if (plen > ring_.size()) {
+                        ring_.clear();
+                        break;
+                    }
+                    const size_t take = std::min(plen, sizeof(tmp));
+                    if (take > 0) (void)ring_.pop(tmp, take);
+                    if (plen > take) ring_.consume(plen - take);
+                    if (take > 0) (void)sess->send_datagram(tmp, take);
+                }
+                ring_.clear();
+            }
+            adopted_udp_sess_ = sess;
+            already_peer_closed = remote_closed_;
+        }
+        vl::VlessRelayReactor::instance().next_shard().post_attach(sess);
+        if (already_peer_closed) {
+            sess->close_from_mux_peer();
+        }
+        return true;
+    }
 
     bool try_adopt_native_tcp_fd(int target_fd, const TrafficCounters& counters,
                                  int idle_timeout_sec,
@@ -2196,11 +2397,14 @@ public:
     bool push(const uint8_t* data, size_t len) {
         if (len == 0) return true;
         std::shared_ptr<VlessMuxTcpReactorSession> adopted;
+        std::shared_ptr<VlessMuxUdpReactorSession> adopted_udp;
         bool overflow_abort = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             if (remote_closed_ || local_closed_) return false;
-            if (adopted_sess_) {
+            if (adopted_udp_sess_) {
+                adopted_udp = adopted_udp_sess_;
+            } else if (adopted_sess_) {
                 adopted = adopted_sess_;
             } else if (is_udp_) {
                 if (len > 0xFFFF) return true;
@@ -2256,6 +2460,9 @@ public:
                 }
             }
         }
+        if (adopted_udp) {
+            return adopted_udp->send_datagram(data, len);
+        }
         if (adopted) {
             return adopted->push_from_mux(data, len);
         }
@@ -2271,28 +2478,33 @@ public:
 
     void close_from_peer() {
         std::shared_ptr<VlessMuxTcpReactorSession> adopted;
+        std::shared_ptr<VlessMuxUdpReactorSession> adopted_udp;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             remote_closed_ = true;
             end_sent_ = true;
             adopted = adopted_sess_;
+            adopted_udp = adopted_udp_sess_;
         }
         if (adopted) adopted->close_from_mux_peer();
+        if (adopted_udp) adopted_udp->close_from_mux_peer();
         cv_.notify_all();
         space_cv_.notify_all();
     }
 
     bool is_adopted() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
-        return adopted_sess_ != nullptr;
+        return adopted_sess_ != nullptr || adopted_udp_sess_ != nullptr;
     }
 
     void on_reactor_closed() noexcept {
         std::shared_ptr<VlessMuxTcpReactorSession> drop;
+        std::shared_ptr<VlessMuxUdpReactorSession> drop_udp;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             local_closed_ = true;
             drop = std::move(adopted_sess_);
+            drop_udp = std::move(adopted_udp_sess_);
             ring_.clear();
         }
         cv_.notify_all();
@@ -2301,10 +2513,13 @@ public:
 
     void close_locally() {
         std::shared_ptr<VlessMuxTcpReactorSession> drop;
+        std::shared_ptr<VlessMuxUdpReactorSession> drop_udp;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             local_closed_ = true;
             drop = std::move(adopted_sess_);
+            drop_udp = std::move(adopted_udp_sess_);
+            on_adopted_closed_ = nullptr;
             ring_.clear();
         }
         cv_.notify_all();
@@ -2345,6 +2560,7 @@ private:
     bool is_udp_{false};
     SendFn send_fn_;
     EndFn end_fn_;
+    std::function<void()> on_adopted_closed_;
     size_t max_queue_bytes_{kDefaultMaxQueueBytes};
     int push_timeout_ms_{kDefaultPushTimeoutMs};
     void* reactor_owner_{nullptr};
@@ -2356,10 +2572,35 @@ private:
     size_t parked_cap_{0};
     size_t parked_got_{0};
     std::shared_ptr<VlessMuxTcpReactorSession> adopted_sess_;
+    std::shared_ptr<VlessMuxUdpReactorSession> adopted_udp_sess_;
     bool remote_closed_{false};
     bool local_closed_{false};
     bool end_sent_{false};
 };
+
+inline void VlessMuxUdpReactorSession::teardown(vl::VlessRelayShard& shard) noexcept {
+    if (closed) return;
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lk(fd_mu_);
+        fd = target_fd_;
+        target_fd_ = -1;
+    }
+    closed = true;
+    if (fd >= 0) {
+        shard.del_fd(fd);
+        ::close(fd);
+    }
+    if (auto s = sub_.lock()) {
+        s->on_reactor_closed();
+    }
+    sub_.reset();
+    if (on_closed_) {
+        auto fn = std::move(on_closed_);
+        fn();
+    }
+    shard.detach_session(this);
+}
 
 inline void VlessMuxTcpReactorSession::teardown(vl::VlessRelayShard& shard,
                                                 bool clean) noexcept {
@@ -3871,35 +4112,50 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                                     active_send = leg->sinks.back().send;
                                 }
                                 return active_send && active_send(d, n);
-                            });
+                            },
+                            MuxSubStream::EndFn{},
+                            MuxSubStream::kDefaultMaxQueueBytes,
+                            MuxSubStream::kDefaultPushTimeoutMs,
+                            /*reactor_owner=*/this);
                         fullcone_legs.emplace(fc_key, fc_leg);
                         newly_created = true;
                     }
                 }
                 if (newly_created) {
+                    auto cleanup_fc = [wself = std::weak_ptr<Impl>(self), fc_key,
+                                       wfc = std::weak_ptr<FullConeUdpLeg>(fc_leg)]() {
+                        auto s = wself.lock();
+                        auto leg = wfc.lock();
+                        if (!s || !leg) return;
+                        std::vector<std::function<void()>> closed_cbs;
+                        {
+                            std::lock_guard<std::mutex> flock(s->fullcone_mutex);
+                            auto fit = s->fullcone_legs.find(fc_key);
+                            if (fit != s->fullcone_legs.end() && fit->second == leg) {
+                                s->fullcone_legs.erase(fit);
+                            }
+                            std::lock_guard<std::mutex> slock(leg->sink_mutex);
+                            for (auto& sink : leg->sinks) {
+                                if (sink.on_leg_closed) {
+                                    closed_cbs.push_back(std::move(sink.on_leg_closed));
+                                }
+                            }
+                            leg->sinks.clear();
+                        }
+                        if (leg->sub) leg->sub->close_locally();
+                        for (auto& cb : closed_cbs) cb();
+                    };
+                    fc_leg->sub->set_on_adopted_closed(cleanup_fc);
                     Handoff flow{tag, email,
                                  Destination{dst_host, dst_port, Transport::Udp},
                                  fc_leg->sub};
                     worker_pool_.submit(
-                        [self, fc_key, fc_leg, flow = std::move(flow)]() mutable {
+                        [self, fc_leg, cleanup_fc = std::move(cleanup_fc),
+                         flow = std::move(flow)]() mutable {
                             (void)self->outbound.dispatch_node(std::move(flow), self->stats);
-                            std::vector<std::function<void()>> closed_cbs;
-                            {
-                                std::lock_guard<std::mutex> flock(self->fullcone_mutex);
-                                auto fit = self->fullcone_legs.find(fc_key);
-                                if (fit != self->fullcone_legs.end() && fit->second == fc_leg) {
-                                    self->fullcone_legs.erase(fit);
-                                }
-                                std::lock_guard<std::mutex> slock(fc_leg->sink_mutex);
-                                for (auto& s : fc_leg->sinks) {
-                                    if (s.on_leg_closed) {
-                                        closed_cbs.push_back(std::move(s.on_leg_closed));
-                                    }
-                                }
-                                fc_leg->sinks.clear();
+                            if (!fc_leg->sub || !fc_leg->sub->is_adopted()) {
+                                cleanup_fc();
                             }
-                            if (fc_leg->sub) fc_leg->sub->close_locally();
-                            for (auto& cb : closed_cbs) cb();
                         });
                 }
                 AttachedUdpLeg attached;
@@ -3928,7 +4184,27 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             }
 
             auto sub = std::make_shared<MuxSubStream>(
-                /*is_udp=*/true, std::move(make_reply_fn));
+                /*is_udp=*/true, std::move(make_reply_fn), MuxSubStream::EndFn{},
+                MuxSubStream::kDefaultMaxQueueBytes, MuxSubStream::kDefaultPushTimeoutMs,
+                /*reactor_owner=*/this);
+            auto cleanup_sub = [wsess = std::weak_ptr<MuxSessionState>(sess), key,
+                                wsub = std::weak_ptr<MuxSubStream>(sub)]() {
+                auto sub_sp = wsub.lock();
+                if (sub_sp) sub_sp->close_locally();
+                if (auto s = wsess.lock()) {
+                    std::lock_guard<std::mutex> llock(s->legs_mutex);
+                    if (auto* f = s->udp_legs.find(key)) {
+                        if (!sub_sp || f->sub == sub_sp) {
+                            s->udp_legs.erase(key);
+                            if (s->has_mru_leg && s->mru_leg_key == key) {
+                                s->has_mru_leg = false;
+                                s->mru_leg_sub.reset();
+                            }
+                        }
+                    }
+                }
+            };
+            sub->set_on_adopted_closed(cleanup_sub);
             {
                 std::lock_guard<std::mutex> llock(sess->legs_mutex);
                 if (sess->closed) return nullptr;
@@ -3941,21 +4217,11 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             }
 
             Handoff flow{tag, email, Destination{dst_host, dst_port, Transport::Udp}, sub};
-            worker_pool_.submit([self, wsess = std::weak_ptr<MuxSessionState>(sess), key,
+            worker_pool_.submit([self, cleanup_sub = std::move(cleanup_sub),
                                  flow = std::move(flow), sub]() mutable {
                 (void)self->outbound.dispatch_node(std::move(flow), self->stats);
-                sub->close_locally();
-                if (auto s = wsess.lock()) {
-                    std::lock_guard<std::mutex> llock(s->legs_mutex);
-                    if (auto* f = s->udp_legs.find(key)) {
-                        if (f->sub == sub) {
-                            s->udp_legs.erase(key);
-                            if (s->has_mru_leg && s->mru_leg_key == key) {
-                                s->has_mru_leg = false;
-                                s->mru_leg_sub.reset();
-                            }
-                        }
-                    }
+                if (!sub->is_adopted()) {
+                    cleanup_sub();
                 }
             });
             return sub;
