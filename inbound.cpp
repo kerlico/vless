@@ -5,6 +5,7 @@
 #include "reality.hpp"
 #include "reality_engine.hpp"
 #include "relay_reactor.hpp"
+#include "sockmap.hpp"
 #include "vision.hpp"
 #include "xhttp_h2.hpp"
 
@@ -280,6 +281,7 @@ public:
     }
 
     ~VlessTcpReactorSession() override {
+        exit_sockmap();
         close_fds_only();
     }
 
@@ -335,6 +337,25 @@ public:
 
     void on_timer(vl::VlessRelayShard& shard, int64_t now_ms) noexcept override {
         if (closed) return;
+        if (sockmap_active_) {
+            const bool progressed = sync_sockmap_stats(now_ms);
+            if (!progressed && (fd_has_rx_ready(client_fd_) ||
+                                fd_has_rx_ready(target_fd_))) {
+                // Belt-and-suspenders guard against pre-queued bytes stuck in
+                // sk_receive_queue on an idle ping-pong stream after attach.
+                exit_sockmap();
+                if (!client_eof_) {
+                    pump_uplink(shard, now_ms, /*only_buffered=*/false);
+                    if (closed) return;
+                }
+                if (!target_eof_) {
+                    pump_downlink(shard, now_ms);
+                    if (closed) return;
+                }
+                maybe_finish_or_update(shard);
+                return;
+            }
+        }
         if (now_ms - last_activity_ms_ >= idle_timeout_ms_) {
             teardown(shard);
         }
@@ -1156,6 +1177,23 @@ private:
     void on_fd_event(int fd, uint32_t events, int64_t now_ms,
                      vl::VlessRelayShard& shard) noexcept {
         if (closed) return;
+        if (sockmap_active_) {
+            // Peer half-closed (POLLRDHUP / POLLHUP) or errored (POLLERR):
+            // detach from kernel SOCKHASH and drain via normal ::splice() so
+            // residual buffered bytes and TCP half-close complete losslessly.
+            exit_sockmap();
+            last_activity_ms_ = now_ms;
+            if (!client_eof_) {
+                pump_uplink(shard, now_ms, /*only_buffered=*/false);
+                if (closed) return;
+            }
+            if (!target_eof_) {
+                pump_downlink(shard, now_ms);
+                if (closed) return;
+            }
+            maybe_finish_or_update(shard);
+            return;
+        }
 
         if (fd == client_fd_) {
             if (events & vl::kEvWrite) {
@@ -1765,7 +1803,108 @@ private:
         }
     }
 
+    static bool fd_has_rx_ready(int fd) noexcept {
+        if (fd < 0) return false;
+        pollfd pfd{fd, POLLIN, 0};
+        return ::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0;
+    }
+
+    bool try_enter_sockmap(vl::VlessRelayShard& shard) noexcept {
+        if (closed || sockmap_active_ || sockmap_attempted_) return false;
+        if (!outer_read_direct_ || !outer_write_direct_ || response_pending_) {
+            return false;
+        }
+        if (client_eof_ || target_eof_ || client_shut_wr_ || target_shut_wr_) {
+            return false;
+        }
+        if (!client_tx_idle() || !target_tx_idle()) return false;
+        if (splice_down_inflight_ || splice_up_inflight_) return false;
+        if (shard.has_proactor_recv_inflight(client_fd_) ||
+            shard.has_proactor_recv_inflight(target_fd_)) {
+            return false;
+        }
+        auto& sm = vl::VlessSockmapEngine::instance();
+        if (!sm.available()) {
+            sockmap_attempted_ = true;
+            return false;
+        }
+        // Linux SOCKHASH `bpf_map_update_elem` attaches `sk_data_ready` ONLY
+        // for newly arriving segments — bytes already sitting in kernel
+        // `sk_receive_queue` will NOT fire `sk_data_ready` until another packet
+        // arrives (deadlocking ping-pong/echo protocols!). Wait until BOTH
+        // `sk_receive_queue`s are empty (`poll(POLLIN, 0) == 0`) BEFORE
+        // attaching. Never immediately detach right after attach (detaching
+        // while `sk_psock_backlog` kworker is mid-redirect reorders TCP bytes
+        // against userspace `::splice()`); the rare 1-us race on an idle
+        // ping-pong stream is safely recovered by the 1s idle `on_timer` guard.
+        if (fd_has_rx_ready(client_fd_) || fd_has_rx_ready(target_fd_)) {
+            return false;
+        }
+        shard.set_proactor_recv_mode(client_fd_, false, false);
+        shard.set_proactor_recv_mode(target_fd_, false, false);
+        if (!sm.attach_pair(client_fd_, target_fd_, sockmap_cookie_c_,
+                            sockmap_cookie_t_)) {
+            sockmap_attempted_ = true;
+            return false;
+        }
+        sockmap_attempted_ = true;
+        sockmap_active_ = true;
+        sockmap_last_up_ = 0;
+        sockmap_last_dn_ = 0;
+        shard.mod_fd(client_fd_, vl::kEvCloseOnly);
+        shard.mod_fd(target_fd_, vl::kEvCloseOnly);
+        return true;
+    }
+
+    bool sync_sockmap_stats(int64_t now_ms) noexcept {
+        if (!sockmap_active_) return false;
+        bool progressed = false;
+        auto& sm = vl::VlessSockmapEngine::instance();
+        const uint64_t cur_up = sm.read_bytes(sockmap_cookie_c_);
+        if (cur_up > sockmap_last_up_) {
+            add_uplink(static_cast<size_t>(cur_up - sockmap_last_up_));
+            sockmap_last_up_ = cur_up;
+            last_activity_ms_ = now_ms;
+            progressed = true;
+        }
+        const uint64_t cur_dn = sm.read_bytes(sockmap_cookie_t_);
+        if (cur_dn > sockmap_last_dn_) {
+            add_downlink(static_cast<size_t>(cur_dn - sockmap_last_dn_));
+            sockmap_last_dn_ = cur_dn;
+            last_activity_ms_ = now_ms;
+            progressed = true;
+        }
+        return progressed;
+    }
+
+    void exit_sockmap() noexcept {
+        if (!sockmap_active_) return;
+        sockmap_active_ = false;
+        uint64_t final_up = 0;
+        uint64_t final_dn = 0;
+        vl::VlessSockmapEngine::instance().detach_pair(
+            sockmap_cookie_c_, sockmap_cookie_t_, final_up, final_dn);
+        if (final_up > sockmap_last_up_) {
+            add_uplink(static_cast<size_t>(final_up - sockmap_last_up_));
+            sockmap_last_up_ = final_up;
+        }
+        if (final_dn > sockmap_last_dn_) {
+            add_downlink(static_cast<size_t>(final_dn - sockmap_last_dn_));
+            sockmap_last_dn_ = final_dn;
+        }
+        sockmap_cookie_c_ = 0;
+        sockmap_cookie_t_ = 0;
+    }
+
     void update_masks(vl::VlessRelayShard& shard) noexcept {
+        if (sockmap_active_) {
+            shard.mod_fd(client_fd_, vl::kEvCloseOnly);
+            shard.mod_fd(target_fd_, vl::kEvCloseOnly);
+            return;
+        }
+        if (try_enter_sockmap(shard)) {
+            return;
+        }
         uint32_t cmask = 0;
         if (!client_eof_ && !splice_up_inflight_ &&
             target_tx_pending_.size() < kMaxPendingBytes) {
@@ -1789,6 +1928,7 @@ private:
 
     void close_fds_only() noexcept {
         if (target_fd_ >= 0) {
+            ::shutdown(target_fd_, SHUT_RDWR);
             ::close(target_fd_);
             target_fd_ = -1;
         }
@@ -1799,6 +1939,7 @@ private:
                 auto cb = std::move(on_client_close_);
                 cb(cfd);
             }
+            ::shutdown(cfd, SHUT_RDWR);
             ::close(cfd);
         }
     }
@@ -1806,6 +1947,7 @@ private:
     void teardown(vl::VlessRelayShard& shard) noexcept {
         if (closed) return;
         closed = true;
+        exit_sockmap();
         for (size_t i = 0; i < client_pbuf_q_.size(); ++i) {
             shard.recycle_pbuf(client_pbuf_q_[i].bid);
         }
@@ -1844,6 +1986,12 @@ private:
     bool target_send_inflight_{false};
     bool splice_down_inflight_{false};
     bool splice_up_inflight_{false};
+    bool sockmap_active_{false};
+    bool sockmap_attempted_{false};
+    uint64_t sockmap_cookie_c_{0};
+    uint64_t sockmap_cookie_t_{0};
+    uint64_t sockmap_last_up_{0};
+    uint64_t sockmap_last_dn_{0};
     SmallVec<QueuedPbufTx, 8> client_pbuf_q_;
     SmallVec<QueuedPbufTx, 8> target_pbuf_q_;
 #ifdef __linux__
@@ -2298,6 +2446,7 @@ private:
 
     void close_target_locked() noexcept {
         if (target_fd_ >= 0) {
+            ::shutdown(target_fd_, SHUT_RDWR);
             ::close(target_fd_);
             target_fd_ = -1;
         }
@@ -3413,6 +3562,7 @@ inline void VlessMuxUdpReactorSession::teardown(vl::VlessRelayShard& shard) noex
     closed = true;
     if (fd >= 0) {
         shard.del_fd(fd);
+        ::shutdown(fd, SHUT_RDWR);
         ::close(fd);
     }
     if (auto s = sub_.lock()) {
@@ -3441,6 +3591,7 @@ inline void VlessMuxTcpReactorSession::teardown(vl::VlessRelayShard& shard,
     closed = true;
     if (fd >= 0) {
         shard.del_fd(fd);
+        ::shutdown(fd, SHUT_RDWR);
         ::close(fd);
     }
     if (end_fn_) {

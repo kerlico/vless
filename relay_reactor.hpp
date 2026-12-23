@@ -66,6 +66,7 @@ namespace kerlico::vless {
 inline constexpr uint32_t kEvRead = 1u << 0;
 inline constexpr uint32_t kEvWrite = 1u << 1;
 inline constexpr uint32_t kEvErr = 1u << 2;
+inline constexpr uint32_t kEvCloseOnly = 1u << 3;
 inline constexpr uint16_t kNoPbufBid = 0xFFFFu;
 
 inline int64_t reactor_now_ms() noexcept {
@@ -915,6 +916,19 @@ public:
         apply_fd_mask(*fd_map_.find(fd), /*is_new=*/true);
     }
 
+    // Returns true if an async multishot `IORING_OP_RECV` is still active or
+    // awaiting cancellation completion in the kernel for `fd`.
+    bool has_proactor_recv_inflight(int fd) const noexcept {
+#if defined(__linux__) && KERLICO_VLESS_HAS_URING
+        if (!use_uring_) return false;
+        const FdSlot* slot = fd_map_.find(fd);
+        return slot != nullptr && slot->active_recv_gen != 0;
+#else
+        (void)fd;
+        return false;
+#endif
+    }
+
     // Dynamically switches an already-added fd between Proactor multishot-RECV
     // mode and Poll mode (e.g. when Vision enters `kCommandDirect` splice mode).
     void set_proactor_recv_mode(int fd, bool enable_proactor, bool want_recv) {
@@ -1116,10 +1130,13 @@ public:
                     make_ud(kTagPollWrite, slot->write_gen, fd));
                 slot->uring_write_armed = false;
             }
-            if (slot->uring_recv_armed) {
+            if (slot->uring_recv_armed || slot->active_recv_gen != 0) {
+                const uint32_t cancel_gen =
+                    slot->active_recv_gen != 0 ? slot->active_recv_gen : slot->recv_gen;
                 (void)uring_.prep_cancel_ud(
-                    make_ud(kTagRecvMulti, slot->recv_gen, fd));
+                    make_ud(kTagRecvMulti, cancel_gen, fd));
                 slot->uring_recv_armed = false;
+                slot->active_recv_gen = 0;
             }
             // Cancel any in-flight SendOps / SpliceOps referencing this fd so
             // their CQEs never touch the destroyed session and cleanly recycle
@@ -1199,6 +1216,8 @@ private:
         uint32_t read_gen{0};
         uint32_t write_gen{0};
         uint32_t recv_gen{0};
+        uint32_t active_recv_gen{0};
+        uint32_t uring_read_events{0};
         bool uring_read_armed{false};
         bool uring_write_armed{false};
         bool proactor_recv_mode{false};
@@ -1290,12 +1309,14 @@ private:
         if (use_uring_) {
             (void)is_new;
             if (slot.proactor_recv_mode && uring_.pbuf_ready()) {
-                if (slot.want_proactor_recv && !slot.uring_recv_armed) {
+                if (slot.want_proactor_recv && !slot.uring_recv_armed &&
+                    slot.active_recv_gen == 0) {
                     slot.recv_gen = alloc_gen();
                     if (uring_.prep_recv_multishot(
                             slot.fd, slot.fixed_idx, slot.pbuf_bgid,
                             make_ud(kTagRecvMulti, slot.recv_gen, slot.fd))) {
                         slot.uring_recv_armed = true;
+                        slot.active_recv_gen = slot.recv_gen;
                         slot.recv_needs_rearm = false;
                     }
                 } else if (!slot.want_proactor_recv && slot.uring_recv_armed) {
@@ -1306,18 +1327,32 @@ private:
                 }
             } else {
                 const bool want_r = (slot.desired_mask & kEvRead) != 0;
-                if (want_r && !slot.uring_read_armed) {
-                    slot.read_gen = alloc_gen();
-                    if (uring_.prep_poll_add(
-                            slot.fd, slot.fixed_idx, POLLIN,
-                            make_ud(kTagPollRead, slot.read_gen, slot.fd),
-                            /*multishot=*/true)) {
-                        slot.uring_read_armed = true;
-                    }
-                } else if (!want_r && slot.uring_read_armed) {
+                const bool want_close = !want_r && (slot.desired_mask & kEvCloseOnly) != 0;
+                uint32_t want_poll = 0;
+                if (want_r) {
+                    want_poll = POLLIN;
+                } else if (want_close) {
+#ifdef POLLRDHUP
+                    want_poll = POLLRDHUP | POLLHUP | POLLERR;
+#else
+                    want_poll = POLLHUP | POLLERR;
+#endif
+                }
+                if (slot.uring_read_armed && slot.uring_read_events != want_poll) {
                     (void)uring_.prep_poll_remove(
                         make_ud(kTagPollRead, slot.read_gen, slot.fd));
                     slot.uring_read_armed = false;
+                    slot.uring_read_events = 0;
+                }
+                if (want_poll != 0 && !slot.uring_read_armed) {
+                    slot.read_gen = alloc_gen();
+                    if (uring_.prep_poll_add(
+                            slot.fd, slot.fixed_idx, want_poll,
+                            make_ud(kTagPollRead, slot.read_gen, slot.fd),
+                            /*multishot=*/want_r)) {
+                        slot.uring_read_armed = true;
+                        slot.uring_read_events = want_poll;
+                    }
                 }
             }
             const bool want_w = (slot.desired_mask & kEvWrite) != 0;
@@ -1341,6 +1376,9 @@ private:
         ev.data.fd = slot.fd;
         if (slot.desired_mask & kEvRead) ev.events |= EPOLLIN;
         if (slot.desired_mask & kEvWrite) ev.events |= EPOLLOUT;
+#ifdef EPOLLRDHUP
+        if (slot.desired_mask & kEvCloseOnly) ev.events |= EPOLLRDHUP;
+#endif
         int op = is_new ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
         if (::epoll_ctl(ep_fd_, op, slot.fd, &ev) != 0 && !is_new && errno == ENOENT) {
             (void)::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, slot.fd, &ev);
@@ -1355,6 +1393,11 @@ private:
                 s->force_close(*this);
             }
         }
+#if defined(__linux__) && KERLICO_VLESS_HAS_URING
+        if (use_uring_ && uring_.pending_sqes() > 0) {
+            uring_.submit_now();
+        }
+#endif
     }
 
     void drain_pending_ops(int64_t now_ms) {
@@ -1488,11 +1531,14 @@ private:
 
                     if (tag == kTagRecvMulti) {
                         FdSlot* slot = fd_map_.find(id);
-                        if (!slot || slot->recv_gen != gen) {
+                        if (!slot || slot->active_recv_gen != gen) {
                             if (has_buf) uring_.recycle_pbuf(bid);
                             return;
                         }
-                        if (!has_more) slot->uring_recv_armed = false;
+                        if (!has_more) {
+                            slot->active_recv_gen = 0;
+                            slot->uring_recv_armed = false;
+                        }
 
                         if (res == -EINVAL && uring_.pbuf_ready()) {
                             if (has_buf) uring_.recycle_pbuf(bid);
@@ -1504,6 +1550,17 @@ private:
                         }
                         if (res == -ECANCELED) {
                             if (has_buf) uring_.recycle_pbuf(bid);
+                            if (FdSlot* live = fd_map_.find(id); live) {
+                                if (live->proactor_recv_mode &&
+                                    live->want_proactor_recv) {
+                                    apply_fd_mask(*live, /*is_new=*/false);
+                                } else if (!live->proactor_recv_mode &&
+                                           live->fn != nullptr) {
+                                    // Notify session that async RECV cancel finished
+                                    // (e.g. unlocks immediate SOCKHASH handoff!).
+                                    live->fn(live->ctx, id, 0u, now_ms, *this);
+                                }
+                            }
                             return;
                         }
                         if (res == -ENOBUFS) {
@@ -1525,11 +1582,15 @@ private:
                             uring_.recycle_pbuf(bid);
                         }
                         if (!has_more) {
-                            if (FdSlot* live = fd_map_.find(id);
-                                live && live->proactor_recv_mode &&
-                                live->want_proactor_recv &&
-                                !live->uring_recv_armed && res > 0) {
-                                apply_fd_mask(*live, /*is_new=*/false);
+                            if (FdSlot* live = fd_map_.find(id); live) {
+                                if (live->proactor_recv_mode &&
+                                    live->want_proactor_recv &&
+                                    !live->uring_recv_armed && res > 0) {
+                                    apply_fd_mask(*live, /*is_new=*/false);
+                                } else if (!live->proactor_recv_mode &&
+                                           live->fn != nullptr) {
+                                    live->fn(live->ctx, id, 0u, now_ms, *this);
+                                }
                             }
                         }
                         return;
@@ -1630,11 +1691,15 @@ private:
                                             make_ud(kTagPollRead, slot->read_gen, id),
                                             false)) {
                                         slot->uring_read_armed = true;
+                                        slot->uring_read_events = POLLIN;
                                     }
                                 }
                                 return;
                             }
-                            if (!has_more) slot->uring_read_armed = false;
+                            if (!has_more) {
+                                slot->uring_read_armed = false;
+                                slot->uring_read_events = 0;
+                            }
                         }
                         if (res < 0) {
                             if (res == -ECANCELED) return;
@@ -1646,7 +1711,11 @@ private:
                                 serviced_reads.push_back(id);
                             }
                             if (res & POLLOUT) ev_mask |= kEvWrite;
+#ifdef POLLRDHUP
+                            if (res & (POLLERR | POLLHUP | POLLNVAL | POLLRDHUP)) ev_mask |= kEvErr;
+#else
                             if (res & (POLLERR | POLLHUP | POLLNVAL)) ev_mask |= kEvErr;
+#endif
                             if (slot->fn) slot->fn(slot->ctx, id, ev_mask, now_ms, *this);
                         }
                         if (!has_more) {
