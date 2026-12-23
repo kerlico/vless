@@ -10,6 +10,7 @@
 ///   - `packet-up`:  GET `<path>/<session_uuid>` for downlink + sequenced
 ///                   POST `<path>/<session_uuid>/<seq>` (seq = 0, 1, ...) for uplink
 
+#include "../../core/fast_containers.hpp"
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -84,6 +85,11 @@ public:
     // Reads the complete body up to `max_bytes`, distinguishing TooLarge (413)
     // from stream/connection errors (400).
     ReadBodyStatus read_all_body_ex(size_t max_bytes, std::vector<uint8_t>& out);
+
+    // Zero-init-free variant: reads complete body directly into a reusable
+    // `AlignedRawBuf` (eliminates 64 KiB `std::vector::resize` memset(0) per POST).
+    ReadBodyStatus read_all_body_raw(size_t max_bytes, AlignedRawBuf& out,
+                                     size_t& out_len);
 
     // Writes `DATA` frame(s), respecting connection & stream flow-control windows.
     bool write_body(const uint8_t* data, size_t length, bool end_stream = false);

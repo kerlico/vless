@@ -1420,6 +1420,80 @@ ReadBodyStatus H2Stream::read_all_body_ex(size_t max_bytes, std::vector<uint8_t>
     }
 }
 
+ReadBodyStatus H2Stream::read_all_body_raw(size_t max_bytes, AlignedRawBuf& out,
+                                           size_t& out_len) {
+    out_len = 0;
+    if (!conn_ || !state_) return ReadBodyStatus::Failed;
+    if (auto cl = header("content-length")) {
+        uint64_t declared = 0;
+        bool valid_cl = !cl->empty();
+        for (char c : *cl) {
+            if (c < '0' || c > '9') {
+                valid_cl = false;
+                break;
+            }
+            uint64_t next = declared * 10 + static_cast<uint64_t>(c - '0');
+            if (next < declared) return ReadBodyStatus::TooLarge;
+            declared = next;
+        }
+        if (valid_cl) {
+            if (declared > max_bytes) return ReadBodyStatus::TooLarge;
+            if (declared > 0) out.ensure_capacity(static_cast<size_t>(declared));
+        }
+    }
+
+    auto& st = state_;
+    for (;;) {
+        uint32_t conn_wu = 0;
+        uint32_t stream_wu = 0;
+        bool done = false;
+        ReadBodyStatus status = ReadBodyStatus::Ok;
+        {
+            std::unique_lock<std::mutex> lock(conn_->impl_->mutex);
+            st->cv.wait(lock, [&]() {
+                return !st->recv_buf.empty() || st->recv_eof || st->reset ||
+                       conn_->impl_->closed;
+            });
+            const size_t avail = st->recv_buf.size();
+            if (avail > 0) {
+                if (out_len + avail > max_bytes) {
+                    status = ReadBodyStatus::TooLarge;
+                    done = true;
+                } else {
+                    out.ensure_capacity(out_len + avail, out_len);
+                    (void)st->recv_buf.pop(out.data() + out_len, avail);
+                    out_len += avail;
+                    st->consumed_unacked += static_cast<uint32_t>(avail);
+                    conn_->impl_->conn_recv_unacked += static_cast<uint32_t>(avail);
+                    if (!conn_->impl_->closed &&
+                        conn_->impl_->conn_recv_unacked >= kWindowUpdateThreshold) {
+                        conn_wu = conn_->impl_->conn_recv_unacked;
+                        conn_->impl_->conn_recv_unacked = 0;
+                    }
+                    if (!st->recv_eof && !st->reset && !conn_->impl_->closed &&
+                        st->consumed_unacked >= kWindowUpdateThreshold) {
+                        stream_wu = st->consumed_unacked;
+                        st->consumed_unacked = 0;
+                    }
+                }
+            }
+            if (!done && st->recv_buf.empty()) {
+                if (st->reset || (!st->recv_eof && conn_->impl_->closed)) {
+                    status = ReadBodyStatus::Failed;
+                    done = true;
+                } else if (st->recv_eof) {
+                    status = ReadBodyStatus::Ok;
+                    done = true;
+                }
+            }
+        }
+        if (conn_wu > 0 || stream_wu > 0) {
+            (void)conn_->impl_->send_window_updates_unlocked(conn_wu, stream_id_, stream_wu);
+        }
+        if (done) return status;
+    }
+}
+
 std::optional<std::vector<uint8_t>> H2Stream::read_all_body(size_t max_bytes) {
     std::vector<uint8_t> out;
     if (read_all_body_ex(max_bytes, out) != ReadBodyStatus::Ok) {
@@ -1705,25 +1779,50 @@ ClassifyResult classify_request(const std::string& normalized_base_path,
         (qpos == std::string_view::npos)
             ? std::string_view(target_path)
             : std::string_view(target_path.data(), qpos);
-    auto decoded_opt = percent_decode(raw_path);
-    if (!decoded_opt.has_value()) return res;
-    const std::string& path = *decoded_opt;
 
-    std::string base = normalize_base_path(normalized_base_path);
-    std::string suffix;
-    if (base == "/") {
+    std::string decoded_storage;
+    std::string_view path = raw_path;
+    if (raw_path.find('%') != std::string_view::npos) {
+        auto decoded_opt = percent_decode(raw_path);
+        if (!decoded_opt.has_value()) return res;
+        decoded_storage = std::move(*decoded_opt);
+        path = decoded_storage;
+    }
+
+    // Normalize base path in-place via string_view without heap allocation in the common case.
+    std::string_view base_sv(normalized_base_path);
+    if (auto bq = base_sv.find('?'); bq != std::string_view::npos) {
+        base_sv = base_sv.substr(0, bq);
+    }
+    std::string base_storage;
+    if (base_sv.empty()) {
+        base_sv = "/";
+    } else {
+        if (base_sv.front() != '/') {
+            base_storage.reserve(base_sv.size() + 1);
+            base_storage.push_back('/');
+            base_storage.append(base_sv.data(), base_sv.size());
+            base_sv = base_storage;
+        }
+        while (base_sv.size() > 1 && base_sv.back() == '/') {
+            base_sv.remove_suffix(1);
+        }
+    }
+
+    std::string_view suffix;
+    if (base_sv == "/") {
         if (path.empty() || path[0] != '/') {
             res.http_error_status = 404;
             return res;
         }
         suffix = path.substr(1);
     } else {
-        if (path == base) {
-            suffix.clear();
-        } else if (path.size() > base.size() &&
-                   path.compare(0, base.size(), base) == 0 &&
-                   path[base.size()] == '/') {
-            suffix = path.substr(base.size() + 1);
+        if (path == base_sv) {
+            suffix = {};
+        } else if (path.size() > base_sv.size() &&
+                   path.compare(0, base_sv.size(), base_sv) == 0 &&
+                   path[base_sv.size()] == '/') {
+            suffix = path.substr(base_sv.size() + 1);
         } else {
             res.http_error_status = 404;
             return res;
@@ -1737,66 +1836,66 @@ ClassifyResult classify_request(const std::string& normalized_base_path,
     }
 
     while (!suffix.empty() && suffix.back() == '/') {
-        suffix.pop_back();
+        suffix.remove_suffix(1);
     }
 
-    std::vector<std::string> parts;
-    if (!suffix.empty()) {
-        size_t start = 0;
-        while (start <= suffix.size()) {
-            size_t slash = suffix.find('/', start);
-            if (slash == std::string::npos) {
-                parts.push_back(suffix.substr(start));
-                break;
-            }
-            parts.push_back(suffix.substr(start, slash - start));
-            start = slash + 1;
+    auto ieq = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + 32);
+            if (ca != static_cast<unsigned char>(b[i])) return false;
         }
-    }
+        return true;
+    };
 
-    std::string mode = ascii_lower(allowed_mode);
-    if (mode.empty()) mode = "auto";
+    const bool mode_stream_one = ieq(allowed_mode, "stream-one");
+    const bool mode_stream_up = ieq(allowed_mode, "stream-up");
+    const bool mode_packet_up = ieq(allowed_mode, "packet-up");
 
-    if (parts.empty() || parts[0].empty()) {
+    if (suffix.empty()) {
         if (method != "POST") return res;
-        if (mode == "packet-up" || mode == "stream-up") return res;
+        if (mode_packet_up || mode_stream_up) return res;
         res.ok = true;
         res.classified.kind = RequestKindTag::StreamOne;
         return res;
     }
 
-    if (parts.size() == 1) {
-        if (mode == "stream-one") return res;
+    const size_t first_slash = suffix.find('/');
+    if (first_slash == std::string_view::npos) {
+        if (mode_stream_one) return res;
         if (method == "GET") {
             res.ok = true;
             res.classified.kind = RequestKindTag::Download;
-            res.classified.session_id = std::move(parts[0]);
+            res.classified.session_id.assign(suffix.data(), suffix.size());
             return res;
         }
-        if (method != "POST" || mode == "packet-up") return res;
+        if (method != "POST" || mode_packet_up) return res;
         res.ok = true;
         res.classified.kind = RequestKindTag::StreamUp;
-        res.classified.session_id = std::move(parts[0]);
+        res.classified.session_id.assign(suffix.data(), suffix.size());
         return res;
     }
 
-    if (parts.size() == 2 && !parts[0].empty() && !parts[1].empty()) {
-        if (method != "POST") return res;
-        if (mode == "stream-one" || mode == "stream-up") return res;
-        uint64_t seq = 0;
-        for (char c : parts[1]) {
-            if (c < '0' || c > '9') return res;
-            uint64_t next = seq * 10 + static_cast<uint64_t>(c - '0');
-            if (next < seq) return res;
-            seq = next;
-        }
-        res.ok = true;
-        res.classified.kind = RequestKindTag::PacketUp;
-        res.classified.session_id = std::move(parts[0]);
-        res.classified.seq = seq;
+    std::string_view part0 = suffix.substr(0, first_slash);
+    std::string_view rest = suffix.substr(first_slash + 1);
+    if (part0.empty() || rest.empty() || rest.find('/') != std::string_view::npos) {
         return res;
     }
 
+    if (method != "POST") return res;
+    if (mode_stream_one || mode_stream_up) return res;
+    uint64_t seq = 0;
+    for (char c : rest) {
+        if (c < '0' || c > '9') return res;
+        uint64_t next = seq * 10 + static_cast<uint64_t>(c - '0');
+        if (next < seq) return res;
+        seq = next;
+    }
+    res.ok = true;
+    res.classified.kind = RequestKindTag::PacketUp;
+    res.classified.session_id.assign(part0.data(), part0.size());
+    res.classified.seq = seq;
     return res;
 }
 

@@ -108,6 +108,50 @@ struct MuxFrame {
     std::vector<uint8_t> payload;
 };
 
+struct MuxFrameView {
+    uint16_t id{0};
+    uint8_t status{0};
+    uint8_t option{0};
+    uint8_t network{0};    // 1=TCP, 2=UDP (when has_target is true)
+    uint16_t port{0};
+    uint8_t addr_type{0};  // kAddrTypeIpv4 / kAddrTypeDomain / kAddrTypeIpv6
+    const uint8_t* addr_ptr{nullptr};
+    size_t addr_len{0};    // 4 for IPv4, 16 for IPv6, name_len for Domain
+    bool has_target{false};
+    std::array<uint8_t, 8> global_id{};
+    bool has_global_id{false};
+    const uint8_t* payload_ptr{nullptr};
+    size_t payload_len{0};
+};
+
+// Zero-copy, zero-allocation Mux frame decoder: returns non-owning views into
+// `data[0..length)` without calling `inet_ntop` or allocating std::string/vector.
+ParseStatus try_decode_mux_frame_view(const uint8_t* data, size_t length,
+                                      MuxFrameView& out, size_t& consumed) noexcept;
+
+// Formats a `MuxFrameView` address (`addr_type`/`addr_ptr`/`addr_len`) into a
+// host string (called only on first sight of a new destination/session!).
+bool format_mux_addr(uint8_t addr_type, const uint8_t* addr_ptr, size_t addr_len,
+                     std::string& host_out);
+
+// Pre-encodes the invariant Mux reply frame header (`[meta_len(2) | meta...]`)
+// for a UDP leg (KEEP+DATA+UDP+port+addr) into `out_hdr` (must have >= 280B).
+// Returns header length in bytes, or 0 on error.
+size_t preencode_mux_udp_reply_header(uint16_t sid, uint16_t port,
+                                      const std::string& host,
+                                      uint8_t* out_hdr, size_t cap) noexcept;
+
+// Pre-encodes the 6-byte Mux TCP KEEP+DATA header `[0x00, 0x04, sid_hi, sid_lo,
+// KEEP, DATA]` into `out_hdr[6]`.
+inline void preencode_mux_tcp_keep_header(uint16_t sid, uint8_t out_hdr[6]) noexcept {
+    out_hdr[0] = 0x00;
+    out_hdr[1] = 0x04;
+    out_hdr[2] = static_cast<uint8_t>(sid >> 8);
+    out_hdr[3] = static_cast<uint8_t>(sid & 0xFF);
+    out_hdr[4] = kMuxStatusKeep;
+    out_hdr[5] = kMuxOptionData;
+}
+
 ParseStatus try_decode_mux_frame(const uint8_t* data, size_t length,
                                  MuxFrame& out, size_t& consumed);
 
