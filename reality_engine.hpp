@@ -24,6 +24,7 @@
 ///   2. Application phase: outer TLS 1.3 ApplicationData read/write +
 ///      `drain_unread_wire()` for XTLS-Vision `kCommandDirect`.
 
+#include "../../core/fast_containers.hpp"
 #include "reality.hpp"
 #include "tls13.hpp"
 #include "vless.hpp"
@@ -31,6 +32,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -104,6 +106,12 @@ public:
     // `kCommandDirect` transition!). Returns nullopt on EOF/close_notify/error.
     std::optional<std::vector<uint8_t>> read_client(int client_fd);
     bool read_client_into(int client_fd, std::vector<uint8_t>& out);
+    // Zero-copy in-place read: decrypts inside `client_wire_` and returns a
+    // view `(out_ptr, out_len)` valid until the next read/drain call on this
+    // engine. Returns 1 on data, 0 on EOF/error, -1 on timeout (`timeout_ms >= 0`).
+    int read_client_span_timeout(int client_fd, const uint8_t*& out_ptr,
+                                 size_t& out_len, int timeout_ms);
+    bool read_client_span(int client_fd, const uint8_t*& out_ptr, size_t& out_len);
     // Timed read for protocol sniffing: returns 1 on data, 0 on EOF/error,
     // or -1 on timeout (preserving any unread/partial wire bytes).
     int read_client_into_timeout(int client_fd, std::vector<uint8_t>& out, int timeout_ms);
@@ -112,9 +120,29 @@ public:
     // and writes them atomically to `client_fd`. Thread-safe with `read_client`.
     bool write_client(int client_fd, const uint8_t* payload, size_t length);
 
+    // Zero-copy scatter write: encrypts `prefix[0..prefix_len) || payload[0..length)`
+    // directly into TLS 1.3 record(s) via BoringSSL `EVP_AEAD_CTX_sealv` without
+    // concatenating them into an intermediate plaintext buffer.
+    bool write_client_prefix(int client_fd, const uint8_t* prefix, size_t prefix_len,
+                             const uint8_t* payload, size_t length);
+
     // Extracts and clears any raw unread wire bytes buffered after the last
     // decrypted TLS record (called when uplink switches to Vision `kCommandDirect`).
     std::vector<uint8_t> drain_unread_wire();
+
+    // Non-blocking event-driven reactor accessors (zero-copy direct pipelines).
+    tls13::RecordCipher* app_reader() noexcept;
+    tls13::RecordCipher* app_writer() noexcept;
+    AlignedRawBuf& client_wire_buf() noexcept;
+    size_t& client_wire_head() noexcept;
+    size_t& client_wire_tail() noexcept;
+    bool peer_closed() const noexcept;
+    void set_peer_closed(bool v) noexcept;
+    size_t& useless_records() noexcept;
+    std::mutex& write_mutex() noexcept;
+    AlignedRawBuf& write_scratch() noexcept;
+    void touch_io_ms(int64_t ms) noexcept;
+    int64_t last_io_ms() const noexcept;
 
 private:
     struct Impl;
@@ -136,10 +164,13 @@ public:
     // Application phase: decrypts one non-empty ApplicationData record from `fd`.
     std::optional<std::vector<uint8_t>> read_server(int fd);
     bool read_server_into(int fd, std::vector<uint8_t>& out);
+    bool read_server_span(int fd, const uint8_t*& out_ptr, size_t& out_len);
 
     // Encrypts `payload` into TLS 1.3 ApplicationData record(s) and writes to `fd`.
     // Thread-safe with `read_server`.
     bool write_server(int fd, const uint8_t* payload, size_t length);
+    bool write_server_prefix(int fd, const uint8_t* prefix, size_t prefix_len,
+                             const uint8_t* payload, size_t length);
 
     // Drains unread wire bytes when downlink switches to Vision `kCommandDirect`.
     std::vector<uint8_t> drain_unread_wire();

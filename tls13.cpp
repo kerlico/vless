@@ -1,6 +1,6 @@
 #include "tls13.hpp"
 
-#include <openssl/aead.h>
+#include <openssl/crypto.h>
 #include <openssl/digest.h>
 #include <openssl/hkdf.h>
 #include <openssl/hmac.h>
@@ -34,24 +34,17 @@ std::optional<CipherSuite> parse_cipher_suite(uint16_t id) {
 std::vector<uint8_t> extract(Hash hash, const uint8_t* new_secret,
                              size_t new_secret_len, const uint8_t* salt,
                              size_t salt_len) {
-    size_t digest = hash_size(hash);
-    std::vector<uint8_t> ikm;
-    if (new_secret != nullptr && new_secret_len > 0) {
-        ikm.assign(new_secret, new_secret + new_secret_len);
-    } else {
-        ikm.assign(digest, 0);
-    }
-    std::vector<uint8_t> salt_copy;
-    if (salt != nullptr && salt_len > 0) {
-        salt_copy.assign(salt, salt + salt_len);
-    } else {
-        salt_copy.assign(digest, 0);
-    }
+    const size_t digest = hash_size(hash);
+    uint8_t zero_buf[SHA384_DIGEST_LENGTH]{};
+    const uint8_t* ikm = (new_secret != nullptr && new_secret_len > 0) ? new_secret : zero_buf;
+    const size_t ikm_len = (new_secret != nullptr && new_secret_len > 0) ? new_secret_len : digest;
+    const uint8_t* salt_p = (salt != nullptr && salt_len > 0) ? salt : zero_buf;
+    const size_t salt_l = (salt != nullptr && salt_len > 0) ? salt_len : digest;
+
     std::vector<uint8_t> out(digest);
     unsigned out_length = 0;
     const EVP_MD* md = (hash == Hash::Sha256) ? EVP_sha256() : EVP_sha384();
-    HMAC(md, salt_copy.data(), static_cast<int>(salt_copy.size()), ikm.data(),
-         ikm.size(), out.data(), &out_length);
+    HMAC(md, salt_p, static_cast<int>(salt_l), ikm, ikm_len, out.data(), &out_length);
     return out;
 }
 
@@ -59,22 +52,29 @@ std::vector<uint8_t> expand_label(Hash hash, const uint8_t* secret,
                                   size_t secret_len, const char* label,
                                   const uint8_t* context, size_t context_len,
                                   size_t length) {
-    std::string full_label = std::string("tls13 ") + label;
-    std::vector<uint8_t> hkdf_label;
-    hkdf_label.reserve(4 + full_label.size() + context_len);
-    hkdf_label.push_back(static_cast<uint8_t>(length >> 8));
-    hkdf_label.push_back(static_cast<uint8_t>(length));
-    hkdf_label.push_back(static_cast<uint8_t>(full_label.size()));
-    hkdf_label.insert(hkdf_label.end(), full_label.begin(), full_label.end());
-    hkdf_label.push_back(static_cast<uint8_t>(context_len));
+    const size_t label_len = std::strlen(label);
+    const size_t full_label_len = 6 + label_len;  // "tls13 " + label
+    uint8_t stack_label[256];
+    std::vector<uint8_t> heap_label;
+    const size_t total = 4 + full_label_len + context_len;
+    uint8_t* dst = stack_label;
+    if (total > sizeof(stack_label)) {
+        heap_label.resize(total);
+        dst = heap_label.data();
+    }
+    dst[0] = static_cast<uint8_t>(length >> 8);
+    dst[1] = static_cast<uint8_t>(length);
+    dst[2] = static_cast<uint8_t>(full_label_len);
+    std::memcpy(dst + 3, "tls13 ", 6);
+    std::memcpy(dst + 9, label, label_len);
+    dst[3 + full_label_len] = static_cast<uint8_t>(context_len);
     if (context != nullptr && context_len > 0) {
-        hkdf_label.insert(hkdf_label.end(), context, context + context_len);
+        std::memcpy(dst + 4 + full_label_len, context, context_len);
     }
 
     const EVP_MD* md = (hash == Hash::Sha256) ? EVP_sha256() : EVP_sha384();
     std::vector<uint8_t> out(length);
-    HKDF_expand(out.data(), out.size(), md, secret, secret_len,
-                hkdf_label.data(), hkdf_label.size());
+    HKDF_expand(out.data(), out.size(), md, secret, secret_len, dst, total);
     return out;
 }
 
@@ -130,22 +130,18 @@ KeySchedule KeySchedule::build(
     out.hash = hash;
     size_t digest = hash_size(hash);
 
-    std::vector<uint8_t> zero(digest, 0);
+    uint8_t zero[SHA384_DIGEST_LENGTH]{};
     std::vector<uint8_t> empty_hash = Transcript(hash).sum();
 
-    // EarlySecret = HKDF-Extract(salt=0^L, ikm=0^L)
-    out.early_secret = extract(hash, zero.data(), zero.size(), zero.data(), zero.size());
+    out.early_secret = extract(hash, zero, digest, zero, digest);
 
-    // derived = Derive-Secret(EarlySecret, "derived", "") -> uses Hash("")!
     std::vector<uint8_t> derived =
         expand_label(hash, out.early_secret.data(), out.early_secret.size(),
                      "derived", empty_hash.data(), empty_hash.size(), digest);
 
-    // HandshakeSecret = HKDF-Extract(salt=derived, ikm=shared)
     out.handshake_secret =
         extract(hash, shared, shared_len, derived.data(), derived.size());
 
-    // Handshake traffic secrets at ServerHello transcript hash.
     out.client_handshake_traffic =
         expand_label(hash, out.handshake_secret.data(), out.handshake_secret.size(),
                      "c hs traffic", transcript_at_server_hello.data(),
@@ -155,14 +151,12 @@ KeySchedule KeySchedule::build(
                      "s hs traffic", transcript_at_server_hello.data(),
                      transcript_at_server_hello.size(), digest);
 
-    // MasterSecret = HKDF-Extract(salt=Derive-Secret(HandshakeSecret, "derived", ""), ikm=0^L)
     std::vector<uint8_t> derived2 =
         expand_label(hash, out.handshake_secret.data(), out.handshake_secret.size(),
                      "derived", empty_hash.data(), empty_hash.size(), digest);
     out.master_secret =
-        extract(hash, zero.data(), zero.size(), derived2.data(), derived2.size());
+        extract(hash, zero, digest, derived2.data(), derived2.size());
 
-    // Application traffic secrets at server-Finished transcript hash.
     out.client_application_traffic =
         expand_label(hash, out.master_secret.data(), out.master_secret.size(),
                      "c ap traffic", transcript_at_server_finished.data(),
@@ -190,32 +184,15 @@ std::vector<uint8_t> finished_verify(
     return out;
 }
 
-struct RecordCipher::Impl {
-    EVP_AEAD_CTX ctx{};
-    std::array<uint8_t, 12> iv{};
-    bool ok{false};
-    uint64_t read_sequence{0};
-    uint64_t write_sequence{0};
-    std::vector<uint8_t> inner_scratch;
-
-    ~Impl() {
-        if (ok) EVP_AEAD_CTX_cleanup(&ctx);
-    }
-
-    void make_nonce(uint64_t sequence, uint8_t out[12]) const {
-        std::memcpy(out, iv.data(), 12);
-        for (int i = 0; i < 8; ++i) {
-            out[4 + i] ^= static_cast<uint8_t>(sequence >> (56 - i * 8));
-        }
-    }
-};
+// =========================================================== RecordCipher ==
 
 RecordCipher::RecordCipher(CipherSuite suite,
                            const std::vector<uint8_t>& traffic_secret,
                            uint64_t initial_seq)
-    : impl_(std::make_unique<Impl>()) {
-    Hash h = suite_hash(suite);
-    size_t key_len = suite_key_size(suite);
+    : suite_(suite), read_sequence_(initial_seq), write_sequence_(initial_seq) {
+    EVP_AEAD_CTX_zero(&ctx_);
+    const Hash h = suite_hash(suite);
+    const size_t key_len = suite_key_size(suite);
     if (traffic_secret.size() != hash_size(h)) return;
 
     std::vector<uint8_t> key =
@@ -224,9 +201,11 @@ RecordCipher::RecordCipher(CipherSuite suite,
     std::vector<uint8_t> iv =
         expand_label(h, traffic_secret.data(), traffic_secret.size(), "iv",
                      nullptr, 0, 12);
-    std::memcpy(impl_->iv.data(), iv.data(), 12);
-    impl_->read_sequence = initial_seq;
-    impl_->write_sequence = initial_seq;
+    std::memcpy(key_.data(), key.data(), key_len);
+    key_len_ = key_len;
+    std::memcpy(iv_.data(), iv.data(), 12);
+    std::memcpy(&iv_lo_raw_, iv_.data(), 4);
+    std::memcpy(&iv_hi_raw_, iv_.data() + 4, 8);
 
     const EVP_AEAD* aead = nullptr;
     switch (suite) {
@@ -241,25 +220,230 @@ RecordCipher::RecordCipher(CipherSuite suite,
             break;
     }
     if (aead != nullptr) {
-        impl_->ok = EVP_AEAD_CTX_init(&impl_->ctx, aead, key.data(), key.size(),
-                                      16, nullptr) == 1;
+        ok_ = EVP_AEAD_CTX_init(&ctx_, aead, key_.data(), key_len_, 16, nullptr) == 1;
     }
 }
 
-RecordCipher::RecordCipher(Hash /*hash*/, const std::vector<uint8_t>& raw_key)
-    : impl_(std::make_unique<Impl>()) {
+RecordCipher::RecordCipher(Hash /*hash*/, const std::vector<uint8_t>& raw_key) {
+    EVP_AEAD_CTX_zero(&ctx_);
     const EVP_AEAD* aead =
         raw_key.size() == 32 ? EVP_aead_aes_256_gcm() : EVP_aead_aes_128_gcm();
+    suite_ = raw_key.size() == 32 ? CipherSuite::Aes256GcmSha384
+                                  : CipherSuite::Aes128GcmSha256;
     if (raw_key.size() == 16 || raw_key.size() == 32) {
-        impl_->ok = EVP_AEAD_CTX_init(&impl_->ctx, aead, raw_key.data(),
-                                      raw_key.size(), 16, nullptr) == 1;
+        std::memcpy(key_.data(), raw_key.data(), raw_key.size());
+        key_len_ = raw_key.size();
+        ok_ = EVP_AEAD_CTX_init(&ctx_, aead, key_.data(), key_len_, 16, nullptr) == 1;
     }
 }
 
-RecordCipher::~RecordCipher() = default;
+RecordCipher::~RecordCipher() {
+    if (ok_) {
+        EVP_AEAD_CTX_cleanup(&ctx_);
+    }
+    OPENSSL_cleanse(key_.data(), key_.size());
+}
 
-uint64_t RecordCipher::write_sequence() const { return impl_->write_sequence; }
-uint64_t RecordCipher::read_sequence() const { return impl_->read_sequence; }
+TrafficKeyMaterial RecordCipher::export_write_material() const noexcept {
+    TrafficKeyMaterial m;
+    m.suite = suite_;
+    m.key = key_;
+    m.key_len = key_len_;
+    m.iv = iv_;
+    m.seq = write_sequence_;
+    return m;
+}
+
+TrafficKeyMaterial RecordCipher::export_read_material() const noexcept {
+    TrafficKeyMaterial m;
+    m.suite = suite_;
+    m.key = key_;
+    m.key_len = key_len_;
+    m.iv = iv_;
+    m.seq = read_sequence_;
+    return m;
+}
+
+size_t RecordCipher::seal_into(uint8_t* __restrict rec, uint8_t content_type,
+                               const uint8_t* __restrict payload,
+                               size_t payload_len,
+                               size_t zero_padding) noexcept {
+    if (!ok_) return 0;
+    const size_t extra_len = 1 + zero_padding;
+    const size_t inner_len = payload_len + extra_len;
+    const size_t sealed_len = inner_len + 16;
+    if (sealed_len > 16640) return 0;
+
+    rec[0] = 23;
+    rec[1] = 0x03;
+    rec[2] = 0x03;
+    rec[3] = static_cast<uint8_t>(sealed_len >> 8);
+    rec[4] = static_cast<uint8_t>(sealed_len);
+
+    uint8_t nonce[12];
+    make_nonce(write_sequence_, nonce);
+
+    uint8_t stack_extra[256];
+    const uint8_t* extra_ptr = stack_extra;
+    std::vector<uint8_t> heap_extra;
+    if (zero_padding == 0) {
+        stack_extra[0] = content_type;
+    } else if (extra_len <= sizeof(stack_extra)) {
+        stack_extra[0] = content_type;
+        std::memset(stack_extra + 1, 0, zero_padding);
+    } else {
+        heap_extra.assign(extra_len, 0);
+        heap_extra[0] = content_type;
+        extra_ptr = heap_extra.data();
+    }
+
+    size_t out_tag_len = 0;
+    if (EVP_AEAD_CTX_seal_scatter(&ctx_, rec + 5, rec + 5 + payload_len,
+                                  &out_tag_len, extra_len + 16, nonce, 12,
+                                  payload, payload_len, extra_ptr, extra_len,
+                                  rec, 5) != 1 ||
+        out_tag_len != extra_len + 16) {
+        return 0;
+    }
+    write_sequence_ += 1;
+    return 5 + sealed_len;
+}
+
+size_t RecordCipher::seal_inplace(uint8_t* __restrict rec, uint8_t content_type,
+                                  size_t payload_len,
+                                  size_t zero_padding) noexcept {
+    if (!ok_) return 0;
+    const size_t extra_len = 1 + zero_padding;
+    const size_t inner_len = payload_len + extra_len;
+    const size_t sealed_len = inner_len + 16;
+    if (sealed_len > 16640) return 0;
+
+    rec[0] = 23;
+    rec[1] = 0x03;
+    rec[2] = 0x03;
+    rec[3] = static_cast<uint8_t>(sealed_len >> 8);
+    rec[4] = static_cast<uint8_t>(sealed_len);
+
+    uint8_t nonce[12];
+    make_nonce(write_sequence_, nonce);
+
+    if (zero_padding == 0) {
+        // Ultra-hot steady-state path: 1 byte content_type, zero heap/memset.
+        size_t out_tag_len = 0;
+        if (EVP_AEAD_CTX_seal_scatter(&ctx_, rec + 5, rec + 5 + payload_len,
+                                      &out_tag_len, 17, nonce, 12, rec + 5,
+                                      payload_len, &content_type, 1, rec, 5) != 1 ||
+            out_tag_len != 17) {
+            return 0;
+        }
+        write_sequence_ += 1;
+        return 5 + sealed_len;
+    }
+
+    uint8_t stack_extra[256];
+    const uint8_t* extra_ptr = stack_extra;
+    std::vector<uint8_t> heap_extra;
+    if (extra_len <= sizeof(stack_extra)) {
+        stack_extra[0] = content_type;
+        std::memset(stack_extra + 1, 0, zero_padding);
+    } else {
+        heap_extra.assign(extra_len, 0);
+        heap_extra[0] = content_type;
+        extra_ptr = heap_extra.data();
+    }
+
+    size_t out_tag_len = 0;
+    if (EVP_AEAD_CTX_seal_scatter(&ctx_, rec + 5, rec + 5 + payload_len,
+                                  &out_tag_len, extra_len + 16, nonce, 12,
+                                  rec + 5, payload_len, extra_ptr, extra_len,
+                                  rec, 5) != 1 ||
+        out_tag_len != extra_len + 16) {
+        return 0;
+    }
+    write_sequence_ += 1;
+    return 5 + sealed_len;
+}
+
+size_t RecordCipher::seal_two_into(uint8_t* __restrict rec, uint8_t content_type,
+                                   const uint8_t* __restrict p1, size_t n1,
+                                   const uint8_t* __restrict p2,
+                                   size_t n2) noexcept {
+    if (!ok_) return 0;
+    const size_t payload_len = n1 + n2;
+    const size_t inner_len = payload_len + 1;
+    const size_t sealed_len = inner_len + 16;
+    if (sealed_len > 16640) return 0;
+
+    rec[0] = 23;
+    rec[1] = 0x03;
+    rec[2] = 0x03;
+    rec[3] = static_cast<uint8_t>(sealed_len >> 8);
+    rec[4] = static_cast<uint8_t>(sealed_len);
+
+    uint8_t nonce[12];
+    make_nonce(write_sequence_, nonce);
+
+    CRYPTO_IOVEC iov[3];
+    size_t niov = 0;
+    size_t off = 5;
+    if (n1 > 0) {
+        iov[niov++] = CRYPTO_IOVEC{rec + off, p1, n1};
+        off += n1;
+    }
+    if (n2 > 0) {
+        iov[niov++] = CRYPTO_IOVEC{rec + off, p2, n2};
+        off += n2;
+    }
+    iov[niov++] = CRYPTO_IOVEC{rec + off, &content_type, 1};
+    off += 1;
+
+    CRYPTO_IVEC aad{rec, 5};
+    size_t out_tag_len = 0;
+    if (EVP_AEAD_CTX_sealv(&ctx_, iov, niov, rec + off, &out_tag_len, 16,
+                           nonce, 12, &aad, 1) != 1 ||
+        out_tag_len != 16) {
+        return 0;
+    }
+    write_sequence_ += 1;
+    return 5 + sealed_len;
+}
+
+bool RecordCipher::open_inplace(uint8_t* __restrict record, size_t length,
+                                uint8_t& content_type,
+                                size_t& out_plain_len) noexcept {
+    if (!ok_ || record == nullptr || length < 5 + 17) return false;
+    if (record[0] != 23 || record[1] != 0x03 || record[2] != 0x03) {
+        return false;
+    }
+    const size_t sealed_len = (size_t(record[3]) << 8) | record[4];
+    if (sealed_len > 16640 || 5 + sealed_len != length) return false;
+
+    uint8_t nonce[12];
+    make_nonce(read_sequence_, nonce);
+    read_sequence_ += 1;
+
+    const size_t inner_len = sealed_len - 16;
+    uint8_t* ct_ptr = record + 5;
+    if (EVP_AEAD_CTX_open_gather(&ctx_, ct_ptr, nonce, 12, ct_ptr, inner_len,
+                                 ct_ptr + inner_len, 16, record, 5) != 1) {
+        return false;
+    }
+
+    size_t pos = inner_len;
+    // Fast path: 99.99% of TLS 1.3 app records carry 0 trailing zero padding.
+    if (ct_ptr[pos - 1] != 0) [[likely]] {
+        content_type = ct_ptr[pos - 1];
+        out_plain_len = pos - 1;
+        return true;
+    }
+    while (pos > 0 && ct_ptr[pos - 1] == 0) {
+        --pos;
+    }
+    if (pos == 0) return false;
+    content_type = ct_ptr[pos - 1];
+    out_plain_len = pos - 1;
+    return true;
+}
 
 std::optional<std::vector<uint8_t>> RecordCipher::seal(
     uint8_t content_type, const uint8_t* payload, size_t length) {
@@ -269,40 +453,11 @@ std::optional<std::vector<uint8_t>> RecordCipher::seal(
 bool RecordCipher::seal_append(uint8_t content_type, const uint8_t* payload,
                                size_t length, size_t zero_padding,
                                std::vector<uint8_t>& out) {
-    if (!impl_->ok) return false;
-    size_t inner_len = length + 1 + zero_padding;
-    if (inner_len + 16 > 16640) return false;
-
-    if (impl_->inner_scratch.size() < inner_len) {
-        impl_->inner_scratch.resize(inner_len);
-    }
-    if (payload != nullptr && length > 0) {
-        std::memcpy(impl_->inner_scratch.data(), payload, length);
-    }
-    impl_->inner_scratch[length] = content_type;
-    if (zero_padding > 0) {
-        std::memset(impl_->inner_scratch.data() + length + 1, 0, zero_padding);
-    }
-
-    size_t sealed_length = inner_len + 16;
-    size_t base = out.size();
-    out.resize(base + 5 + sealed_length);
-    uint8_t* rec = out.data() + base;
-    rec[0] = 23;
-    rec[1] = 0x03;
-    rec[2] = 0x03;
-    rec[3] = static_cast<uint8_t>(sealed_length >> 8);
-    rec[4] = static_cast<uint8_t>(sealed_length);
-
-    uint8_t nonce[12];
-    impl_->make_nonce(impl_->write_sequence, nonce);
-    impl_->write_sequence += 1;
-
-    size_t out_length = 0;
-    if (EVP_AEAD_CTX_seal(&impl_->ctx, rec + 5, &out_length, sealed_length,
-                          nonce, sizeof(nonce), impl_->inner_scratch.data(),
-                          inner_len, rec, 5) != 1 ||
-        out_length != sealed_length) {
+    const size_t total = 5 + length + 1 + zero_padding + 16;
+    if (!ok_ || total > 5 + 16640) return false;
+    const size_t base = out.size();
+    out.resize(base + total);
+    if (seal_into(out.data() + base, content_type, payload, length, zero_padding) != total) {
         out.resize(base);
         return false;
     }
@@ -322,27 +477,31 @@ std::optional<std::vector<uint8_t>> RecordCipher::seal_padded(
 
 bool RecordCipher::open_into(const uint8_t* record, size_t length,
                              uint8_t& content_type, std::vector<uint8_t>& out) {
-    if (!impl_->ok || record == nullptr || length < 5 + 17) return false;
+    if (!ok_ || record == nullptr || length < 5 + 17) return false;
     if (record[0] != 23 || record[1] != 0x03 || record[2] != 0x03) {
         return false;
     }
-    size_t sealed_length = (size_t(record[3]) << 8) | record[4];
-    if (sealed_length > 16640 || 5 + sealed_length != length) return false;
+    const size_t sealed_len = (size_t(record[3]) << 8) | record[4];
+    if (sealed_len > 16640 || 5 + sealed_len != length) return false;
 
     uint8_t nonce[12];
-    impl_->make_nonce(impl_->read_sequence, nonce);
-    impl_->read_sequence += 1;
+    make_nonce(read_sequence_, nonce);
+    read_sequence_ += 1;
 
-    size_t max_plain = sealed_length - 16;
-    out.resize(max_plain);
-    size_t out_length = 0;
-    if (EVP_AEAD_CTX_open(&impl_->ctx, out.data(), &out_length, max_plain,
-                          nonce, sizeof(nonce), record + 5, sealed_length,
-                          record, 5) != 1) {
+    const size_t inner_len = sealed_len - 16;
+    out.resize(inner_len);
+    if (EVP_AEAD_CTX_open_gather(&ctx_, out.data(), nonce, 12, record + 5,
+                                 inner_len, record + 5 + inner_len, 16,
+                                 record, 5) != 1) {
         out.clear();
         return false;
     }
-    size_t pos = out_length;
+    size_t pos = inner_len;
+    if (out[pos - 1] != 0) [[likely]] {
+        content_type = out[pos - 1];
+        out.resize(pos - 1);
+        return true;
+    }
     while (pos > 0 && out[pos - 1] == 0) {
         --pos;
     }
