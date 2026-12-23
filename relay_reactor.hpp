@@ -109,6 +109,9 @@ class VlessPollUring {
 public:
     static constexpr uint32_t kSetupCoopTaskrun = (1u << 8);
     static constexpr uint32_t kSetupSingleIssuer = (1u << 12);
+    static constexpr uint32_t kSetupDeferTaskrun = (1u << 13);
+    static constexpr uint32_t kPollAddMulti = (1u << 0);
+    static constexpr uint32_t kCqeFMore = (1u << 1);
     static constexpr uint32_t kFeatSingleMmap = (1u << 0);
     static constexpr uint32_t kFeatExtArg = (1u << 8);
     static constexpr uint32_t kEnterGetevents = (1u << 0);
@@ -121,6 +124,14 @@ public:
     VlessPollUring& operator=(const VlessPollUring&) = delete;
 
     bool available() const noexcept { return ring_fd_ >= 0; }
+    bool poll_multi_supported() const noexcept { return poll_multi_supported_; }
+    void disable_poll_multi() noexcept { poll_multi_supported_ = false; }
+    uint32_t pending_sqes() const noexcept { return pending_sqes_; }
+    bool cqe_ready() const noexcept {
+        return ring_fd_ >= 0 &&
+               cq_head_->load(std::memory_order_relaxed) !=
+                   cq_tail_->load(std::memory_order_acquire);
+    }
 
     bool init(uint32_t entries = 512) noexcept {
         if (const char* no = std::getenv("KERLICO_NO_URING");
@@ -128,6 +139,7 @@ public:
             return false;
         }
         const uint32_t flag_sets[] = {
+            kSetupSingleIssuer | kSetupDeferTaskrun,
             kSetupSingleIssuer | kSetupCoopTaskrun,
             kSetupCoopTaskrun,
             0u,
@@ -240,12 +252,14 @@ public:
         return sqe;
     }
 
-    bool prep_poll_add(int fd, uint32_t poll_mask, uint64_t user_data) noexcept {
+    bool prep_poll_add(int fd, uint32_t poll_mask, uint64_t user_data,
+                       bool multishot = false) noexcept {
         io_uring_sqe* sqe = get_sqe();
         if (!sqe) return false;
         sqe->opcode = IORING_OP_POLL_ADD;
         sqe->fd = fd;
         sqe->poll32_events = poll_mask;
+        sqe->len = (multishot && poll_multi_supported_) ? kPollAddMulti : 0u;
         sqe->user_data = user_data;
         return true;
     }
@@ -271,13 +285,25 @@ public:
         }
     }
 
-    // Submits pending SQEs and waits for at least 1 CQE (or `timeout_ms` timeout).
+    // Submits pending SQEs and waits for at least 1 CQE (or `timeout_ms` timeout;
+    // `timeout_ms == 0` performs a non-blocking submit + reap of deferred task_work).
     template <typename Fn>
     size_t submit_and_wait(int timeout_ms, Fn&& on_cqe) noexcept {
-        // First check if CQEs are already waiting (avoid blocking if work is ready).
         uint32_t c_head = cq_head_->load(std::memory_order_relaxed);
         uint32_t c_tail = cq_tail_->load(std::memory_order_acquire);
-        if (c_head == c_tail) {
+        if (timeout_ms == 0) {
+            if (pending_sqes_ > 0 || c_head == c_tail) {
+                sq_tail_->store(local_sq_tail_, std::memory_order_release);
+                const uint32_t to_submit = pending_sqes_;
+                pending_sqes_ = 0;
+                for (;;) {
+                    long r = ::syscall(__NR_io_uring_enter, ring_fd_, to_submit, 0u,
+                                       kEnterGetevents, nullptr, 0u);
+                    if (r >= 0 || errno != EINTR) break;
+                }
+                c_tail = cq_tail_->load(std::memory_order_acquire);
+            }
+        } else if (c_head == c_tail) {
             if (ext_arg_) {
                 sq_tail_->store(local_sq_tail_, std::memory_order_release);
                 const uint32_t to_submit = pending_sqes_;
@@ -300,7 +326,6 @@ public:
                     if (errno == ETIME) break;
                 }
             } else {
-                // Pre-5.11 fallback: submit IORING_OP_TIMEOUT SQE.
                 struct {
                     int64_t tv_sec;
                     long long tv_nsec;
@@ -326,15 +351,19 @@ public:
             c_tail = cq_tail_->load(std::memory_order_acquire);
         }
 
+        // Batch-advance cq_head ONCE per drained wave (eliminates per-CQE atomic store).
         size_t count = 0;
         while (c_head != c_tail) {
-            const io_uring_cqe cqe = cqes_[c_head & cq_mask_];
-            ++c_head;
-            ++count;
-            cq_head_->store(c_head, std::memory_order_release);
-            if (cqe.user_data != kIgnoreUserData) {
-                on_cqe(cqe.user_data, cqe.res);
+            const uint32_t batch_end = c_tail;
+            while (c_head != batch_end) {
+                const io_uring_cqe cqe = cqes_[c_head & cq_mask_];
+                ++c_head;
+                ++count;
+                if (cqe.user_data != kIgnoreUserData) {
+                    on_cqe(cqe.user_data, cqe.res, cqe.flags);
+                }
             }
+            cq_head_->store(c_head, std::memory_order_release);
             c_tail = cq_tail_->load(std::memory_order_acquire);
         }
         return count;
@@ -347,6 +376,7 @@ private:
     int ring_fd_{-1};
     bool single_mmap_{false};
     bool ext_arg_{false};
+    bool poll_multi_supported_{true};
     void* sq_ptr_{nullptr};
     void* cq_ptr_{nullptr};
     size_t sq_ring_sz_{0};
@@ -526,8 +556,6 @@ public:
         slot.desired_mask = mask;
         slot.ctx = ctx;
         slot.fn = fn;
-        slot.gen = ++next_gen_;
-        if (slot.gen == 0) slot.gen = ++next_gen_;
         fd_map_.insert_or_assign(fd, slot);
         apply_fd_mask(*fd_map_.find(fd), /*is_new=*/true);
     }
@@ -556,9 +584,13 @@ public:
 #elif defined(__linux__)
 #if KERLICO_VLESS_HAS_URING
         if (use_uring_) {
-            if (slot->uring_armed_mask != 0) {
-                (void)uring_.prep_poll_remove(make_ud(slot->gen, fd));
-                slot->uring_armed_mask = 0;
+            if (slot->uring_read_armed) {
+                (void)uring_.prep_poll_remove(make_ud(slot->read_gen, false, fd));
+                slot->uring_read_armed = false;
+            }
+            if (slot->uring_write_armed) {
+                (void)uring_.prep_poll_remove(make_ud(slot->write_gen, true, fd));
+                slot->uring_write_armed = false;
             }
         } else
 #endif
@@ -584,6 +616,21 @@ public:
         sess->shard_session_idx = SIZE_MAX;
     }
 
+    // Shard-thread-only: requeues an fd whose bounded read loop hit its round cap
+    // so persistent edge-triggered IORING_POLL_ADD_MULTI never stalls on residual
+    // kernel socket bytes.
+    void requeue_read(int fd) noexcept {
+#if defined(__linux__) && KERLICO_VLESS_HAS_URING
+        if (!use_uring_ || fd < 0) return;
+        for (size_t i = 0; i < carry_reads_.size(); ++i) {
+            if (carry_reads_[i] == fd) return;
+        }
+        carry_reads_.push_back(fd);
+#else
+        (void)fd;
+#endif
+    }
+
     // Registers a session for post-tick deferred flush (e.g. H2 multi-stream cork).
     void schedule_tick_flush(void* ctx, void (*fn)(void*, VlessRelayShard&) noexcept) {
         for (size_t i = 0; i < tick_flushes_.size(); ++i) {
@@ -597,8 +644,10 @@ private:
         int fd{-1};
         uint32_t desired_mask{0};
         uint32_t kqueue_mask{0};
-        uint32_t uring_armed_mask{0};
-        uint32_t gen{0};
+        uint32_t read_gen{0};
+        uint32_t write_gen{0};
+        bool uring_read_armed{false};
+        bool uring_write_armed{false};
         void* ctx{nullptr};
         FdEventFn fn{nullptr};
     };
@@ -608,15 +657,19 @@ private:
         void (*fn)(void*, VlessRelayShard&) noexcept {nullptr};
     };
 
-    static uint64_t make_ud(uint32_t gen, int fd) noexcept {
-        return (static_cast<uint64_t>(gen) << 32) | static_cast<uint32_t>(fd);
+    uint32_t alloc_gen() noexcept {
+        uint32_t g = (++next_gen_) & 0x7FFFFFFFu;
+        if (g == 0 || g == 0x7FFFFFFFu) {
+            next_gen_ = 1;
+            g = 1;
+        }
+        return g;
     }
 
-    static uint32_t to_poll_mask(uint32_t mask) noexcept {
-        uint32_t pm = 0;
-        if (mask & kEvRead) pm |= POLLIN;
-        if (mask & kEvWrite) pm |= POLLOUT;
-        return pm;
+    static uint64_t make_ud(uint32_t gen, bool is_write, int fd) noexcept {
+        return (static_cast<uint64_t>(gen) << 33) |
+               (is_write ? (1ULL << 32) : 0ULL) |
+               static_cast<uint32_t>(fd);
     }
 
     void wake() noexcept {
@@ -659,18 +712,34 @@ private:
 #if KERLICO_VLESS_HAS_URING
         if (use_uring_) {
             (void)is_new;
-            if (slot.uring_armed_mask == slot.desired_mask) return;
-            if (slot.uring_armed_mask != 0) {
-                (void)uring_.prep_poll_remove(make_ud(slot.gen, slot.fd));
-                slot.uring_armed_mask = 0;
-            }
-            if (slot.desired_mask != 0) {
-                slot.gen = ++next_gen_;
-                if (slot.gen == 0) slot.gen = ++next_gen_;
-                if (uring_.prep_poll_add(slot.fd, to_poll_mask(slot.desired_mask),
-                                         make_ud(slot.gen, slot.fd))) {
-                    slot.uring_armed_mask = slot.desired_mask;
+            // Keep read (persistent POLL_ADD_MULTI) and write (one-shot POLLOUT)
+            // completely independent so toggling kEvWrite during backpressure
+            // never cancels and recreates the persistent read poll.
+            const bool want_r = (slot.desired_mask & kEvRead) != 0;
+            const bool want_w = (slot.desired_mask & kEvWrite) != 0;
+            if (want_r && !slot.uring_read_armed) {
+                slot.read_gen = alloc_gen();
+                if (uring_.prep_poll_add(slot.fd, POLLIN,
+                                         make_ud(slot.read_gen, false, slot.fd),
+                                         /*multishot=*/true)) {
+                    slot.uring_read_armed = true;
                 }
+            } else if (!want_r && slot.uring_read_armed) {
+                (void)uring_.prep_poll_remove(
+                    make_ud(slot.read_gen, false, slot.fd));
+                slot.uring_read_armed = false;
+            }
+            if (want_w && !slot.uring_write_armed) {
+                slot.write_gen = alloc_gen();
+                if (uring_.prep_poll_add(slot.fd, POLLOUT,
+                                         make_ud(slot.write_gen, true, slot.fd),
+                                         /*multishot=*/false)) {
+                    slot.uring_write_armed = true;
+                }
+            } else if (!want_w && slot.uring_write_armed) {
+                (void)uring_.prep_poll_remove(
+                    make_ud(slot.write_gen, true, slot.fd));
+                slot.uring_write_armed = false;
             }
             return;
         }
@@ -745,7 +814,9 @@ private:
         // inside the exact shard worker thread that calls io_uring_enter!
         use_uring_ = uring_.init(512);
         if (use_uring_) {
-            (void)uring_.prep_poll_add(wake_pipe_[0], POLLIN, VlessPollUring::kWakeUserData);
+            (void)uring_.prep_poll_add(wake_pipe_[0], POLLIN,
+                                       VlessPollUring::kWakeUserData,
+                                       /*multishot=*/true);
         }
 #endif
         last_timer_ms_ = reactor_now_ms();
@@ -783,49 +854,114 @@ private:
 #elif defined(__linux__)
 #if KERLICO_VLESS_HAS_URING
         if (use_uring_) {
+            uint32_t carry_streak = 0;
             while (!stopping_.load(std::memory_order_acquire)) {
                 bool woke = false;
+                bool wake_needs_rearm = false;
                 int64_t now_ms = 0;
-                uring_.submit_and_wait(1000, [&](uint64_t ud, int32_t res) noexcept {
+                SmallVec<int, 32> serviced_reads;
+
+                auto on_cqe = [&](uint64_t ud, int32_t res, uint32_t flags) noexcept {
                     if (now_ms == 0) now_ms = reactor_now_ms();
+                    const bool has_more = (flags & VlessPollUring::kCqeFMore) != 0;
                     if (ud == VlessPollUring::kWakeUserData) {
+                        if (res == -EINVAL && uring_.poll_multi_supported()) {
+                            uring_.disable_poll_multi();
+                            wake_needs_rearm = true;
+                            return;
+                        }
                         woke = true;
+                        if (!has_more) wake_needs_rearm = true;
                         return;
                     }
                     const int fd = static_cast<int>(ud & 0xFFFFFFFFu);
-                    const uint32_t gen = static_cast<uint32_t>(ud >> 32);
+                    const bool is_write = ((ud >> 32) & 1ULL) != 0;
+                    const uint32_t gen = static_cast<uint32_t>(ud >> 33);
                     FdSlot* slot = fd_map_.find(fd);
-                    if (!slot || slot->gen != gen) return;
-                    // One-shot POLL_ADD completed -> mark disarmed before callback.
-                    slot->uring_armed_mask = 0;
+                    if (!slot) return;
+                    if (is_write) {
+                        if (slot->write_gen != gen) return;
+                        if (!has_more) slot->uring_write_armed = false;
+                    } else {
+                        if (slot->read_gen != gen) return;
+                        if (res == -EINVAL && uring_.poll_multi_supported()) {
+                            uring_.disable_poll_multi();
+                            slot->uring_read_armed = false;
+                            if (slot->desired_mask & kEvRead) {
+                                slot->read_gen = alloc_gen();
+                                if (uring_.prep_poll_add(
+                                        fd, POLLIN,
+                                        make_ud(slot->read_gen, false, fd),
+                                        false)) {
+                                    slot->uring_read_armed = true;
+                                }
+                            }
+                            return;
+                        }
+                        if (!has_more) slot->uring_read_armed = false;
+                    }
                     if (res < 0) {
-                        // -ECANCELED from our own POLL_REMOVE: ignore.
                         if (res == -ECANCELED) return;
                         if (slot->fn) slot->fn(slot->ctx, fd, kEvErr, now_ms, *this);
                     } else {
                         uint32_t ev_mask = 0;
-                        if (res & POLLIN) ev_mask |= kEvRead;
+                        if (res & POLLIN) {
+                            ev_mask |= kEvRead;
+                            serviced_reads.push_back(fd);
+                        }
                         if (res & POLLOUT) ev_mask |= kEvWrite;
                         if (res & (POLLERR | POLLHUP | POLLNVAL)) ev_mask |= kEvErr;
                         if (slot->fn) slot->fn(slot->ctx, fd, ev_mask, now_ms, *this);
                     }
-                    // Re-arm POLL_ADD if fd is still registered and wants events.
-                    if (FdSlot* live = fd_map_.find(fd);
-                        live && live->desired_mask != 0 && live->uring_armed_mask == 0) {
-                        live->gen = ++next_gen_;
-                        if (live->gen == 0) live->gen = ++next_gen_;
-                        if (uring_.prep_poll_add(fd, to_poll_mask(live->desired_mask),
-                                                 make_ud(live->gen, fd))) {
-                            live->uring_armed_mask = live->desired_mask;
+                    if (!has_more) {
+                        if (FdSlot* live = fd_map_.find(fd); live) {
+                            apply_fd_mask(*live, /*is_new=*/false);
                         }
                     }
-                });
+                };
+
+                if (!carry_reads_.empty()) {
+                    SmallVec<int, 32> batch;
+                    for (size_t i = 0; i < carry_reads_.size(); ++i) {
+                        batch.push_back(carry_reads_[i]);
+                    }
+                    carry_reads_.clear();
+                    ++carry_streak;
+                    if (carry_streak >= 4u || uring_.pending_sqes() > 0 ||
+                        uring_.cqe_ready()) {
+                        carry_streak = 0;
+                        uring_.submit_and_wait(0, on_cqe);
+                    }
+                    if (now_ms == 0) now_ms = reactor_now_ms();
+                    for (size_t i = 0; i < batch.size(); ++i) {
+                        const int cfd = batch[i];
+                        bool already_serviced = false;
+                        for (size_t j = 0; j < serviced_reads.size(); ++j) {
+                            if (serviced_reads[j] == cfd) {
+                                already_serviced = true;
+                                break;
+                            }
+                        }
+                        if (already_serviced) continue;
+                        FdSlot* slot = fd_map_.find(cfd);
+                        if (slot && (slot->desired_mask & kEvRead) != 0 && slot->fn) {
+                            slot->fn(slot->ctx, cfd, kEvRead, now_ms, *this);
+                        }
+                    }
+                } else {
+                    carry_streak = 0;
+                    uring_.submit_and_wait(1000, on_cqe);
+                }
+
                 if (now_ms == 0) now_ms = reactor_now_ms();
                 if (woke) {
                     drain_wake_pipe();
-                    (void)uring_.prep_poll_add(wake_pipe_[0], POLLIN,
-                                               VlessPollUring::kWakeUserData);
                     drain_pending_ops(now_ms);
+                }
+                if (wake_needs_rearm) {
+                    (void)uring_.prep_poll_add(wake_pipe_[0], POLLIN,
+                                               VlessPollUring::kWakeUserData,
+                                               /*multishot=*/true);
                 }
                 flush_tick();
                 sweep_timers(now_ms);
@@ -886,6 +1022,7 @@ private:
 #if KERLICO_VLESS_HAS_URING
     VlessPollUring uring_;
     bool use_uring_{false};
+    SmallVec<int, 32> carry_reads_;
 #endif
 #endif
     CompactThread thread_;

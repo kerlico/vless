@@ -630,6 +630,7 @@ private:
 #endif
 
     void pump_downlink(vl::VlessRelayShard& shard, int64_t now_ms) noexcept {
+        bool hit_round_cap = false;
         for (int round = 0; round < 4 && !closed && !target_eof_; ++round) {
             if (client_tx_pending_.size() >= kMaxPendingBytes) break;
 
@@ -646,6 +647,7 @@ private:
                                                shard, /*is_downlink=*/true);
                 if (rc == 1) {
                     last_activity_ms_ = now_ms;
+                    if (round == 3) hit_round_cap = true;
                     continue;
                 }
                 if (rc == 0) {
@@ -718,6 +720,7 @@ private:
                     got < vl::VlessRelayShard::kTlsBatchSlots * 16384) {
                     break;
                 }
+                if (round == 3) hit_round_cap = true;
                 continue;
             }
 
@@ -748,6 +751,7 @@ private:
                     return;
                 }
                 if (!client_tx_pending_.empty()) break;
+                if (round == 3) hit_round_cap = true;
                 continue;
             }
 
@@ -772,6 +776,12 @@ private:
                 }
             }
             if (!client_tx_pending_.empty()) break;
+            if (round == 3) hit_round_cap = true;
+        }
+
+        if (hit_round_cap && !closed && !target_eof_ &&
+            client_tx_pending_.size() < kMaxPendingBytes) {
+            shard.requeue_read(target_fd_);
         }
 
         if (!closed && target_eof_ && client_tx_pending_.empty() && !client_shut_wr_) {
@@ -782,6 +792,7 @@ private:
 
     void pump_uplink(vl::VlessRelayShard& shard, int64_t now_ms,
                      bool only_buffered) noexcept {
+        bool hit_round_cap = false;
         for (int round = 0; round < 4 && !closed && !client_eof_; ++round) {
             if (target_tx_pending_.size() >= kMaxPendingBytes) break;
 
@@ -799,6 +810,7 @@ private:
                                                shard, /*is_downlink=*/false);
                 if (rc == 1) {
                     last_activity_ms_ = now_ms;
+                    if (round == 3) hit_round_cap = true;
                     continue;
                 }
                 if (rc == 0) {
@@ -966,6 +978,7 @@ private:
                     tail = 0;
                 }
                 if (only_buffered || !recv_filled_buf || !target_tx_pending_.empty()) break;
+                if (round == 3) hit_round_cap = true;
                 continue;
             }
 
@@ -1051,6 +1064,11 @@ private:
                 tail = 0;
             }
             if (only_buffered || !made_progress || !target_tx_pending_.empty()) break;
+            if (round == 3) hit_round_cap = true;
+        }
+        if (hit_round_cap && !closed && !client_eof_ &&
+            target_tx_pending_.size() < kMaxPendingBytes) {
+            shard.requeue_read(client_fd_);
         }
 
         if (!closed && client_eof_ && target_tx_pending_.empty() && !target_shut_wr_) {
@@ -1888,6 +1906,7 @@ private:
         if (closed) return;
         if (!(events & (vl::kEvRead | vl::kEvErr))) return;
         uint8_t* buf = shard.scratch_buf();
+        bool hit_round_cap = false;
         for (int i = 0; i < 16 && !closed; ++i) {
             ssize_t n = ::recv(fd, buf, vl::kMaxUdpPayload, MSG_DONTWAIT);
             if (n < 0) {
@@ -1904,7 +1923,9 @@ private:
                 teardown(shard);
                 return;
             }
+            if (i == 15) hit_round_cap = true;
         }
+        if (hit_round_cap && !closed) shard.requeue_read(fd);
     }
 
     void teardown(vl::VlessRelayShard& shard) noexcept;
@@ -2131,6 +2152,7 @@ private:
 
         if ((events & (vl::kEvRead | vl::kEvErr)) && !target_eof_) {
             uint8_t* buf = shard.scratch_buf();
+            bool hit_round_cap = false;
             for (int round = 0; round < 4 && !closed && !target_eof_; ++round) {
                 ssize_t n = ::recv(target_fd_, buf, 65535, MSG_DONTWAIT);
                 if (n == 0) {
@@ -2155,6 +2177,10 @@ private:
                     return;
                 }
                 if (got < 65535) break;
+                if (round == 3) hit_round_cap = true;
+            }
+            if (hit_round_cap && !closed && !target_eof_) {
+                shard.requeue_read(target_fd_);
             }
         }
 
@@ -3306,6 +3332,9 @@ void VlessXhttpReactorSession::pump_downlink(vl::VlessRelayShard& shard,
             return;
         }
         if (got < read_cap) break;
+        if (round == 3 && !closed && !target_eof_) {
+            shard.requeue_read(target_fd_);
+        }
     }
 }
 
