@@ -1474,6 +1474,109 @@ private:
     bool write_closed_{false};
 };
 
+struct XhttpSessionLane;
+
+// ==================================== Threadless XHTTP H2 Reactor Session ==
+// Adopts native `target_fd` for XHTTP TCP streams (`stream-one`, `stream-up`,
+// and `packet-up`):
+//   - Uplink (`H2 reader / packet-up -> target_fd`): zero-copy direct `::send`
+//     inline from decrypted TLS 1.3 span (0 copies, 0 condvar wakeups, 0 threads).
+//   - Downlink (`target_fd -> H2Stream`): shard-driven non-blocking H2 window
+//     reservation + `::recv` + 4x16375B TLS-aligned `write_h2_data` batching.
+
+class VlessXhttpReactorSession final : public vl::ReactorSession {
+public:
+    static constexpr size_t kMaxDownBatch = (16384 - 9) * 4;  // 65500B = 4 full TLS 1.3 records
+
+    VlessXhttpReactorSession(int target_fd,
+                             std::shared_ptr<xhttp::H2Stream> down_stream,
+                             std::shared_ptr<xhttp::H2Stream> up_stream,
+                             std::shared_ptr<XhttpSessionLane> lane,
+                             bool response_pending,
+                             TrafficCounters counters, int idle_timeout_sec,
+                             void* owner, std::function<void()> on_teardown);
+
+    ~VlessXhttpReactorSession() override {
+        close_target_locked();
+    }
+
+    void seed_target_tx(const uint8_t* data, size_t len) {
+        if (data != nullptr && len > 0) {
+            std::lock_guard<std::mutex> lk(tx_mu_);
+            target_tx_pending_.append(data, len);
+            pending_initial_uplink_ += len;
+        }
+    }
+
+    void on_attach(vl::VlessRelayShard& shard, int64_t now_ms) noexcept override;
+    void on_timer(vl::VlessRelayShard& shard, int64_t now_ms) noexcept override;
+    void force_close(vl::VlessRelayShard& shard) noexcept override {
+        teardown(shard, /*clean_eof=*/false);
+    }
+
+    // Invoked inline by H2 reader thread (stream-one / stream-up) or packet-up
+    // handler when uplink payload bytes arrive.
+    int64_t push_uplink_direct(const uint8_t* data, size_t len, bool end_stream,
+                               bool from_h2_stream) noexcept;
+
+private:
+    static void on_fd_trampoline(void* ctx, int fd, uint32_t events,
+                                 int64_t now_ms, vl::VlessRelayShard& shard) noexcept {
+        static_cast<VlessXhttpReactorSession*>(ctx)->on_fd_event(fd, events, now_ms, shard);
+    }
+
+    void add_uplink(size_t n) noexcept {
+        if (n == 0) return;
+        if (counters_.uplink[0]) counters_.uplink[0]->fetch_add(n, std::memory_order_relaxed);
+        if (counters_.uplink[1]) counters_.uplink[1]->fetch_add(n, std::memory_order_relaxed);
+        if (counters_.uplink[2]) counters_.uplink[2]->fetch_add(n, std::memory_order_relaxed);
+    }
+
+    void add_downlink(size_t n) noexcept {
+        if (n == 0) return;
+        if (counters_.downlink[0]) counters_.downlink[0]->fetch_add(n, std::memory_order_relaxed);
+        if (counters_.downlink[1]) counters_.downlink[1]->fetch_add(n, std::memory_order_relaxed);
+        if (counters_.downlink[2]) counters_.downlink[2]->fetch_add(n, std::memory_order_relaxed);
+    }
+
+    void on_fd_event(int fd, uint32_t events, int64_t now_ms,
+                     vl::VlessRelayShard& shard) noexcept;
+    void pump_downlink(vl::VlessRelayShard& shard, int64_t now_ms) noexcept;
+    void update_target_mask(vl::VlessRelayShard& shard) noexcept;
+    void teardown(vl::VlessRelayShard& shard, bool clean_eof) noexcept;
+
+    void close_target_locked() noexcept {
+        if (target_fd_ >= 0) {
+            ::close(target_fd_);
+            target_fd_ = -1;
+        }
+    }
+
+    vl::VlessRelayShard* shard_{nullptr};
+    std::shared_ptr<xhttp::H2Stream> down_stream_;
+    std::shared_ptr<xhttp::H2Stream> up_stream_;
+    std::shared_ptr<XhttpSessionLane> lane_;
+    bool response_pending_{true};
+    bool target_eof_{false};
+    bool waiting_h2_window_{false};
+
+    // Protects `target_fd_` uplink writes, backpressure queue, and teardown flag.
+    std::mutex tx_mu_;
+    int target_fd_{-1};
+    bool tx_closed_{false};
+    bool h2_eof_{false};
+    bool target_shut_wr_{false};
+    bool write_armed_posted_{false};
+    ContiguousByteRing target_tx_pending_;
+    size_t pending_initial_uplink_{0};
+    uint32_t unacked_h2_rx_{0};
+
+    TrafficCounters counters_;
+    int64_t idle_timeout_ms_{300'000};
+    std::atomic<int64_t> last_activity_ms_{0};
+    std::function<void()> on_teardown_;
+};
+
 // ======================================= Generic Framed Server Stream ======
 // Used for standalone VLESS `CommandUdp` (2-byte BE length-prefixed datagrams)
 // and XHTTP TCP streams (coalescing the 2-byte VLESS response on first write).
@@ -1486,14 +1589,50 @@ class VlessServerGenericStream : public InboundStream {
 public:
     VlessServerGenericStream(ReadChunkFn reader, WriteBytesFn writer, bool is_udp,
                              const uint8_t* initial_data, size_t initial_len,
-                             ReadChunkTimeoutFn reader_timeout = {})
+                             ReadChunkTimeoutFn reader_timeout = {},
+                             std::shared_ptr<xhttp::H2Stream> xhttp_down = nullptr,
+                             std::shared_ptr<xhttp::H2Stream> xhttp_up = nullptr,
+                             std::shared_ptr<XhttpSessionLane> xhttp_lane = nullptr,
+                             void* reactor_owner = nullptr,
+                             bool* xhttp_adopted = nullptr,
+                             std::function<void()> on_xhttp_teardown = {})
         : reader_(std::move(reader)),
           reader_timeout_(std::move(reader_timeout)),
           writer_(std::move(writer)),
-          is_udp_(is_udp) {
+          is_udp_(is_udp),
+          xhttp_down_(std::move(xhttp_down)),
+          xhttp_up_(std::move(xhttp_up)),
+          xhttp_lane_(std::move(xhttp_lane)),
+          reactor_owner_(reactor_owner),
+          xhttp_adopted_(xhttp_adopted),
+          on_xhttp_teardown_(std::move(on_xhttp_teardown)) {
         if (initial_data != nullptr && initial_len > 0) {
             pending_.append(initial_data, initial_len);
         }
+    }
+
+    bool try_adopt_native_tcp_fd(int target_fd, const TrafficCounters& counters,
+                                 int idle_timeout_sec,
+                                 const uint8_t* initial_uplink = nullptr,
+                                 size_t initial_uplink_len = 0) override {
+        if (is_udp_ || target_fd < 0 || !xhttp_down_ || xhttp_adopted_ == nullptr) {
+            return false;
+        }
+        auto sess = std::make_shared<VlessXhttpReactorSession>(
+            target_fd, std::move(xhttp_down_), std::move(xhttp_up_),
+            std::move(xhttp_lane_), response_pending_, counters, idle_timeout_sec,
+            reactor_owner_, std::move(on_xhttp_teardown_));
+        if (initial_uplink != nullptr && initial_uplink_len > 0) {
+            sess->seed_target_tx(initial_uplink, initial_uplink_len);
+        }
+        if (!pending_.empty()) {
+            sess->seed_target_tx(pending_.data(), pending_.size());
+            pending_.clear();
+        }
+        *xhttp_adopted_ = true;
+        auto& shard = vl::VlessRelayReactor::instance().next_shard();
+        shard.post_attach(std::move(sess));
+        return true;
     }
 
     int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) override {
@@ -1624,6 +1763,12 @@ private:
     std::mutex write_mutex_;
     std::vector<uint8_t> write_scratch_;
     bool response_pending_{true};
+    std::shared_ptr<xhttp::H2Stream> xhttp_down_;
+    std::shared_ptr<xhttp::H2Stream> xhttp_up_;
+    std::shared_ptr<XhttpSessionLane> xhttp_lane_;
+    void* reactor_owner_{nullptr};
+    bool* xhttp_adopted_{nullptr};
+    std::function<void()> on_xhttp_teardown_;
 };
 
 // ======================================= Mux.Cool / XUDP Sub-Streams =======
@@ -1853,7 +1998,10 @@ struct XhttpSessionLane {
     std::shared_ptr<xhttp::H2Stream> up_stream;
     bool packet_mode{false};
     uint64_t next_seq{0};
-    std::map<uint64_t, std::vector<uint8_t>> packets;
+    FlatHashMap<uint64_t, std::vector<uint8_t>> packets;
+
+    // Optional zero-copy direct uplink sink installed by VlessXhttpReactorSession.
+    std::function<int64_t(const uint8_t*, size_t, bool, bool)> direct_sink;
 
     void release_unauth_budget_locked() {
         if (unauth_budget && unauth_accounted_bytes > 0) {
@@ -1883,37 +2031,112 @@ struct XhttpSessionLane {
     }
 
     bool attach_stream_up(std::shared_ptr<xhttp::H2Stream> s) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (closed || up_stream != nullptr || packet_mode) return false;
-        up_stream = std::move(s);
-        paired = true;
-        last_activity = std::chrono::steady_clock::now();
+        std::function<int64_t(const uint8_t*, size_t, bool, bool)> sink;
+        std::shared_ptr<xhttp::H2Stream> attached;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed || up_stream != nullptr || packet_mode) return false;
+            up_stream = std::move(s);
+            attached = up_stream;
+            paired = true;
+            last_activity = std::chrono::steady_clock::now();
+            sink = direct_sink;
+        }
         cv.notify_all();
+        if (sink && attached) {
+            bool already_eof = false;
+            bool already_reset = false;
+            std::vector<uint8_t> buf;
+            if (attached->set_direct_data_sink(
+                    [sink](const uint8_t* d, size_t n, bool eof) -> int64_t {
+                        return sink(d, n, eof, /*from_h2_stream=*/true);
+                    },
+                    already_eof, already_reset, buf)) {
+                if (!buf.empty()) {
+                    (void)sink(buf.data(), buf.size(), already_eof, /*from_h2_stream=*/false);
+                } else if (already_eof) {
+                    (void)sink(nullptr, 0, true, /*from_h2_stream=*/false);
+                }
+            }
+        }
         return true;
     }
 
     bool push_packet(uint64_t seq, std::vector<uint8_t> payload) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (closed || up_stream != nullptr) return false;
-        packet_mode = true;
-        if (seq < next_seq || packets.count(seq) > 0) {
-            return true;
-        }
-        if (packets.size() >= kMaxBufferedPackets) {
-            return false;
-        }
-        if (!download_claimed) {
-            if (!reserve_unauth_bytes_locked(payload.size())) {
+        std::function<int64_t(const uint8_t*, size_t, bool, bool)> sink;
+        SmallVec<std::vector<uint8_t>, 4> ready_batch;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed || up_stream != nullptr) return false;
+            packet_mode = true;
+            if (seq < next_seq || packets.find(seq) != nullptr) {
+                return true;
+            }
+            if (packets.size() >= kMaxBufferedPackets) {
                 return false;
             }
+            if (!download_claimed) {
+                if (!reserve_unauth_bytes_locked(payload.size())) {
+                    return false;
+                }
+            }
+            if (seq == 0) {
+                paired = true;
+            }
+            last_activity = std::chrono::steady_clock::now();
+            if (direct_sink && seq == next_seq) {
+                sink = direct_sink;
+                next_seq += 1;
+                if (!payload.empty()) ready_batch.push_back(std::move(payload));
+                while (auto* nxt = packets.find(next_seq)) {
+                    std::vector<uint8_t> p = std::move(*nxt);
+                    packets.erase(next_seq);
+                    release_unauth_bytes_locked(p.size());
+                    next_seq += 1;
+                    if (!p.empty()) ready_batch.push_back(std::move(p));
+                }
+            } else {
+                packets.insert_or_assign(seq, std::move(payload));
+            }
         }
-        if (seq == 0) {
-            paired = true;
+        if (sink) {
+            for (size_t i = 0; i < ready_batch.size(); ++i) {
+                if (sink(ready_batch[i].data(), ready_batch[i].size(), false, false) < 0) {
+                    close_session();
+                    return false;
+                }
+            }
+            return true;
         }
-        last_activity = std::chrono::steady_clock::now();
-        packets.emplace(seq, std::move(payload));
         cv.notify_all();
         return true;
+    }
+
+    void install_direct_sink(
+        std::function<int64_t(const uint8_t*, size_t, bool, bool)> sink,
+        std::shared_ptr<xhttp::H2Stream>& existing_up_out,
+        std::vector<std::vector<uint8_t>>& drained_packets_out) {
+        std::lock_guard<std::mutex> lock(mutex);
+        direct_sink = std::move(sink);
+        existing_up_out = up_stream;
+        while (auto* p = packets.find(next_seq)) {
+            std::vector<uint8_t> chunk = std::move(*p);
+            packets.erase(next_seq);
+            release_unauth_bytes_locked(chunk.size());
+            next_seq += 1;
+            paired = true;
+            if (!chunk.empty()) drained_packets_out.push_back(std::move(chunk));
+        }
+    }
+
+    void clear_direct_sink() {
+        std::shared_ptr<xhttp::H2Stream> up;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            direct_sink = nullptr;
+            up = up_stream;
+        }
+        if (up) up->clear_direct_data_sink();
     }
 
     // Returns 1 on data, 0 on EOF/closed/pairing-timeout, -1 on sniff timeout.
@@ -1935,10 +2158,9 @@ struct XhttpSessionLane {
                     stream_reader = up_stream;
                     break;
                 }
-                auto it = packets.find(next_seq);
-                if (it != packets.end()) {
-                    out = std::move(it->second);
-                    packets.erase(it);
+                if (auto* p = packets.find(next_seq)) {
+                    out = std::move(*p);
+                    packets.erase(next_seq);
                     release_unauth_bytes_locked(out.size());
                     next_seq += 1;
                     paired = true;
@@ -1948,20 +2170,17 @@ struct XhttpSessionLane {
                 }
                 auto ready = [&]() {
                     return closed || up_stream != nullptr ||
-                           packets.count(next_seq) > 0;
+                           packets.find(next_seq) != nullptr;
                 };
                 if (has_sniff_timeout) {
                     if (!cv.wait_until(lock, sniff_deadline, ready)) {
                         return -1;
                     }
                 } else if (!paired) {
-                    // Apply pairing timeout ONLY while waiting for initial GET/POST pairing!
                     if (!cv.wait_for(lock, pairing_timeout, ready)) {
                         return 0;
                     }
                 } else {
-                    // Once paired, wait indefinitely (just like Xray hub.go:368) so
-                    // active downloads / SSH / idle UDP sessions never abort at 30s!
                     cv.wait(lock, ready);
                 }
             }
@@ -2022,18 +2241,20 @@ struct XhttpSessionLane {
 
     void close_session() {
         std::shared_ptr<xhttp::H2Stream> ds;
+        std::shared_ptr<xhttp::H2Stream> us;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (closed) return;
             closed = true;
+            direct_sink = nullptr;
             packets.clear();
             release_unauth_budget_locked();
             ds = down_stream;
+            us = up_stream;
         }
         cv.notify_all();
-        if (ds) {
-            (void)ds->close_write();
-        }
+        if (us) us->clear_direct_data_sink();
+        if (ds) (void)ds->close_write();
     }
 
     void wait_until_closed() {
@@ -2041,6 +2262,383 @@ struct XhttpSessionLane {
         cv.wait(lock, [&]() { return closed; });
     }
 };
+
+// --- VlessXhttpReactorSession method definitions ---
+
+VlessXhttpReactorSession::VlessXhttpReactorSession(
+    int target_fd, std::shared_ptr<xhttp::H2Stream> down_stream,
+    std::shared_ptr<xhttp::H2Stream> up_stream,
+    std::shared_ptr<XhttpSessionLane> lane, bool response_pending,
+    TrafficCounters counters, int idle_timeout_sec, void* owner,
+    std::function<void()> on_teardown)
+    : down_stream_(std::move(down_stream)),
+      up_stream_(std::move(up_stream)),
+      lane_(std::move(lane)),
+      response_pending_(response_pending),
+      target_fd_(target_fd),
+      counters_(std::move(counters)),
+      idle_timeout_ms_(std::max<int64_t>(1000, int64_t(idle_timeout_sec) * 1000)),
+      on_teardown_(std::move(on_teardown)) {
+    owner_tag = owner;
+}
+
+void VlessXhttpReactorSession::on_attach(vl::VlessRelayShard& shard,
+                                         int64_t now_ms) noexcept {
+    shard_ = &shard;
+    last_activity_ms_.store(now_ms, std::memory_order_relaxed);
+    vl::set_nonblocking_fd(target_fd_);
+    shard.add_fd(target_fd_, vl::kEvRead, this, &on_fd_trampoline);
+
+    // Flush any sniffed / pre-buffered initial uplink bytes first.
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        if (pending_initial_uplink_ > 0) {
+            add_uplink(pending_initial_uplink_);
+            pending_initial_uplink_ = 0;
+        }
+        while (!target_tx_pending_.empty()) {
+            struct iovec iov[2];
+            int niov = target_tx_pending_.readable_iov(iov);
+            ssize_t w = ::writev(target_fd_, iov, niov);
+            if (w > 0) {
+                target_tx_pending_.consume(static_cast<size_t>(w));
+                continue;
+            }
+            if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            teardown(shard, false);
+            return;
+        }
+    }
+
+    auto weak_self = std::weak_ptr<vl::ReactorSession>(shared_from_this());
+    auto trigger_close = [weak_self, &shard]() {
+        shard.post_task([weak_self](vl::VlessRelayShard& sh) {
+            if (auto sp = weak_self.lock()) {
+                sp->force_close(sh);
+            }
+        });
+    };
+    down_stream_->set_close_callback(trigger_close);
+
+    // Install direct zero-copy uplink sink!
+    if (lane_) {
+        std::shared_ptr<xhttp::H2Stream> existing_up;
+        std::vector<std::vector<uint8_t>> drained_pkts;
+        auto lane_sink = [weak_self](const uint8_t* d, size_t n, bool eof,
+                                     bool from_h2) -> int64_t {
+            auto sp = weak_self.lock();
+            if (!sp) return -1;
+            return static_cast<VlessXhttpReactorSession*>(sp.get())
+                ->push_uplink_direct(d, n, eof, from_h2);
+        };
+        lane_->install_direct_sink(lane_sink, existing_up, drained_pkts);
+        for (const auto& pkt : drained_pkts) {
+            if (push_uplink_direct(pkt.data(), pkt.size(), false, false) < 0) {
+                teardown(shard, false);
+                return;
+            }
+        }
+        if (existing_up) {
+            up_stream_ = existing_up;
+            bool already_eof = false;
+            bool already_reset = false;
+            std::vector<uint8_t> buf;
+            if (!existing_up->set_direct_data_sink(
+                    [weak_self](const uint8_t* d, size_t n, bool eof) -> int64_t {
+                        auto sp = weak_self.lock();
+                        if (!sp) return -1;
+                        return static_cast<VlessXhttpReactorSession*>(sp.get())
+                            ->push_uplink_direct(d, n, eof, /*from_h2_stream=*/true);
+                    },
+                    already_eof, already_reset, buf)) {
+                teardown(shard, false);
+                return;
+            }
+            if (!buf.empty()) {
+                if (push_uplink_direct(buf.data(), buf.size(), already_eof, false) < 0) {
+                    teardown(shard, false);
+                    return;
+                }
+            } else if (already_eof) {
+                (void)push_uplink_direct(nullptr, 0, true, false);
+            }
+        }
+    } else if (up_stream_) {
+        bool already_eof = false;
+        bool already_reset = false;
+        std::vector<uint8_t> buf;
+        if (!up_stream_->set_direct_data_sink(
+                [weak_self](const uint8_t* d, size_t n, bool eof) -> int64_t {
+                    auto sp = weak_self.lock();
+                    if (!sp) return -1;
+                    return static_cast<VlessXhttpReactorSession*>(sp.get())
+                        ->push_uplink_direct(d, n, eof, /*from_h2_stream=*/true);
+                },
+                already_eof, already_reset, buf)) {
+            teardown(shard, false);
+            return;
+        }
+        if (!buf.empty()) {
+            if (push_uplink_direct(buf.data(), buf.size(), already_eof, false) < 0) {
+                teardown(shard, false);
+                return;
+            }
+        } else if (already_eof) {
+            (void)push_uplink_direct(nullptr, 0, true, false);
+        }
+    }
+
+    if (!closed) update_target_mask(shard);
+}
+
+int64_t VlessXhttpReactorSession::push_uplink_direct(const uint8_t* data, size_t len,
+                                                     bool end_stream,
+                                                     bool from_h2_stream) noexcept {
+    bool need_arm_write = false;
+    int64_t accepted = 0;
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        if (tx_closed_ || target_fd_ < 0) return -1;
+        if (len > 0 && data != nullptr) {
+            add_uplink(len);
+            if (!target_tx_pending_.empty()) {
+                target_tx_pending_.append(data, len);
+                if (from_h2_stream) unacked_h2_rx_ += static_cast<uint32_t>(len);
+                if (!write_armed_posted_) {
+                    write_armed_posted_ = true;
+                    need_arm_write = true;
+                }
+            } else {
+                size_t off = 0;
+                const int fl = vl::vless_send_flags();
+                while (off < len) {
+                    ssize_t w = ::send(target_fd_, data + off, len - off, fl);
+                    if (w > 0) {
+                        off += static_cast<size_t>(w);
+                        continue;
+                    }
+                    if (w == 0) return -1;
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        const size_t rem = len - off;
+                        target_tx_pending_.append(data + off, rem);
+                        if (from_h2_stream) unacked_h2_rx_ += static_cast<uint32_t>(rem);
+                        if (!write_armed_posted_) {
+                            write_armed_posted_ = true;
+                            need_arm_write = true;
+                        }
+                        break;
+                    }
+                    return -1;
+                }
+                accepted = static_cast<int64_t>(off);
+            }
+        }
+        if (end_stream) {
+            h2_eof_ = true;
+            if (target_tx_pending_.empty() && !target_shut_wr_) {
+                target_shut_wr_ = true;
+                ::shutdown(target_fd_, SHUT_WR);
+            }
+        }
+    }
+    last_activity_ms_.store(vl::reactor_now_ms(), std::memory_order_relaxed);
+    if (need_arm_write && shard_ != nullptr) {
+        auto weak_self = std::weak_ptr<vl::ReactorSession>(shared_from_this());
+        shard_->post_task([weak_self](vl::VlessRelayShard& sh) {
+            if (auto sp = weak_self.lock()) {
+                auto* s = static_cast<VlessXhttpReactorSession*>(sp.get());
+                if (!s->closed) s->update_target_mask(sh);
+            }
+        });
+    }
+    return accepted;
+}
+
+void VlessXhttpReactorSession::on_fd_event(int fd, uint32_t events, int64_t now_ms,
+                                           vl::VlessRelayShard& shard) noexcept {
+    if (closed || fd != target_fd_) return;
+
+    if (events & vl::kEvWrite) {
+        uint32_t to_refund = 0;
+        bool write_err = false;
+        {
+            std::lock_guard<std::mutex> lk(tx_mu_);
+            while (!target_tx_pending_.empty()) {
+                struct iovec iov[2];
+                int niov = target_tx_pending_.readable_iov(iov);
+                ssize_t w = ::writev(target_fd_, iov, niov);
+                if (w > 0) {
+                    target_tx_pending_.consume(static_cast<size_t>(w));
+                    continue;
+                }
+                if (w < 0 && errno == EINTR) continue;
+                if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                write_err = true;
+                break;
+            }
+            if (target_tx_pending_.empty()) {
+                write_armed_posted_ = false;
+                to_refund = unacked_h2_rx_;
+                unacked_h2_rx_ = 0;
+                if (h2_eof_ && !target_shut_wr_) {
+                    target_shut_wr_ = true;
+                    ::shutdown(target_fd_, SHUT_WR);
+                }
+            }
+        }
+        if (write_err) {
+            teardown(shard, false);
+            return;
+        }
+        last_activity_ms_.store(now_ms, std::memory_order_relaxed);
+        if (to_refund > 0 && up_stream_) {
+            up_stream_->refund_recv_window(to_refund);
+        }
+    }
+
+    if ((events & (vl::kEvRead | vl::kEvErr)) && !target_eof_ && !waiting_h2_window_) {
+        pump_downlink(shard, now_ms);
+        if (closed) return;
+    }
+
+    if (!closed) {
+        bool both_done = false;
+        {
+            std::lock_guard<std::mutex> lk(tx_mu_);
+            both_done = target_eof_ && h2_eof_ && target_tx_pending_.empty();
+        }
+        if (both_done) {
+            teardown(shard, /*clean_eof=*/true);
+            return;
+        }
+        update_target_mask(shard);
+    }
+}
+
+void VlessXhttpReactorSession::pump_downlink(vl::VlessRelayShard& shard,
+                                             int64_t now_ms) noexcept {
+    uint8_t* buf = shard.scratch_buf();
+    for (int round = 0; round < 4 && !closed && !target_eof_; ++round) {
+        auto weak_self = std::weak_ptr<vl::ReactorSession>(shared_from_this());
+        const size_t avail = down_stream_->try_reserve_send_window(
+            kMaxDownBatch, [weak_self, &shard]() {
+                shard.post_task([weak_self](vl::VlessRelayShard& sh) {
+                    if (auto sp = weak_self.lock()) {
+                        auto* s = static_cast<VlessXhttpReactorSession*>(sp.get());
+                        if (!s->closed) {
+                            s->waiting_h2_window_ = false;
+                            s->pump_downlink(sh, vl::reactor_now_ms());
+                            if (!s->closed) s->update_target_mask(sh);
+                        }
+                    }
+                });
+            });
+        if (avail == SIZE_MAX) {
+            teardown(shard, false);
+            return;
+        }
+        if (avail == 0) {
+            waiting_h2_window_ = true;
+            break;
+        }
+
+        const size_t resp_len = response_pending_ ? 2 : 0;
+        if (avail <= resp_len) {
+            down_stream_->refund_send_window(avail);
+            waiting_h2_window_ = true;
+            break;
+        }
+        const size_t read_cap = avail - resp_len;
+        ssize_t n = ::recv(target_fd_, buf + resp_len, read_cap, MSG_DONTWAIT);
+        if (n == 0) {
+            down_stream_->refund_send_window(avail);
+            target_eof_ = true;
+            (void)down_stream_->close_write();
+            break;
+        }
+        if (n < 0) {
+            down_stream_->refund_send_window(avail);
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            teardown(shard, false);
+            return;
+        }
+
+        const size_t got = static_cast<size_t>(n);
+        const size_t total = resp_len + got;
+        if (avail > total) {
+            down_stream_->refund_send_window(avail - total);
+        }
+        if (response_pending_) {
+            buf[0] = vl::kVersion;
+            buf[1] = 0;
+            response_pending_ = false;
+        }
+        last_activity_ms_.store(now_ms, std::memory_order_relaxed);
+        add_downlink(got);
+
+        if (!down_stream_->write_reserved_data(buf, total, /*end_stream=*/false)) {
+            teardown(shard, false);
+            return;
+        }
+        if (got < read_cap) break;
+    }
+}
+
+void VlessXhttpReactorSession::on_timer(vl::VlessRelayShard& shard,
+                                        int64_t now_ms) noexcept {
+    if (closed) return;
+    if (now_ms - last_activity_ms_.load(std::memory_order_relaxed) >= idle_timeout_ms_) {
+        teardown(shard, false);
+    }
+}
+
+void VlessXhttpReactorSession::update_target_mask(vl::VlessRelayShard& shard) noexcept {
+    uint32_t mask = 0;
+    if (!target_eof_ && !waiting_h2_window_) mask |= vl::kEvRead;
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        if (!target_tx_pending_.empty()) mask |= vl::kEvWrite;
+    }
+    shard.mod_fd(target_fd_, mask);
+}
+
+void VlessXhttpReactorSession::teardown(vl::VlessRelayShard& shard,
+                                        bool clean_eof) noexcept {
+    if (closed) return;
+    closed = true;
+    int fd_to_del = -1;
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        tx_closed_ = true;
+        fd_to_del = target_fd_;
+        target_tx_pending_.release();
+    }
+    if (fd_to_del >= 0) shard.del_fd(fd_to_del);
+    if (lane_) {
+        lane_->clear_direct_sink();
+        lane_->close_session();
+    }
+    if (up_stream_) up_stream_->clear_direct_data_sink();
+    if (down_stream_) {
+        if (clean_eof) {
+            (void)down_stream_->close_write();
+        } else {
+            down_stream_->cancel();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        close_target_locked();
+    }
+    if (on_teardown_) {
+        auto cb = std::move(on_teardown_);
+        cb();
+    }
+    shard.detach_session(this);
+}
 
 struct TargetProbeCache {
     std::mutex mutex;
@@ -2116,7 +2714,8 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
 
     // Shared XHTTP split-session table across connections (`session_uuid` -> lane).
     std::mutex sessions_mutex;
-    std::map<std::string, std::shared_ptr<XhttpSessionLane>> xhttp_sessions;
+    FlatHashMap<std::string, std::shared_ptr<XhttpSessionLane>> xhttp_sessions;
+    int64_t last_xhttp_sweep_ms{0};
     std::shared_ptr<std::atomic<size_t>> xhttp_unauth_bytes;
 
     // Shared XUDP FullCone UDP legs keyed by (user, GlobalID, dst_host, dst_port).
@@ -2209,39 +2808,51 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
         if (session_id.empty() || session_id.size() > 128) return nullptr;
         std::lock_guard<std::mutex> lock(sessions_mutex);
 
-        auto now = std::chrono::steady_clock::now();
-        size_t pending_unauth = 0;
-        for (auto it = xhttp_sessions.begin(); it != xhttp_sessions.end();) {
-            bool expired = false;
-            bool is_closed = false;
-            bool is_unclaimed = false;
-            {
-                std::lock_guard<std::mutex> llock(it->second->mutex);
-                is_closed = it->second->closed;
-                is_unclaimed = !it->second->download_claimed;
-                expired = is_unclaimed &&
-                          (now - it->second->created_at > std::chrono::seconds(30));
-            }
-            if (is_closed || expired) {
-                it->second->close_session();
-                it = xhttp_sessions.erase(it);
-            } else {
-                if (is_unclaimed) ++pending_unauth;
-                ++it;
+        // Fast-path lookup first: avoid O(N) expiry sweep on every packet-up POST!
+        const int64_t now_ms = vl::reactor_now_ms();
+        if (now_ms - last_xhttp_sweep_ms >= 5000 && !xhttp_sessions.empty()) {
+            last_xhttp_sweep_ms = now_ms;
+            auto now = std::chrono::steady_clock::now();
+            SmallVec<std::shared_ptr<XhttpSessionLane>, 8> expired_lanes;
+            xhttp_sessions.erase_if([&](const std::string&,
+                                        std::shared_ptr<XhttpSessionLane>& lane) {
+                bool is_closed = false;
+                bool expired = false;
+                {
+                    std::lock_guard<std::mutex> llock(lane->mutex);
+                    is_closed = lane->closed;
+                    expired = !lane->download_claimed &&
+                              (now - lane->created_at > std::chrono::seconds(30));
+                }
+                if (is_closed || expired) {
+                    expired_lanes.push_back(lane);
+                    return true;
+                }
+                return false;
+            });
+            for (size_t i = 0; i < expired_lanes.size(); ++i) {
+                expired_lanes[i]->close_session();
             }
         }
 
-        auto it = xhttp_sessions.find(session_id);
         std::shared_ptr<XhttpSessionLane> slot;
-        if (it == xhttp_sessions.end()) {
-            if (!claiming_download && pending_unauth >= kMaxPendingUnauthSessions) {
-                return nullptr;
+        if (auto* found = xhttp_sessions.find(session_id)) {
+            slot = *found;
+        } else {
+            if (!claiming_download && xhttp_sessions.size() >= kMaxPendingUnauthSessions) {
+                size_t pending_unauth = 0;
+                xhttp_sessions.for_each(
+                    [&](const std::string&, const std::shared_ptr<XhttpSessionLane>& l) {
+                        std::lock_guard<std::mutex> llock(l->mutex);
+                        if (!l->download_claimed && !l->closed) ++pending_unauth;
+                    });
+                if (pending_unauth >= kMaxPendingUnauthSessions) {
+                    return nullptr;
+                }
             }
             slot = std::make_shared<XhttpSessionLane>(xhttp_unauth_bytes,
                                                       options.xhttp_pairing_timeout_ms);
-            xhttp_sessions.emplace(session_id, slot);
-        } else {
-            slot = it->second;
+            xhttp_sessions.insert_or_assign(session_id, slot);
         }
         if (claiming_download) {
             std::lock_guard<std::mutex> llock(slot->mutex);
@@ -2254,9 +2865,10 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
     void remove_xhttp_lane(const std::string& session_id,
                            const std::shared_ptr<XhttpSessionLane>& lane) {
         std::lock_guard<std::mutex> lock(sessions_mutex);
-        auto it = xhttp_sessions.find(session_id);
-        if (it != xhttp_sessions.end() && it->second == lane) {
-            xhttp_sessions.erase(it);
+        if (auto* found = xhttp_sessions.find(session_id)) {
+            if (*found == lane) {
+                xhttp_sessions.erase(session_id);
+            }
         }
     }
 
@@ -2388,7 +3000,12 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
     }
 
     void dispatch_generic_vless(ReadChunkFn reader, WriteBytesFn writer,
-                                ReadChunkTimeoutFn reader_timeout = {}) {
+                                ReadChunkTimeoutFn reader_timeout = {},
+                                std::shared_ptr<xhttp::H2Stream> xhttp_down = nullptr,
+                                std::shared_ptr<xhttp::H2Stream> xhttp_up = nullptr,
+                                std::shared_ptr<XhttpSessionLane> xhttp_lane = nullptr,
+                                bool* xhttp_adopted = nullptr,
+                                std::function<void()> on_xhttp_teardown = {}) {
         std::vector<uint8_t> req_buf;
         vl::Request request;
         size_t consumed = 0;
@@ -2437,7 +3054,11 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
         bool is_udp = (request.command == vl::CommandUdp);
         auto stream = std::make_shared<VlessServerGenericStream>(
             std::move(reader), std::move(writer), is_udp, tail, tail_len,
-            std::move(reader_timeout));
+            std::move(reader_timeout),
+            is_udp ? nullptr : std::move(xhttp_down),
+            is_udp ? nullptr : std::move(xhttp_up),
+            is_udp ? nullptr : std::move(xhttp_lane),
+            /*reactor_owner=*/this, xhttp_adopted, std::move(on_xhttp_teardown));
 
         Handoff flow{
             tag,
@@ -2877,9 +3498,13 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                 auto writer = [stream](const uint8_t* data, size_t len) -> bool {
                     return stream->write_body(data, len, false);
                 };
+                bool adopted = false;
                 dispatch_generic_vless(std::move(reader), std::move(writer),
-                                       std::move(reader_timeout));
-                (void)stream->close_write();
+                                       std::move(reader_timeout),
+                                       stream, stream, nullptr, &adopted);
+                if (!adopted) {
+                    (void)stream->close_write();
+                }
                 return;
             }
             case xhttp::RequestKindTag::Download: {
@@ -2898,7 +3523,6 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                     std::lock_guard<std::mutex> lock(lane->mutex);
                     lane->down_stream = stream;
                 }
-                // Wake `read_uplink_chunk` immediately if client resets GET or drops H2 conn.
                 stream->set_close_callback([wlane = std::weak_ptr<XhttpSessionLane>(lane)]() {
                     if (auto l = wlane.lock()) {
                         l->close_session();
@@ -2914,10 +3538,20 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                 auto writer = [lane](const uint8_t* data, size_t len) -> bool {
                     return lane->write_downlink(data, len);
                 };
-                dispatch_generic_vless(std::move(reader), std::move(writer),
-                                       std::move(reader_timeout));
-                lane->close_session();
-                remove_xhttp_lane(sid, lane);
+                bool adopted = false;
+                auto self = shared_from_this();
+                dispatch_generic_vless(
+                    std::move(reader), std::move(writer), std::move(reader_timeout),
+                    stream, nullptr, lane, &adopted,
+                    [wself = std::weak_ptr<Impl>(self), sid, lane]() {
+                        if (auto s = wself.lock()) {
+                            s->remove_xhttp_lane(sid, lane);
+                        }
+                    });
+                if (!adopted) {
+                    lane->close_session();
+                    remove_xhttp_lane(sid, lane);
+                }
                 return;
             }
             case xhttp::RequestKindTag::StreamUp: {
@@ -3084,14 +3718,46 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
 
         // 3. Transport dispatch: XHTTP (H2) vs TCP (XTLS-Vision / UDP).
         if (is_xhttp) {
+            auto self = shared_from_this();
+            struct OwnedH2Fd {
+                int fd{-1};
+                std::weak_ptr<Impl> owner;
+                ~OwnedH2Fd() {
+                    if (fd >= 0) {
+                        if (auto s = owner.lock()) s->unregister_fd(fd);
+                        ::close(fd);
+                        fd = -1;
+                    }
+                }
+            };
+            auto owned_fd = std::make_shared<OwnedH2Fd>();
+            owned_fd->fd = fd;
+            owned_fd->owner = self;
+            fd_adopted = true;
+
             xhttp::ByteTransport h2_io;
-            h2_io.read_chunk = [engine, fd](std::vector<uint8_t>& out) -> bool {
-                return engine->read_client_into(fd, out);
+            h2_io.read_chunk = [engine, owned_fd](std::vector<uint8_t>& out) -> bool {
+                return engine->read_client_into(owned_fd->fd, out);
             };
-            h2_io.write_all = [engine, fd](const uint8_t* data, size_t len) -> bool {
-                return engine->write_client(fd, data, len);
+            h2_io.read_span = [engine, owned_fd](const uint8_t*& ptr, size_t& len) -> bool {
+                return engine->read_client_span(owned_fd->fd, ptr, len);
             };
-            h2_io.close_transport = [fd]() { ::shutdown(fd, SHUT_RDWR); };
+            h2_io.write_all = [engine, owned_fd](const uint8_t* data, size_t len) -> bool {
+                return engine->write_client(owned_fd->fd, data, len);
+            };
+            h2_io.write_prefix = [engine, owned_fd](const uint8_t* p1, size_t n1,
+                                                    const uint8_t* p2, size_t n2) -> bool {
+                return engine->write_client_prefix(owned_fd->fd, p1, n1, p2, n2);
+            };
+            h2_io.write_h2_data = [engine, owned_fd](uint32_t sid, uint8_t final_flags,
+                                                     const uint8_t* data, size_t len,
+                                                     size_t max_frame) -> bool {
+                return engine->write_client_h2_data(owned_fd->fd, sid, final_flags,
+                                                    data, len, max_frame);
+            };
+            h2_io.close_transport = [owned_fd]() {
+                if (owned_fd->fd >= 0) ::shutdown(owned_fd->fd, SHUT_RDWR);
+            };
 
             auto h2_conn = xhttp::H2Connection::create_server(std::move(h2_io));
             if (!h2_conn) return;
@@ -3100,39 +3766,33 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                 active_h2_conns.push_back(h2_conn);
             }
 
-            // Reap finished H2 stream worker threads incrementally so long-lived
-            // packet-up connections never accumulate thousands of unjoined threads.
-            struct H2Worker {
-                std::shared_ptr<std::atomic<bool>> done;
-                std::thread thread;
-            };
-            auto self = shared_from_this();
-            std::vector<H2Worker> workers;
-            auto reap_finished = [&]() {
-                for (auto it = workers.begin(); it != workers.end();) {
-                    if (it->done->load(std::memory_order_acquire)) {
-                        if (it->thread.joinable()) it->thread.join();
-                        it = workers.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            };
+            // Dispatch H2 streams through the reusable CompactWorkerPool (ZERO
+            // per-stream pthread_create/join), and run already-complete packet-up
+            // POSTs inline on this loop thread for zero wakeup latency!
             while (!stopping.load(std::memory_order_relaxed)) {
                 auto stream = h2_conn->accept_stream();
-                reap_finished();
                 if (!stream) break;
-                auto done = std::make_shared<std::atomic<bool>>(false);
-                std::thread thr([self, stream = std::move(stream), done]() {
+                if (stream->is_recv_eof()) {
+                    // Check if it's a one-shot packet-up POST or preflight so we
+                    // process it inline with zero thread handoff!
+                    std::string method = stream->header(":method").value_or("");
+                    if (method == "POST" || method == "OPTIONS") {
+                        std::string path = stream->header(":path").value_or("");
+                        auto cls = xhttp::classify_request(options.xhttp_path,
+                                                           options.xhttp_mode, method, path);
+                        if (!cls.ok ||
+                            cls.classified.kind == xhttp::RequestKindTag::PacketUp ||
+                            cls.classified.kind == xhttp::RequestKindTag::Preflight) {
+                            serve_xhttp_stream(std::move(stream));
+                            continue;
+                        }
+                    }
+                }
+                worker_pool_.submit([self, stream = std::move(stream)]() {
                     self->serve_xhttp_stream(stream);
-                    done->store(true, std::memory_order_release);
                 });
-                workers.push_back(H2Worker{std::move(done), std::move(thr)});
             }
             h2_conn->shutdown();
-            for (auto& w : workers) {
-                if (w.thread.joinable()) w.thread.join();
-            }
             return;
         }
 
@@ -3247,9 +3907,10 @@ VlessInbound::~VlessInbound() {
     for (auto& h2 : h2s) h2->shutdown();
     {
         std::lock_guard<std::mutex> lock(impl_->sessions_mutex);
-        for (auto& [_, lane] : impl_->xhttp_sessions) {
-            lane->close_session();
-        }
+        impl_->xhttp_sessions.for_each(
+            [](const std::string&, std::shared_ptr<XhttpSessionLane>& lane) {
+                lane->close_session();
+            });
         impl_->xhttp_sessions.clear();
     }
     {
@@ -4171,8 +4832,21 @@ LandFn make_vless_landing(VlessLandingConfig config) {
             bio.read_chunk = [eng, fd](std::vector<uint8_t>& out) -> bool {
                 return eng->read_server_into(fd, out);
             };
+            bio.read_span = [eng, fd](const uint8_t*& ptr, size_t& len) -> bool {
+                return eng->read_server_span(fd, ptr, len);
+            };
             bio.write_all = [eng, fd](const uint8_t* data, size_t len) -> bool {
                 return eng->write_server(fd, data, len);
+            };
+            bio.write_prefix = [eng, fd](const uint8_t* p1, size_t n1,
+                                         const uint8_t* p2, size_t n2) -> bool {
+                return eng->write_server_prefix(fd, p1, n1, p2, n2);
+            };
+            bio.write_h2_data = [eng, fd](uint32_t sid, uint8_t final_flags,
+                                          const uint8_t* data, size_t len,
+                                          size_t max_frame) -> bool {
+                return eng->write_server_h2_data(fd, sid, final_flags, data, len,
+                                                 max_frame);
             };
             bio.close_transport = [fd]() { ::shutdown(fd, SHUT_RDWR); };
 

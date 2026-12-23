@@ -25,6 +25,17 @@ struct ByteTransport {
     std::function<bool(std::vector<uint8_t>& out)> read_chunk;
     std::function<bool(const uint8_t* data, size_t len)> write_all;
     std::function<void()> close_transport;
+
+    // Optional zero-copy fast-path hooks (used by REALITY SessionEngine & ClientSessionEngine):
+    // `read_span` returns a pointer/length valid until the next `read_span` call.
+    std::function<bool(const uint8_t*& ptr, size_t& len)> read_span;
+    // `write_prefix` encrypts `p1[0..n1) || p2[0..n2)` in a single AEAD pass.
+    std::function<bool(const uint8_t* p1, size_t n1, const uint8_t* p2, size_t n2)> write_prefix;
+    // `write_h2_data` frames `data[0..len)` into TLS-aligned (<=16375B) H2 DATA
+    // records and writes them in one coalesced send syscall.
+    std::function<bool(uint32_t sid, uint8_t final_flags, const uint8_t* data,
+                       size_t len, size_t max_frame)>
+        write_h2_data;
 };
 
 using HeaderList = std::vector<std::pair<std::string, std::string>>;
@@ -86,6 +97,33 @@ public:
     // Registers a callback invoked once if the peer resets this stream or the
     // underlying H2 connection closes.
     void set_close_callback(std::function<void()> cb);
+
+    // --- Zero-copy event-driven adoption hooks (used by VlessXhttpReactorSession) ---
+
+    // Installs a direct uplink sink invoked inline from the H2 reader thread
+    // whenever DATA bytes or END_STREAM arrive (eliminating ContiguousByteRing
+    // copy and condvar wakeups). Any already-buffered bytes are drained into
+    // `buffered_out`. Returns false if the stream is already reset/closed.
+    // The sink returns the number of bytes accepted immediately for flow-control
+    // window refund (or < 0 to signal fatal target error and cancel the stream).
+    using DirectDataSink =
+        std::function<int64_t(const uint8_t* data, size_t len, bool end_stream)>;
+    bool set_direct_data_sink(DirectDataSink sink, bool& already_eof,
+                              bool& already_reset,
+                              std::vector<uint8_t>& buffered_out);
+    void clear_direct_data_sink();
+
+    // Manually refunds H2 receive flow-control window for bytes accepted via
+    // `DirectDataSink` after downstream backpressure clears.
+    void refund_recv_window(uint32_t bytes);
+
+    // Non-blocking send flow-control reservation: reserves up to `want` bytes
+    // from `min(conn_send_window, stream_send_window)`. Returns 0 if blocked
+    // (registering one-shot `on_window_avail`), or `SIZE_MAX` if closed/reset.
+    size_t try_reserve_send_window(size_t want, std::function<void()> on_window_avail);
+    void refund_send_window(size_t unused);
+    bool write_reserved_data(const uint8_t* data, size_t length, bool end_stream);
+    bool is_recv_eof() const;
 
 private:
     std::shared_ptr<H2Connection> conn_;

@@ -126,6 +126,13 @@ public:
     bool write_client_prefix(int client_fd, const uint8_t* prefix, size_t prefix_len,
                              const uint8_t* payload, size_t length);
 
+    // Zero-copy HTTP/2 DATA batch write: frames `payload[0..length)` into
+    // TLS-aligned (<= 16375B payload + 9B H2 header = 16384B) H2 DATA frames
+    // and encrypts all records via `EVP_AEAD_CTX_sealv` into a single `::send()`.
+    bool write_client_h2_data(int client_fd, uint32_t stream_id,
+                              uint8_t final_flags, const uint8_t* payload,
+                              size_t length, size_t max_frame_payload);
+
     // Extracts and clears any raw unread wire bytes buffered after the last
     // decrypted TLS record (called when uplink switches to Vision `kCommandDirect`).
     std::vector<uint8_t> drain_unread_wire();
@@ -171,6 +178,9 @@ public:
     bool write_server(int fd, const uint8_t* payload, size_t length);
     bool write_server_prefix(int fd, const uint8_t* prefix, size_t prefix_len,
                              const uint8_t* payload, size_t length);
+    bool write_server_h2_data(int fd, uint32_t stream_id, uint8_t final_flags,
+                              const uint8_t* payload, size_t length,
+                              size_t max_frame_payload);
 
     // Drains unread wire bytes when downlink switches to Vision `kCommandDirect`.
     std::vector<uint8_t> drain_unread_wire();

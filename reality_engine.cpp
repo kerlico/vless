@@ -1533,6 +1533,68 @@ bool SessionEngine::write_client(int client_fd, const uint8_t* payload, size_t l
     return write_client_prefix(client_fd, nullptr, 0, payload, length);
 }
 
+bool SessionEngine::write_client_h2_data(int client_fd, uint32_t stream_id,
+                                         uint8_t final_flags,
+                                         const uint8_t* payload, size_t length,
+                                         size_t max_frame_payload) {
+    if (!impl_->app_writer) return false;
+    const size_t chunk_cap = std::min<size_t>(
+        std::max<size_t>(1, max_frame_payload), 16384 - 9);
+    std::lock_guard<std::mutex> lock(impl_->write_mutex);
+
+    const uint32_t sid = stream_id & 0x7FFFFFFFu;
+    auto make_h2_hdr = [&](uint8_t hdr[9], uint8_t flags, size_t len) noexcept {
+        hdr[0] = static_cast<uint8_t>((len >> 16) & 0xFF);
+        hdr[1] = static_cast<uint8_t>((len >> 8) & 0xFF);
+        hdr[2] = static_cast<uint8_t>(len & 0xFF);
+        hdr[3] = 0;  // DATA
+        hdr[4] = flags;
+        hdr[5] = static_cast<uint8_t>((sid >> 24) & 0xFF);
+        hdr[6] = static_cast<uint8_t>((sid >> 16) & 0xFF);
+        hdr[7] = static_cast<uint8_t>((sid >> 8) & 0xFF);
+        hdr[8] = static_cast<uint8_t>(sid & 0xFF);
+    };
+
+    if (length == 0) {
+        uint8_t hdr[9];
+        make_h2_hdr(hdr, final_flags, 0);
+        impl_->write_scratch_.ensure_capacity(9 + tls13::RecordCipher::kRecordOverhead);
+        size_t w = impl_->app_writer->seal_into(
+            impl_->write_scratch_.data(), kRecordApplicationData, hdr, 9, 0);
+        if (w == 0) return false;
+        bool ok = fd_write_all_timeout(client_fd, impl_->write_scratch_.data(), w, 60'000);
+        if (ok) impl_->io_seq.fetch_add(1, std::memory_order_relaxed);
+        return ok;
+    }
+
+    const size_t num_frames = (length + chunk_cap - 1) / chunk_cap;
+    const size_t needed =
+        length + num_frames * (9 + tls13::RecordCipher::kRecordOverhead);
+    impl_->write_scratch_.ensure_capacity(needed);
+
+    uint8_t* dst = impl_->write_scratch_.data();
+    size_t written = 0;
+    size_t off = 0;
+    while (off < length) {
+        const size_t take = std::min(chunk_cap, length - off);
+        const uint8_t flags = (off + take == length) ? final_flags : 0;
+        uint8_t hdr[9];
+        make_h2_hdr(hdr, flags, take);
+        const size_t n = impl_->app_writer->seal_two_into(
+            dst + written, kRecordApplicationData, hdr, 9, payload + off, take);
+        if (n == 0) return false;
+        written += n;
+        off += take;
+    }
+    const bool ok =
+        fd_write_all_timeout(client_fd, dst, written, 60'000);
+    if (ok) impl_->io_seq.fetch_add(1, std::memory_order_relaxed);
+    if (impl_->write_scratch_.capacity() > 262144) {
+        impl_->write_scratch_.shrink_to(65664);
+    }
+    return ok;
+}
+
 // ====================================================== ClientSessionEngine ==
 
 struct ClientSessionEngine::Impl {
@@ -1963,6 +2025,65 @@ bool ClientSessionEngine::write_server_prefix(int fd, const uint8_t* prefix,
 
 bool ClientSessionEngine::write_server(int fd, const uint8_t* payload, size_t length) {
     return write_server_prefix(fd, nullptr, 0, payload, length);
+}
+
+bool ClientSessionEngine::write_server_h2_data(int fd, uint32_t stream_id,
+                                               uint8_t final_flags,
+                                               const uint8_t* payload,
+                                               size_t length,
+                                               size_t max_frame_payload) {
+    if (!impl_->app_writer) return false;
+    const size_t chunk_cap = std::min<size_t>(
+        std::max<size_t>(1, max_frame_payload), 16384 - 9);
+    std::lock_guard<std::mutex> lock(impl_->write_mutex);
+
+    const uint32_t sid = stream_id & 0x7FFFFFFFu;
+    auto make_h2_hdr = [&](uint8_t hdr[9], uint8_t flags, size_t len) noexcept {
+        hdr[0] = static_cast<uint8_t>((len >> 16) & 0xFF);
+        hdr[1] = static_cast<uint8_t>((len >> 8) & 0xFF);
+        hdr[2] = static_cast<uint8_t>(len & 0xFF);
+        hdr[3] = 0;  // DATA
+        hdr[4] = flags;
+        hdr[5] = static_cast<uint8_t>((sid >> 24) & 0xFF);
+        hdr[6] = static_cast<uint8_t>((sid >> 16) & 0xFF);
+        hdr[7] = static_cast<uint8_t>((sid >> 8) & 0xFF);
+        hdr[8] = static_cast<uint8_t>(sid & 0xFF);
+    };
+
+    if (length == 0) {
+        uint8_t hdr[9];
+        make_h2_hdr(hdr, final_flags, 0);
+        impl_->write_scratch_.ensure_capacity(9 + tls13::RecordCipher::kRecordOverhead);
+        size_t w = impl_->app_writer->seal_into(
+            impl_->write_scratch_.data(), kRecordApplicationData, hdr, 9, 0);
+        if (w == 0) return false;
+        return fd_write_all_timeout(fd, impl_->write_scratch_.data(), w, -1);
+    }
+
+    const size_t num_frames = (length + chunk_cap - 1) / chunk_cap;
+    const size_t needed =
+        length + num_frames * (9 + tls13::RecordCipher::kRecordOverhead);
+    impl_->write_scratch_.ensure_capacity(needed);
+
+    uint8_t* dst = impl_->write_scratch_.data();
+    size_t written = 0;
+    size_t off = 0;
+    while (off < length) {
+        const size_t take = std::min(chunk_cap, length - off);
+        const uint8_t flags = (off + take == length) ? final_flags : 0;
+        uint8_t hdr[9];
+        make_h2_hdr(hdr, flags, take);
+        const size_t n = impl_->app_writer->seal_two_into(
+            dst + written, kRecordApplicationData, hdr, 9, payload + off, take);
+        if (n == 0) return false;
+        written += n;
+        off += take;
+    }
+    const bool ok = fd_write_all_timeout(fd, dst, written, -1);
+    if (impl_->write_scratch_.capacity() > 262144) {
+        impl_->write_scratch_.shrink_to(65664);
+    }
+    return ok;
 }
 
 }  // namespace kerlico::vless::reality
