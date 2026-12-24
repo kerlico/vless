@@ -34,6 +34,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <functional>
 #include <memory>
 #include <netinet/in.h>
@@ -145,13 +146,15 @@ public:
     }
 
     ~LocalTcpServer() {
-        stopping_.store(true);
+        stopping_.store(true, std::memory_order_release);
         if (fd_ >= 0) {
-            ::shutdown(fd_, SHUT_RDWR);
+            (void)::shutdown(fd_, SHUT_RDWR);
+        }
+        if (thread_.joinable()) thread_.join();
+        if (fd_ >= 0) {
             ::close(fd_);
             fd_ = -1;
         }
-        if (thread_.joinable()) thread_.join();
         for (auto& w : workers_) {
             if (w.joinable()) w.join();
         }
@@ -220,12 +223,12 @@ public:
     }
 
     ~LocalUdpEchoServer() {
-        stopping_.store(true);
+        stopping_.store(true, std::memory_order_release);
+        if (thread_.joinable()) thread_.join();
         if (fd_ >= 0) {
             ::close(fd_);
             fd_ = -1;
         }
-        if (thread_.joinable()) thread_.join();
     }
 
     uint16_t port() const { return port_; }
@@ -418,6 +421,9 @@ int main() {
                                  "xtls-rprx-vision"}));
         assert(inbound.add_user({"watermelon@example.com", "我爱🍉老师1314",
                                  "xtls-rprx-vision"}));
+        assert(inbound.add_user({"emptyflow@example.com",
+                                 "11223344-5566-7788-99aa-bbccddeeff00",
+                                 ""}));
 
         auto sid = reality::parse_short_id("12ab34cd").value();
         assert(inbound.listen("127.0.0.1", 0, priv_b64, {"www.example.com"}, {sid},
@@ -464,6 +470,78 @@ int main() {
             // Non-TLS kCommandEnd stays inside outer TLS 1.3; must NOT expose raw fd for splice!
             assert(stream->splice_read_fd() == -1);
             assert(stream->splice_write_fd() == -1);
+        }
+
+        // A1b. 4 MiB high-throughput bulk transfer over BOTH `REALITY + VLESS Vision, 普通明文`
+        //      and `REALITY + VLESS 空 flow` (`flow == ""`), exercising ParallelCryptoPool
+        //      multi-record batch AEAD, reactor Path C -> Path B transition, VisionCodec
+        //      retirement, and fast-producer / slow-consumer backpressure hysteresis!
+        {
+            static constexpr size_t kBulk4M = 4 * 1024 * 1024;
+            std::vector<uint8_t> payload4m(kBulk4M);
+            for (size_t i = 0; i < payload4m.size(); ++i) {
+                payload4m[i] = static_cast<uint8_t>((i * 137 + (i >> 11) + 29) & 0xFF);
+            }
+
+            VlessLandingConfig empty_lcfg = lcfg;
+            empty_lcfg.uuid = "11223344-5566-7788-99aa-bbccddeeff00";
+            empty_lcfg.flow = "";
+            auto empty_land = make_vless_landing(empty_lcfg);
+
+            for (const auto& dial_fn : {land, empty_land}) {
+                auto stream = dial_fn(Destination{"127.0.0.1", plain_echo_server.port(),
+                                                  Transport::Tcp});
+                assert(stream != nullptr);
+                std::vector<uint8_t> echoed(kBulk4M);
+                std::thread reader_thr([&]() {
+                    size_t off = 0;
+                    while (off < echoed.size()) {
+                        size_t step = std::min<size_t>(131072, echoed.size() - off);
+                        size_t n = stream->read(echoed.data() + off, step);
+                        assert(n > 0);
+                        off += n;
+                    }
+                });
+                size_t woff = 0;
+                while (woff < payload4m.size()) {
+                    size_t step = std::min<size_t>(262144, payload4m.size() - woff);
+                    write_all_stream(*stream, payload4m.data() + woff, step);
+                    woff += step;
+                }
+                reader_thr.join();
+                assert(echoed == payload4m);
+            }
+
+            // Slow-consumer backpressure test (2 MiB blasted into an echo origin
+            // that pauses 8ms per 64 KiB read, forcing VlessTcpReactorSession's
+            // 256 KiB / 64 KiB pending watermarks to pause/resume cleanly).
+            LocalTcpServer slow_echo_server([](int cfd) {
+                uint8_t buf[65536];
+                for (;;) {
+                    ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                    size_t sent = 0;
+                    while (sent < static_cast<size_t>(n)) {
+                        ssize_t w = ::send(cfd, buf + sent,
+                                           static_cast<size_t>(n) - sent, 0);
+                        if (w <= 0) return;
+                        sent += static_cast<size_t>(w);
+                    }
+                }
+            });
+            static constexpr size_t kBackpressureBytes = 2 * 1024 * 1024;
+            auto bp_stream = land(Destination{"127.0.0.1", slow_echo_server.port(),
+                                              Transport::Tcp});
+            assert(bp_stream != nullptr);
+            std::vector<uint8_t> bp_echoed(kBackpressureBytes);
+            std::thread bp_reader([&]() {
+                read_exact_stream(*bp_stream, bp_echoed.data(), bp_echoed.size());
+            });
+            write_all_stream(*bp_stream, payload4m.data(), kBackpressureBytes);
+            bp_reader.join();
+            assert(std::memcmp(bp_echoed.data(), payload4m.data(),
+                               kBackpressureBytes) == 0);
         }
 
         // A2. Real inner TLS 1.3 handshake + 128 KiB payload over Vision + REALITY!
@@ -1373,6 +1451,203 @@ int main() {
             up_h2->shutdown();
             ::close(down_fd);
             ::close(up_fd);
+
+            // C7. H2 strict receive flow-control enforcement: a malicious peer
+            //     that ignores the advertised 1.5 MiB window and blasts > 1.5 MiB
+            //     of DATA frames into an unread stream receives GOAWAY with
+            //     FLOW_CONTROL_ERROR (0x03) and is disconnected immediately!
+            {
+                int h2_sp[2];
+                assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, h2_sp) == 0);
+                int fl1 = ::fcntl(h2_sp[1], F_GETFL, 0);
+                assert(fl1 >= 0 && ::fcntl(h2_sp[1], F_SETFL, fl1 | O_NONBLOCK) == 0);
+#ifdef SO_NOSIGPIPE
+                int one = 1;
+                ::setsockopt(h2_sp[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+                ::setsockopt(h2_sp[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+                xhttp::ByteTransport srv_io;
+                srv_io.read_chunk = [sfd = h2_sp[0]](std::vector<uint8_t>& out) -> bool {
+                    out.resize(32768);
+                    ssize_t n = ::recv(sfd, out.data(), out.size(), 0);
+                    if (n <= 0) return false;
+                    out.resize(static_cast<size_t>(n));
+                    return true;
+                };
+                srv_io.write_all = [sfd = h2_sp[0]](const uint8_t* d, size_t len) -> bool {
+                    size_t off = 0;
+                    while (off < len) {
+                        ssize_t w = ::send(sfd, d + off, len - off, 0);
+                        if (w <= 0) return false;
+                        off += static_cast<size_t>(w);
+                    }
+                    return true;
+                };
+                srv_io.close_transport = [sfd = h2_sp[0]]() {
+                    ::shutdown(sfd, SHUT_RDWR);
+                };
+
+                // Queue raw H2 client preface + empty SETTINGS + HEADERS(stream 1, POST https /)
+                // BEFORE `create_server()` synchronously reads the 24-byte client preface!
+                const uint8_t init_wire[] = {
+                    'P',  'R',  'I',  ' ',  '*',  ' ',  'H',  'T',  'T',  'P',  '/',  '2',
+                    '.',  '0',  '\r', '\n', '\r', '\n', 'S',  'M',  '\r', '\n', '\r', '\n',
+                    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,  // SETTINGS
+                    0x00, 0x00, 0x03, 0x01, 0x04, 0x00, 0x00, 0x00, 0x01,  // HEADERS sid=1
+                    0x83, 0x87, 0x84                                       // POST, https, /
+                };
+                assert(::send(h2_sp[1], init_wire, sizeof(init_wire), 0) ==
+                       static_cast<ssize_t>(sizeof(init_wire)));
+
+                auto srv_h2 = xhttp::H2Connection::create_server(std::move(srv_io));
+                assert(srv_h2 != nullptr);
+
+                auto held_stream = srv_h2->accept_stream();
+                assert(held_stream != nullptr);
+
+                // Drain any initial server preface frames while blasting 104 * 16384B
+                // (~1.625 MiB > 1.5 MiB window) DATA frames on stream 1 without reading
+                // on `held_stream`.
+                std::atomic<bool> saw_flow_ctrl_goaway{false};
+                std::thread rx_thr([&]() {
+                    std::vector<uint8_t> rbuf;
+                    uint8_t tmp[4096];
+                    for (;;) {
+                        pollfd rpfd{h2_sp[1], POLLIN, 0};
+                        int pr = ::poll(&rpfd, 1, 2000);
+                        if (pr <= 0) break;
+                        ssize_t n = ::recv(h2_sp[1], tmp, sizeof(tmp), 0);
+                        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                            continue;
+                        }
+                        if (n <= 0) break;
+                        rbuf.insert(rbuf.end(), tmp, tmp + n);
+                        while (rbuf.size() >= 9) {
+                            size_t flen = (size_t(rbuf[0]) << 16) |
+                                          (size_t(rbuf[1]) << 8) | rbuf[2];
+                            if (rbuf.size() < 9 + flen) break;
+                            if (rbuf[3] == 0x07 && flen >= 8) {  // GOAWAY
+                                uint32_t err = (uint32_t(rbuf[9 + 4]) << 24) |
+                                               (uint32_t(rbuf[9 + 5]) << 16) |
+                                               (uint32_t(rbuf[9 + 6]) << 8) |
+                                               uint32_t(rbuf[9 + 7]);
+                                if (err == 0x03) {  // FLOW_CONTROL_ERROR
+                                    saw_flow_ctrl_goaway.store(true);
+                                }
+                            }
+                            rbuf.erase(rbuf.begin(),
+                                       rbuf.begin() + static_cast<ptrdiff_t>(9 + flen));
+                        }
+                        if (saw_flow_ctrl_goaway.load()) break;
+                    }
+                });
+
+                std::vector<uint8_t> data_frame(9 + 16384, 0x42);
+                data_frame[0] = 0x00;
+                data_frame[1] = 0x40;
+                data_frame[2] = 0x00;  // length = 16384
+                data_frame[3] = 0x00;  // DATA
+                data_frame[4] = 0x00;
+                data_frame[5] = 0x00;
+                data_frame[6] = 0x00;
+                data_frame[7] = 0x00;
+                data_frame[8] = 0x01;  // stream 1
+                for (int i = 0; i < 104 && !saw_flow_ctrl_goaway.load(); ++i) {
+                    size_t off = 0;
+                    bool send_failed = false;
+                    while (off < data_frame.size() && !saw_flow_ctrl_goaway.load()) {
+                        pollfd wpfd{h2_sp[1], POLLOUT, 0};
+                        int pr = ::poll(&wpfd, 1, 50);
+                        if (pr < 0) {
+                            send_failed = true;
+                            break;
+                        }
+                        if (pr == 0) continue;
+                        ssize_t w = ::send(h2_sp[1], data_frame.data() + off,
+                                           data_frame.size() - off, MSG_DONTWAIT);
+                        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                            continue;
+                        }
+                        if (w <= 0) {
+                            send_failed = true;
+                            break;
+                        }
+                        off += static_cast<size_t>(w);
+                    }
+                    if (send_failed) break;
+                }
+                ::shutdown(h2_sp[1], SHUT_WR);
+                rx_thr.join();
+                assert(saw_flow_ctrl_goaway.load());
+                assert(!srv_h2->is_open());
+                srv_h2->shutdown();
+                ::close(h2_sp[0]);
+                ::close(h2_sp[1]);
+            }
+
+            // C8. Multi-MiB (> 1.5 MiB H2 flow-control window) concurrent
+            //     bidirectional stress across all 3 XHTTP modes (`stream-one`,
+            //     `stream-up`, `packet-up`) with non-aligned 98,317B prime writes
+            //     and immediate `close_write()` (guards against `direct_sink`
+            //     handoff byte reordering at 32,742B and premature EOF truncation
+            //     when `sent_eof && recv_eof` fires while `recv_buf` is non-empty).
+            for (const char* xmode : {"stream-one", "stream-up", "packet-up"}) {
+                VlessLandingConfig mcfg;
+                mcfg.address = "127.0.0.1";
+                mcfg.port = xport;
+                mcfg.uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+                mcfg.network = "xhttp";
+                mcfg.xhttp_path = "/xhttp-api";
+                mcfg.xhttp_mode = xmode;
+                mcfg.server_name = "www.example.com";
+                mcfg.public_key = pub_b64;
+                mcfg.short_id = "0011223344556677";
+                auto mland = make_vless_landing(mcfg);
+
+                constexpr size_t kStreams = 4;
+                constexpr size_t kBytesPerStream = 3 * 1024 * 1024;  // 3 MiB > 1.5 MiB
+                std::vector<std::thread> workers;
+                workers.reserve(kStreams);
+                for (size_t sid = 0; sid < kStreams; ++sid) {
+                    workers.emplace_back([&, sid]() {
+                        auto pat = [](size_t s, size_t off) noexcept -> uint8_t {
+                            uint64_t x = (uint64_t(s) * 0x9e3779b97f4a7c15ULL) ^
+                                         (uint64_t(off) * 0xbf58476d1ce4e5b9ULL);
+                            return static_cast<uint8_t>((x ^ (x >> 29)) & 0xFF);
+                        };
+                        auto s = mland(Destination{
+                            "127.0.0.1", plain_echo_server.port(), Transport::Tcp});
+                        assert(s != nullptr);
+                        std::thread rth([&]() {
+                            std::vector<uint8_t> rbuf(65536);
+                            size_t roff = 0;
+                            while (roff < kBytesPerStream) {
+                                size_t n = s->read(
+                                    rbuf.data(),
+                                    std::min(rbuf.size(), kBytesPerStream - roff));
+                                assert(n > 0);
+                                for (size_t i = 0; i < n; ++i) {
+                                    assert(rbuf[i] == pat(sid, roff + i));
+                                }
+                                roff += n;
+                            }
+                        });
+                        std::vector<uint8_t> wbuf(98317);
+                        size_t woff = 0;
+                        while (woff < kBytesPerStream) {
+                            size_t step = std::min(wbuf.size(), kBytesPerStream - woff);
+                            for (size_t i = 0; i < step; ++i) {
+                                wbuf[i] = pat(sid, woff + i);
+                            }
+                            assert(s->write(wbuf.data(), step) == step);
+                            woff += step;
+                        }
+                        s->close_write();
+                        rth.join();
+                    });
+                }
+                for (auto& w : workers) w.join();
+            }
         }
     }
 

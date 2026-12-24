@@ -264,10 +264,11 @@ TrafficKeyMaterial RecordCipher::export_read_material() const noexcept {
     return m;
 }
 
-size_t RecordCipher::seal_into(uint8_t* __restrict rec, uint8_t content_type,
-                               const uint8_t* __restrict payload,
-                               size_t payload_len,
-                               size_t zero_padding) noexcept {
+size_t RecordCipher::seal_into_at_seq(uint64_t seq, uint8_t* __restrict rec,
+                                      uint8_t content_type,
+                                      const uint8_t* __restrict payload,
+                                      size_t payload_len,
+                                      size_t zero_padding) const noexcept {
     if (!ok_) return 0;
     const size_t extra_len = 1 + zero_padding;
     const size_t inner_len = payload_len + extra_len;
@@ -281,14 +282,24 @@ size_t RecordCipher::seal_into(uint8_t* __restrict rec, uint8_t content_type,
     rec[4] = static_cast<uint8_t>(sealed_len);
 
     uint8_t nonce[12];
-    make_nonce(write_sequence_, nonce);
+    make_nonce(seq, nonce);
+
+    if (zero_padding == 0) [[likely]] {
+        size_t out_tag_len = 0;
+        if (EVP_AEAD_CTX_seal_scatter(&ctx_, rec + 5, rec + 5 + payload_len,
+                                      &out_tag_len, 17, nonce, 12,
+                                      payload, payload_len, &content_type, 1,
+                                      rec, 5) != 1 ||
+            out_tag_len != 17) {
+            return 0;
+        }
+        return 5 + sealed_len;
+    }
 
     uint8_t stack_extra[256];
     const uint8_t* extra_ptr = stack_extra;
     std::vector<uint8_t> heap_extra;
-    if (zero_padding == 0) {
-        stack_extra[0] = content_type;
-    } else if (extra_len <= sizeof(stack_extra)) {
+    if (extra_len <= sizeof(stack_extra)) {
         stack_extra[0] = content_type;
         std::memset(stack_extra + 1, 0, zero_padding);
     } else {
@@ -305,13 +316,23 @@ size_t RecordCipher::seal_into(uint8_t* __restrict rec, uint8_t content_type,
         out_tag_len != extra_len + 16) {
         return 0;
     }
-    write_sequence_ += 1;
     return 5 + sealed_len;
 }
 
-size_t RecordCipher::seal_inplace(uint8_t* __restrict rec, uint8_t content_type,
-                                  size_t payload_len,
-                                  size_t zero_padding) noexcept {
+size_t RecordCipher::seal_into(uint8_t* __restrict rec, uint8_t content_type,
+                               const uint8_t* __restrict payload,
+                               size_t payload_len,
+                               size_t zero_padding) noexcept {
+    const size_t n = seal_into_at_seq(write_sequence_, rec, content_type,
+                                      payload, payload_len, zero_padding);
+    if (n > 0) write_sequence_ += 1;
+    return n;
+}
+
+size_t RecordCipher::seal_inplace_at_seq(uint64_t seq, uint8_t* __restrict rec,
+                                         uint8_t content_type,
+                                         size_t payload_len,
+                                         size_t zero_padding) const noexcept {
     if (!ok_) return 0;
     const size_t extra_len = 1 + zero_padding;
     const size_t inner_len = payload_len + extra_len;
@@ -325,9 +346,9 @@ size_t RecordCipher::seal_inplace(uint8_t* __restrict rec, uint8_t content_type,
     rec[4] = static_cast<uint8_t>(sealed_len);
 
     uint8_t nonce[12];
-    make_nonce(write_sequence_, nonce);
+    make_nonce(seq, nonce);
 
-    if (zero_padding == 0) {
+    if (zero_padding == 0) [[likely]] {
         // Ultra-hot steady-state path: 1 byte content_type, zero heap/memset.
         size_t out_tag_len = 0;
         if (EVP_AEAD_CTX_seal_scatter(&ctx_, rec + 5, rec + 5 + payload_len,
@@ -336,7 +357,6 @@ size_t RecordCipher::seal_inplace(uint8_t* __restrict rec, uint8_t content_type,
             out_tag_len != 17) {
             return 0;
         }
-        write_sequence_ += 1;
         return 5 + sealed_len;
     }
 
@@ -360,14 +380,23 @@ size_t RecordCipher::seal_inplace(uint8_t* __restrict rec, uint8_t content_type,
         out_tag_len != extra_len + 16) {
         return 0;
     }
-    write_sequence_ += 1;
     return 5 + sealed_len;
 }
 
-size_t RecordCipher::seal_two_into(uint8_t* __restrict rec, uint8_t content_type,
-                                   const uint8_t* __restrict p1, size_t n1,
-                                   const uint8_t* __restrict p2,
-                                   size_t n2) noexcept {
+size_t RecordCipher::seal_inplace(uint8_t* __restrict rec, uint8_t content_type,
+                                  size_t payload_len,
+                                  size_t zero_padding) noexcept {
+    const size_t n = seal_inplace_at_seq(write_sequence_, rec, content_type,
+                                         payload_len, zero_padding);
+    if (n > 0) write_sequence_ += 1;
+    return n;
+}
+
+size_t RecordCipher::seal_two_into_at_seq(uint64_t seq, uint8_t* __restrict rec,
+                                          uint8_t content_type,
+                                          const uint8_t* __restrict p1, size_t n1,
+                                          const uint8_t* __restrict p2,
+                                          size_t n2) const noexcept {
     if (!ok_) return 0;
     const size_t payload_len = n1 + n2;
     const size_t inner_len = payload_len + 1;
@@ -381,7 +410,7 @@ size_t RecordCipher::seal_two_into(uint8_t* __restrict rec, uint8_t content_type
     rec[4] = static_cast<uint8_t>(sealed_len);
 
     uint8_t nonce[12];
-    make_nonce(write_sequence_, nonce);
+    make_nonce(seq, nonce);
 
     CRYPTO_IOVEC iov[3];
     size_t niov = 0;
@@ -404,13 +433,22 @@ size_t RecordCipher::seal_two_into(uint8_t* __restrict rec, uint8_t content_type
         out_tag_len != 16) {
         return 0;
     }
-    write_sequence_ += 1;
     return 5 + sealed_len;
 }
 
-bool RecordCipher::open_inplace(uint8_t* __restrict record, size_t length,
-                                uint8_t& content_type,
-                                size_t& out_plain_len) noexcept {
+size_t RecordCipher::seal_two_into(uint8_t* __restrict rec, uint8_t content_type,
+                                   const uint8_t* __restrict p1, size_t n1,
+                                   const uint8_t* __restrict p2,
+                                   size_t n2) noexcept {
+    const size_t n =
+        seal_two_into_at_seq(write_sequence_, rec, content_type, p1, n1, p2, n2);
+    if (n > 0) write_sequence_ += 1;
+    return n;
+}
+
+bool RecordCipher::open_inplace_at_seq(uint64_t seq, uint8_t* __restrict record,
+                                       size_t length, uint8_t& content_type,
+                                       size_t& out_plain_len) const noexcept {
     if (!ok_ || record == nullptr || length < 5 + 17) return false;
     if (record[0] != 23 || record[1] != 0x03 || record[2] != 0x03) {
         return false;
@@ -419,7 +457,7 @@ bool RecordCipher::open_inplace(uint8_t* __restrict record, size_t length,
     if (sealed_len > 16640 || 5 + sealed_len != length) return false;
 
     uint8_t nonce[12];
-    make_nonce(read_sequence_, nonce);
+    make_nonce(seq, nonce);
 
     const size_t inner_len = sealed_len - 16;
     uint8_t* ct_ptr = record + 5;
@@ -427,7 +465,6 @@ bool RecordCipher::open_inplace(uint8_t* __restrict record, size_t length,
                                  ct_ptr + inner_len, 16, record, 5) != 1) {
         return false;
     }
-    read_sequence_ += 1;
 
     size_t pos = inner_len;
     // Fast path: 99.99% of TLS 1.3 app records carry 0 trailing zero padding.
@@ -442,6 +479,17 @@ bool RecordCipher::open_inplace(uint8_t* __restrict record, size_t length,
     if (pos == 0) return false;
     content_type = ct_ptr[pos - 1];
     out_plain_len = pos - 1;
+    return true;
+}
+
+bool RecordCipher::open_inplace(uint8_t* __restrict record, size_t length,
+                                uint8_t& content_type,
+                                size_t& out_plain_len) noexcept {
+    if (!open_inplace_at_seq(read_sequence_, record, length, content_type,
+                             out_plain_len)) {
+        return false;
+    }
+    read_sequence_ += 1;
     return true;
 }
 

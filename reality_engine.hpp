@@ -112,6 +112,9 @@ public:
     int read_client_span_timeout(int client_fd, const uint8_t*& out_ptr,
                                  size_t& out_len, int timeout_ms);
     bool read_client_span(int client_fd, const uint8_t*& out_ptr, size_t& out_len);
+    // Multi-record coalesced + parallel batch read into `dst[0..cap)` (requires
+    // `cap >= 16384` and steady outer-TLS mode where Vision unpad is not pending).
+    bool read_client_batch(int client_fd, uint8_t* dst, size_t cap, size_t& out_got);
     // Timed read for protocol sniffing: returns 1 on data, 0 on EOF/error,
     // or -1 on timeout (preserving any unread/partial wire bytes).
     int read_client_into_timeout(int client_fd, std::vector<uint8_t>& out, int timeout_ms);
@@ -136,6 +139,10 @@ public:
     // Extracts and clears any raw unread wire bytes buffered after the last
     // decrypted TLS record (called when uplink switches to Vision `kCommandDirect`).
     std::vector<uint8_t> drain_unread_wire();
+
+    // Releases outer TLS AEAD contexts and scratch slabs once both directions
+    // have switched to Vision `kCommandDirect` raw TCP splicing.
+    void release_direct_buffers() noexcept;
 
     // Non-blocking event-driven reactor accessors (zero-copy direct pipelines).
     tls13::RecordCipher* app_reader() noexcept;
@@ -172,6 +179,7 @@ public:
     std::optional<std::vector<uint8_t>> read_server(int fd);
     bool read_server_into(int fd, std::vector<uint8_t>& out);
     bool read_server_span(int fd, const uint8_t*& out_ptr, size_t& out_len);
+    bool read_server_batch(int fd, uint8_t* dst, size_t cap, size_t& out_got);
 
     // Encrypts `payload` into TLS 1.3 ApplicationData record(s) and writes to `fd`.
     // Thread-safe with `read_server`.
@@ -184,6 +192,7 @@ public:
 
     // Drains unread wire bytes when downlink switches to Vision `kCommandDirect`.
     std::vector<uint8_t> drain_unread_wire();
+    void release_direct_buffers() noexcept;
 
 private:
     struct Impl;

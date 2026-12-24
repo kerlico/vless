@@ -20,6 +20,7 @@
 ///     `KERLICO_NO_URING=1`, older kernels (`< 6.0`), or container `seccomp`.
 
 #include "../../core/fast_containers.hpp"
+#include "../../core/parallel_crypto.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -191,11 +192,11 @@ public:
     static constexpr uint8_t kOpRecv = 27u;
 
     static constexpr uint32_t kMaxFixedFiles = 1024u;
-    // Single 512 KiB L2-cache-hot provided buffer ring per shard:
-    // 32 × 16512B = 516 KiB (exact 16384B TLS 1.3 plaintext record, 0 split
-    // records, 100% resident in per-core 512 KiB L2 cache!).
+    // Single 1 MiB provided buffer ring per shard:
+    // 64 × 16512B = 1032 KiB (exact 16384B TLS 1.3 plaintext record, 0 split
+    // records, supports 16-slot 256 KiB parallel-AEAD waves!).
     static constexpr uint16_t kBufGroupMain = 0u;
-    static constexpr uint32_t kPbufCount = 32u;
+    static constexpr uint32_t kPbufCount = 64u;
     static constexpr uint32_t kPbufMask = kPbufCount - 1u;
     static constexpr uint32_t kPbufHeadroom = 64u;
     static constexpr uint32_t kPbufDataLen = 16384u;
@@ -519,8 +520,10 @@ public:
     }
 
     void submit_now() noexcept {
-        commit_pbuf_tail();
-        if (pending_sqes_ == 0) return;
+        if (pending_sqes_ == 0) {
+            commit_pbuf_tail();
+            return;
+        }
         sq_tail_->store(local_sq_tail_, std::memory_order_release);
         const uint32_t to_submit = pending_sqes_;
         pending_sqes_ = 0;
@@ -529,6 +532,7 @@ public:
                                nullptr, 0u);
             if (r >= 0 || errno != EINTR) break;
         }
+        commit_pbuf_tail();
     }
 
     template <typename Fn>
@@ -599,7 +603,7 @@ public:
         }
 
         size_t count = 0;
-        while (c_head != c_tail) {
+        if (c_head != c_tail) {
             const uint32_t batch_end = c_tail;
             while (c_head != batch_end) {
                 const io_uring_cqe cqe = cqes_[c_head & cq_mask_];
@@ -610,8 +614,14 @@ public:
                 }
             }
             cq_head_->store(c_head, std::memory_order_release);
+            // Submit any newly queued SQEs (crucially `IORING_OP_ASYNC_CANCEL`
+            // from backpressure `mod_fd(fd, 0)`) BEFORE publishing recycled
+            // PBUF_RING slots so non-DEFER_TASKRUN kernels cannot immediately
+            // refill paused multishot RECVs in softirq and trap the loop to OOM!
+            if (pending_sqes_ > 0) {
+                submit_now();
+            }
             commit_pbuf_tail();
-            c_tail = cq_tail_->load(std::memory_order_acquire);
         }
         return count;
     }
@@ -709,9 +719,9 @@ private:
 class VlessRelayShard {
 public:
     static constexpr size_t kScratchSize = 256 * 1024;
-    // 4 × (5B TLS hdr + 16384B payload + 17B ct+tag) = 4 × 16406 = 65624B
+    // 8 × (5B TLS hdr + 16384B payload + 17B ct+tag) = 8 × 16406 = 131248B
     static constexpr size_t kTlsRecordSlotSize = 5 + 16384 + 17;
-    static constexpr size_t kTlsBatchSlots = 4;
+    static constexpr size_t kTlsBatchSlots = 8;
     static constexpr size_t kTlsTxBufSize = kTlsRecordSlotSize * kTlsBatchSlots;
 
     VlessRelayShard() = default;
@@ -831,7 +841,7 @@ public:
                 std::lock_guard<std::mutex> lk(done_mu);
                 done = true;
             }
-            done_cv.notify_one();
+            done_cv.notify_all();
         });
         std::unique_lock<std::mutex> lk(done_mu);
         done_cv.wait(lk, [&]() { return done || stopping_.load(std::memory_order_acquire); });
@@ -848,6 +858,8 @@ public:
         if (tls_tx_.empty()) tls_tx_.ensure_capacity(kTlsTxBufSize);
         return tls_tx_.data();
     }
+
+    AlignedRawBuf& vision_scratch() noexcept { return vision_scratch_; }
 
 #ifdef __linux__
     int splice_pipe_read() const noexcept { return splice_pipe_[0]; }
@@ -914,6 +926,19 @@ public:
 #endif
         fd_map_.insert_or_assign(fd, slot);
         apply_fd_mask(*fd_map_.find(fd), /*is_new=*/true);
+    }
+
+    // Returns true if `fd` is currently managed by proactor multishot RECV
+    // (callers must NOT issue synchronous `::recv`/`::readv` on `fd`).
+    bool is_proactor_recv_fd(int fd) const noexcept {
+#if defined(__linux__) && KERLICO_VLESS_HAS_URING
+        if (!use_uring_) return false;
+        const FdSlot* slot = fd_map_.find(fd);
+        return slot != nullptr && slot->proactor_recv_mode;
+#else
+        (void)fd;
+        return false;
+#endif
     }
 
     // Returns true if an async multishot `IORING_OP_RECV` is still active or
@@ -988,10 +1013,10 @@ public:
     }
 
     // Submits a wave-coalesced scatter `IORING_OP_SENDMSG` directly out of
-    // 1..8 owned PBUF_RING slots (1 `tcp_sendmsg` for up to 128 KiB, zero
+    // 1..16 owned PBUF_RING slots (1 `tcp_sendmsg` for up to 256 KiB, zero
     // `::send()`, zero `memcpy`!). All `bids[0..count)` are auto-recycled on
     // completion or cancellation.
-    static constexpr size_t kMaxSendOpIovs = 8u;
+    static constexpr size_t kMaxSendOpIovs = 16u;
 
     bool submit_proactor_send_pbuf_batch(int fd, const struct iovec* iovs,
                                          const uint16_t* bids, size_t count,
@@ -1493,9 +1518,9 @@ private:
                     drain_wake_pipe();
                     drain_pending_ops(now_ms);
                 }
-                flush_tick();
             }
             sweep_timers(now_ms);
+            flush_tick();
         }
 #elif defined(__linux__)
 #if KERLICO_VLESS_HAS_URING
@@ -1832,6 +1857,9 @@ private:
                 }
                 flush_tick();
                 sweep_timers(now_ms);
+                if (!dead_sessions_.empty() || !tick_flushes_.empty()) {
+                    flush_tick();
+                }
             }
             while (!sessions_.empty()) {
                 auto s = sessions_.back();
@@ -1865,9 +1893,9 @@ private:
                     drain_wake_pipe();
                     drain_pending_ops(now_ms);
                 }
-                flush_tick();
             }
             sweep_timers(now_ms);
+            flush_tick();
         }
 #endif
         while (!sessions_.empty()) {
@@ -1906,64 +1934,60 @@ private:
     SmallVec<TickFlush, 16> tick_flushes_;
     AlignedRawBuf scratch_;
     AlignedRawBuf tls_tx_;
+    AlignedRawBuf vision_scratch_;
     uint32_t next_gen_{0};
     int64_t last_timer_ms_{0};
 };
 
-// Process-wide lazily-started 4-shard event-driven reactor shared across all
-// VlessInbound instances.
+// Process-wide lazily-started dynamic-shard (4..16) event-driven reactor shared
+// across all VlessInbound instances. Each shard thread starts only when first
+// selected, scaling across multi-core servers with zero idle threads unused.
 class VlessRelayReactor {
 public:
-    static constexpr size_t kNumShards = 4;
+    static constexpr size_t kMaxShards = 16;
 
     static VlessRelayReactor& instance() {
         static VlessRelayReactor reactor;
         return reactor;
     }
 
+    size_t shard_count() const noexcept { return num_shards_; }
+
     VlessRelayShard& shard_for(uintptr_t key) {
-        ensure_started();
         key ^= key >> 16;
         key *= 0x45d9f3bu;
         key ^= key >> 16;
-        return shards_[key % kNumShards];
+        const size_t idx = key % num_shards_;
+        (void)shards_[idx].start();
+        return shards_[idx];
     }
 
     VlessRelayShard& next_shard() {
-        ensure_started();
-        const size_t idx = rr_.fetch_add(1, std::memory_order_relaxed) % kNumShards;
+        const size_t idx =
+            rr_.fetch_add(1, std::memory_order_relaxed) % num_shards_;
+        (void)shards_[idx].start();
         return shards_[idx];
     }
 
     void close_owner_sync(void* owner) {
-        if (!started_.load(std::memory_order_acquire)) return;
-        for (size_t i = 0; i < kNumShards; ++i) {
+        for (size_t i = 0; i < num_shards_; ++i) {
             shards_[i].close_owner_sync(owner);
         }
     }
 
 private:
-    VlessRelayReactor() = default;
+    VlessRelayReactor() noexcept
+        : num_shards_(std::clamp<size_t>(effective_cpu_count(), 4, kMaxShards)) {}
+
     ~VlessRelayReactor() {
-        for (size_t i = 0; i < kNumShards; ++i) {
+        for (size_t i = 0; i < num_shards_; ++i) {
             shards_[i].stop();
         }
     }
 
-    void ensure_started() {
-        if (started_.load(std::memory_order_acquire)) return;
-        std::lock_guard<std::mutex> lock(init_mu_);
-        if (started_.load(std::memory_order_relaxed)) return;
-        for (size_t i = 0; i < kNumShards; ++i) {
-            (void)shards_[i].start();
-        }
-        started_.store(true, std::memory_order_release);
-    }
-
-    std::mutex init_mu_;
-    std::atomic<bool> started_{false};
+    size_t num_shards_{4};
     std::atomic<size_t> rr_{0};
-    VlessRelayShard shards_[kNumShards];
+    VlessRelayShard shards_[kMaxShards];
 };
 
 }  // namespace kerlico::vless
