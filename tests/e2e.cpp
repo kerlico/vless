@@ -546,9 +546,47 @@ int main() {
                                kBackpressureBytes) == 0);
         }
 
-        // A2. Real inner TLS 1.3 handshake + 128 KiB payload over Vision + REALITY!
-        //     Triggers `kCommandDirect` (0x02) raw TCP splice in BOTH directions!
+        // A1c. Force downlink backpressure across multiple provided-buffer
+        // waves. A writable event must not overtake queued TLS records or FIN.
         {
+            std::vector<uint8_t> block(65'264);
+            for (size_t i = 0; i < block.size(); ++i) {
+                block[i] = static_cast<uint8_t>(i ^ (i >> 8));
+            }
+            constexpr int rounds = 128;
+            LocalTcpServer origin([&](int fd) {
+                uint8_t control;
+                assert(::recv(fd, &control, 1, 0) == 1 && control == 1);
+                for (int i = 0; i < rounds; ++i) {
+                    for (size_t pos = 0; pos < block.size();) {
+                        ssize_t n = ::send(fd, block.data() + pos, block.size() - pos, 0);
+                        assert(n > 0);
+                        pos += static_cast<size_t>(n);
+                    }
+                }
+                assert(::shutdown(fd, SHUT_WR) == 0);
+                assert(::recv(fd, &control, 1, 0) == 1 && control == 2);
+                assert(::recv(fd, &control, 1, 0) == 0);
+            });
+            auto stream = land(Destination{"127.0.0.1", origin.port(), Transport::Tcp});
+            assert(stream);
+            uint8_t control = 1;
+            write_all_stream(*stream, &control, 1);
+            std::vector<uint8_t> received(block.size());
+            for (int i = 0; i < rounds; ++i) {
+                if (i % 16 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                read_exact_stream(*stream, received.data(), received.size());
+                assert(received == block);
+            }
+            assert(stream->read(&control, 1) == 0);
+            control = 2;
+            write_all_stream(*stream, &control, 1);
+            stream->close_write();
+        }
+
+        // A2. Real inner TLS 1.3 handshake + 128 KiB payload over Vision + REALITY!
+        //     Exercise the direct transition and short splice drain on each shard.
+        for (int round = 0; round < 4; ++round) {
             auto stream = land(Destination{"127.0.0.1", tls13_origin_server.port(),
                                            Transport::Tcp});
             assert(stream != nullptr);

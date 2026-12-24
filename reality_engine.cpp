@@ -45,7 +45,7 @@ constexpr int64_t kSteadyIdleTimeoutMs = 300'000;
 constexpr int kSteadyPollSliceMs = 5000;
 constexpr size_t kInitialWireBufCap = 32 * 1024;
 constexpr size_t kBulkWireBufCap = 256 * 1024;
-constexpr size_t kWireReadChunk = 64 * 1024;  // default ::recv() target
+constexpr size_t kMaxRecordBody = 16640;
 constexpr size_t kParallelSealMinRecords = 6; // >= 96 KiB forks onto idle helper core
 
 int64_t steady_now_ms() noexcept {
@@ -81,15 +81,21 @@ enum class RecvStatus : uint8_t {
     Malformed,
 };
 
-RecvStatus fd_recv_append_raw(int fd, AlignedRawBuf& out, size_t& tail,
-                              size_t max_read, int timeout_ms,
+RecvStatus fd_recv_append_raw(int fd, AlignedRawBuf& out, size_t& head,
+                              size_t& tail, int timeout_ms,
                               bool use_so_rcvtimeo = false,
                               bool allow_bulk_grow = false) {
-    if (out.capacity() < tail + max_read) {
-        out.ensure_capacity(tail + max_read, tail);
+    // Callers have already consumed every complete record, so at most one
+    // partial record remains. Move it to the front instead of growing the
+    // buffer to keep a consumed prefix; the only growth is the bounded bulk
+    // step to kBulkWireBufCap below.
+    if (head > 0 && out.capacity() - tail < 5 + kMaxRecordBody) {
+        tail -= head;
+        std::memmove(out.data(), out.data() + head, tail);
+        head = 0;
     }
-    const size_t avail_cap = out.capacity() - tail;
-    const size_t want = std::max(max_read, avail_cap);
+    const size_t want = out.capacity() - tail;
+    if (want == 0) return RecvStatus::Closed;
     bool tried_nonblock = false;
     for (;;) {
         if (timeout_ms >= 0 && !use_so_rcvtimeo) {
@@ -890,7 +896,7 @@ std::optional<std::vector<Record>> split_records(const uint8_t* data, size_t len
     std::vector<Record> out;
     while (offset + 5 <= length) {
         size_t record_length = (size_t(data[offset + 3]) << 8) | data[offset + 4];
-        if (record_length > 16640) return std::nullopt;
+        if (record_length > kMaxRecordBody) return std::nullopt;
         if (offset + 5 + record_length > length) break;
         Record record;
         record.type = data[offset];
@@ -951,23 +957,12 @@ struct SessionEngine::Impl {
                     return RecvStatus::Malformed;
                 }
                 const size_t rlen = (size_t(hdr[3]) << 8) | hdr[4];
-                if (rlen == 0 || rlen > 16640) return RecvStatus::Malformed;
+                if (rlen == 0 || rlen > kMaxRecordBody) return RecvStatus::Malformed;
                 if (avail >= 5 + rlen) {
                     out.data = hdr;
                     out.length = 5 + rlen;
                     wire_head_ += 5 + rlen;
                     return RecvStatus::Ok;
-                }
-            }
-            if (wire_head_ > 0) {
-                if (avail == 0) {
-                    wire_head_ = 0;
-                    wire_tail_ = 0;
-                } else if (client_wire_.capacity() - wire_tail_ < 16648) {
-                    std::memmove(client_wire_.data(),
-                                 client_wire_.data() + wire_head_, avail);
-                    wire_head_ = 0;
-                    wire_tail_ = avail;
                 }
             }
             int slice_ms = timeout_ms;
@@ -986,10 +981,8 @@ struct SessionEngine::Impl {
                                    .count()));
                 }
             }
-            const size_t min_need = (app_reader != nullptr) ? kWireReadChunk : 16648;
-            RecvStatus st = fd_recv_append_raw(fd, client_wire_, wire_tail_,
-                                               min_need, slice_ms,
-                                               use_so_rcvtimeo,
+            RecvStatus st = fd_recv_append_raw(fd, client_wire_, wire_head_, wire_tail_,
+                                               slice_ms, use_so_rcvtimeo,
                                                /*allow_bulk_grow=*/app_reader != nullptr);
             if (st != RecvStatus::Ok) {
                 return st;
@@ -1701,22 +1694,15 @@ bool SessionEngine::read_client_batch(int client_fd, uint8_t* dst, size_t cap,
             const uint8_t* h = impl_->client_wire_.data() + impl_->wire_head_;
             if (h[0] == 0x80 || h[1] != 0x03 || h[2] != 0x03) return false;
             const size_t rlen = (size_t(h[3]) << 8) | h[4];
-            if (rlen == 0 || rlen > 16640) return false;
+            if (rlen == 0 || rlen > kMaxRecordBody) return false;
             have_complete = (avail >= 5 + rlen);
         }
 
         if (!have_complete) {
-            if (impl_->wire_head_ > 0 &&
-                impl_->client_wire_.capacity() - impl_->wire_tail_ < 16648) {
-                std::memmove(impl_->client_wire_.data(),
-                             impl_->client_wire_.data() + impl_->wire_head_, avail);
-                impl_->wire_head_ = 0;
-                impl_->wire_tail_ = avail;
-            }
             RecvStatus st = fd_recv_append_raw(
-                client_fd, impl_->client_wire_, impl_->wire_tail_,
-                kWireReadChunk, kSteadyPollSliceMs,
-                impl_->steady_rcvtimeo_armed, /*allow_bulk_grow=*/true);
+                client_fd, impl_->client_wire_, impl_->wire_head_, impl_->wire_tail_,
+                kSteadyPollSliceMs, impl_->steady_rcvtimeo_armed,
+                /*allow_bulk_grow=*/true);
             if (st == RecvStatus::Timeout) {
                 const int64_t now = steady_now_ms();
                 const uint64_t cur_seq = impl_->io_seq.load(std::memory_order_relaxed);
@@ -1774,7 +1760,7 @@ bool SessionEngine::read_client_batch(int client_fd, uint8_t* dst, size_t cap,
                 break;
             }
             const size_t rlen = (size_t(h[3]) << 8) | h[4];
-            if (rlen < 17 || rlen > 16640) {
+            if (rlen < 17 || rlen > kMaxRecordBody) {
                 if (count == 0) return false;
                 break;
             }
@@ -1947,7 +1933,7 @@ struct ClientSessionEngine::Impl {
                     return false;
                 }
                 const size_t rlen = (size_t(hdr[3]) << 8) | hdr[4];
-                if (rlen == 0 || rlen > 16640) return false;
+                if (rlen == 0 || rlen > kMaxRecordBody) return false;
                 if (avail >= 5 + rlen) {
                     out.data = hdr;
                     out.length = 5 + rlen;
@@ -1955,19 +1941,7 @@ struct ClientSessionEngine::Impl {
                     return true;
                 }
             }
-            if (wire_head_ > 0) {
-                if (avail == 0) {
-                    wire_head_ = 0;
-                    wire_tail_ = 0;
-                } else if (server_wire_.capacity() - wire_tail_ < 16648) {
-                    std::memmove(server_wire_.data(),
-                                 server_wire_.data() + wire_head_, avail);
-                    wire_head_ = 0;
-                    wire_tail_ = avail;
-                }
-            }
-            const size_t min_need = (app_reader != nullptr) ? kWireReadChunk : 16648;
-            if (fd_recv_append_raw(fd, server_wire_, wire_tail_, min_need,
+            if (fd_recv_append_raw(fd, server_wire_, wire_head_, wire_tail_,
                                    timeout_ms, /*use_so_rcvtimeo=*/false,
                                    /*allow_bulk_grow=*/app_reader != nullptr) !=
                 RecvStatus::Ok) {
@@ -2293,20 +2267,13 @@ bool ClientSessionEngine::read_server_batch(int fd, uint8_t* dst, size_t cap,
                 return false;
             }
             const size_t rlen = (size_t(h[3]) << 8) | h[4];
-            if (rlen == 0 || rlen > 16640) return false;
+            if (rlen == 0 || rlen > kMaxRecordBody) return false;
             have_complete = (avail >= 5 + rlen);
         }
 
         if (!have_complete) {
-            if (impl_->wire_head_ > 0 &&
-                impl_->server_wire_.capacity() - impl_->wire_tail_ < 16648) {
-                std::memmove(impl_->server_wire_.data(),
-                             impl_->server_wire_.data() + impl_->wire_head_, avail);
-                impl_->wire_head_ = 0;
-                impl_->wire_tail_ = avail;
-            }
-            if (fd_recv_append_raw(fd, impl_->server_wire_, impl_->wire_tail_,
-                                   kWireReadChunk, -1, /*use_so_rcvtimeo=*/false,
+            if (fd_recv_append_raw(fd, impl_->server_wire_, impl_->wire_head_,
+                                   impl_->wire_tail_, -1, /*use_so_rcvtimeo=*/false,
                                    /*allow_bulk_grow=*/true) != RecvStatus::Ok) {
                 return false;
             }
@@ -2350,7 +2317,7 @@ bool ClientSessionEngine::read_server_batch(int fd, uint8_t* dst, size_t cap,
                 break;
             }
             const size_t rlen = (size_t(h[3]) << 8) | h[4];
-            if (rlen < 17 || rlen > 16640) {
+            if (rlen < 17 || rlen > kMaxRecordBody) {
                 if (count == 0) return false;
                 break;
             }
