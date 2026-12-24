@@ -327,10 +327,12 @@ int main() {
     SelfSignedTlsContext tls_ctx;
 
     // 1. Real BoringSSL TLS 1.3 decoy (`dest`) server.
+    std::atomic<size_t> decoy_tls_handshakes{0};
     LocalTcpServer decoy_server([&](int cfd) {
         SSL* ssl = SSL_new(tls_ctx.server_ctx);
         SSL_set_fd(ssl, cfd);
         if (SSL_accept(ssl) == 1) {
+            decoy_tls_handshakes.fetch_add(1, std::memory_order_relaxed);
             char req[512];
             int r = SSL_read(ssl, req, sizeof(req));
             if (r > 0) {
@@ -1061,6 +1063,64 @@ int main() {
                            (ef.option & vl::kMuxOptionError) != 0);
                 }
                 ::close(fd);
+            }
+
+            // 7c. REALITY ClientHello anti-replay: sequential and concurrent replays of
+            //     an authenticated ClientHello MUST never receive a REALITY certificate
+            //     a second time and MUST fall back transparently to `decoy_server`!
+            {
+                uint32_t now = static_cast<uint32_t>(
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count());
+                auto shared_offer = reality::build_client_offer(
+                    reality_pub, sid, "www.example.com", {"h2", "http/1.1"}, now);
+                assert(shared_offer.has_value());
+
+                static constexpr size_t kConcurrentAttempts = 6;
+                std::atomic<size_t> auth_wins{0};
+                std::atomic<size_t> decoy_fallbacks{0};
+                std::vector<std::thread> racers;
+                racers.reserve(kConcurrentAttempts);
+                for (size_t i = 0; i < kConcurrentAttempts; ++i) {
+                    racers.emplace_back([&]() {
+                        int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+                        assert(cfd >= 0);
+                        sockaddr_in sin{};
+                        sin.sin_family = AF_INET;
+                        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                        sin.sin_port = htons(vless_port);
+                        assert(::connect(cfd, reinterpret_cast<sockaddr*>(&sin),
+                                         sizeof(sin)) == 0);
+                        reality::ClientSessionEngine eng(*shared_offer);
+                        if (eng.handshake(cfd)) {
+                            auth_wins.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            decoy_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        ::close(cfd);
+                    });
+                }
+                for (auto& t : racers) t.join();
+                // Exactly 1 attempt wins authentication; all 5 concurrent replays
+                // fall back transparently to `decoy_server`!
+                assert(auth_wins.load() == 1);
+                assert(decoy_fallbacks.load() == kConcurrentAttempts - 1);
+
+                // Subsequent sequential replay with a real TLS 1.3 client reading
+                // from `vless_port` must reach `decoy_server` directly if it uses
+                // its own matching TLS state, and `ClientSessionEngine` must also
+                // observe decoy fallback (`handshake == false`).
+                int rfd = ::socket(AF_INET, SOCK_STREAM, 0);
+                assert(rfd >= 0);
+                sockaddr_in sin{};
+                sin.sin_family = AF_INET;
+                sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                sin.sin_port = htons(vless_port);
+                assert(::connect(rfd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
+                reality::ClientSessionEngine replay_eng(*shared_offer);
+                assert(!replay_eng.handshake(rfd));
+                ::close(rfd);
             }
         }
     }

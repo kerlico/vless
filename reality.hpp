@@ -14,8 +14,11 @@
 /// 2. The server validates SNI, time window, and short_id; on any mismatch,
 ///    all wire bytes fall back transparently to the real target (`dest`).
 
+#include "../../core/fast_containers.hpp"
+
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -117,5 +120,45 @@ std::optional<ClientHelloOffer> build_client_offer(
     const std::vector<std::string>& alpn_protocols,
     uint32_t unix_time,
     std::array<uint8_t, 3> client_ver = {26, 1, 0});
+
+// Sharded, zero-false-positive, time-windowed anti-replay filter for
+// authenticated REALITY ClientHello 32-byte `session_id` values.
+// Only consulted AFTER cryptographic AES-256-GCM `open_session_auth`, timestamp,
+// and shortId checks succeed, so unauthenticated probes cannot insert or evict
+// entries. Replayed `session_id`s return false so the server transparently falls
+// back to `dest` (matching XTLS/REALITY GlobalSessionIdCache behavior).
+class RealityReplayFilter {
+public:
+    static constexpr size_t kNumShards = 16;
+    static constexpr size_t kMaxPerShard = 4096;  // 65,536 total bounded entries
+
+    explicit RealityReplayFilter(uint32_t window_sec = 2 * 3600 + 60) noexcept
+        : window_sec_(window_sec) {}
+
+    bool check_and_record(const uint8_t session_id[32], uint32_t now_sec);
+
+private:
+    using SidKey = std::array<uint8_t, 32>;
+
+    struct SidKeyHash {
+        size_t operator()(const SidKey& k) const noexcept;
+    };
+
+    struct Entry {
+        SidKey sid{};
+        uint64_t expire_sec{0};
+    };
+
+    struct alignas(64) Shard {
+        std::mutex mu;
+        FlatHashMap<SidKey, uint64_t, SidKeyHash> seen;
+        std::vector<Entry> ring;
+        size_t ring_head{0};
+        size_t ring_size{0};
+    };
+
+    uint32_t window_sec_;
+    std::array<Shard, kNumShards> shards_{};
+};
 
 }  // namespace kerlico::vless::reality

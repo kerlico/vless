@@ -419,6 +419,49 @@ int main() {
     verify_bad_finished_alert(server_priv, server_pub, auth.short_id, now,
                               /*corrupt_aead=*/false);
 
+    // P0-6: RealityReplayFilter exact duplicate rejection, window expiry,
+    // backward clock step resilience, and per-shard bounded FIFO eviction.
+    {
+        RealityReplayFilter rf(120);
+        std::array<uint8_t, 32> sid1{};
+        sid1[0] = 0x03;
+        sid1[9] = 0xAA;
+        assert(rf.check_and_record(sid1.data(), 1000));
+        // Duplicate inside [1000, 1120) must be rejected.
+        assert(!rf.check_and_record(sid1.data(), 1000));
+        assert(!rf.check_and_record(sid1.data(), 1119));
+        // Backward clock step must still reject active entry.
+        assert(!rf.check_and_record(sid1.data(), 995));
+        // Distinct session_id on same shard passes.
+        std::array<uint8_t, 32> sid2 = sid1;
+        sid2[31] ^= 0x01;
+        assert(rf.check_and_record(sid2.data(), 1050));
+        // At t = 1120, sid1 expires (`expire_sec == 1120 <= now`) while sid2 (`1170`) stays active.
+        assert(rf.check_and_record(sid1.data(), 1120));
+        assert(!rf.check_and_record(sid2.data(), 1120));
+
+        // Fill a single shard past kMaxPerShard (4096) and verify FIFO eviction + idle shrink.
+        for (uint32_t i = 0; i < RealityReplayFilter::kMaxPerShard + 64; ++i) {
+            std::array<uint8_t, 32> s{};
+            s[0] = 0x07;  // pin all to shard 7
+            std::memcpy(s.data() + 8, &i, sizeof(i));
+            assert(rf.check_and_record(s.data(), 2000));
+        }
+        std::array<uint8_t, 32> evicted_first{};
+        evicted_first[0] = 0x07;
+        uint32_t zero_idx = 0;
+        std::memcpy(evicted_first.data() + 8, &zero_idx, sizeof(zero_idx));
+        // Entry 0 was evicted by entries 4096..4159; latest entry 4159 is still tracked.
+        assert(rf.check_and_record(evicted_first.data(), 2000));
+        std::array<uint8_t, 32> recent{};
+        recent[0] = 0x07;
+        uint32_t last_idx = static_cast<uint32_t>(RealityReplayFilter::kMaxPerShard + 63);
+        std::memcpy(recent.data() + 8, &last_idx, sizeof(last_idx));
+        assert(!rf.check_and_record(recent.data(), 2000));
+        // Advance past window -> entire shard drains and shrinks cleanly.
+        assert(rf.check_and_record(recent.data(), 2200));
+    }
+
     std::printf("reality auth core tests ok\n");
     return 0;
 }

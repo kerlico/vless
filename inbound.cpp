@@ -4860,6 +4860,8 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
 
     // Cached startup post-handshake profile (CCS + NewSessionTicket lengths).
     std::shared_ptr<TargetProbeCache> probe_cache;
+    // Time-windowed ClientHello session_id anti-replay cache (replays fall back to dest).
+    reality::RealityReplayFilter replay_filter{2 * kMaxTimeDiffSec + 60};
 
     // Shared XHTTP split-session table across connections (`session_uuid` -> lane).
     std::mutex sessions_mutex;
@@ -5152,6 +5154,9 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                                                     : (decoded->unix_time - now);
         if (diff > kMaxTimeDiffSec) return false;
         if (short_ids.count(decoded->short_id) == 0) return false;
+        if (!replay_filter.check_and_record(hello.session_id.data(), now)) {
+            return false;
+        }
         out_auth_key = candidate_key;
         return true;
     }

@@ -618,4 +618,86 @@ std::optional<ClientHelloOffer> build_client_offer(
     return offer;
 }
 
+size_t RealityReplayFilter::SidKeyHash::operator()(const SidKey& k) const noexcept {
+    uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+    std::memcpy(&w0, k.data(), 8);
+    std::memcpy(&w1, k.data() + 8, 8);
+    std::memcpy(&w2, k.data() + 16, 8);
+    std::memcpy(&w3, k.data() + 24, 8);
+    uint64_t h = w1 ^ (w2 * 0x9e3779b97f4a7c15ULL) ^
+                 (w3 * 0xbf58476d1ce4e5b9ULL) ^ (w0 >> 7);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    return static_cast<size_t>(h);
+}
+
+bool RealityReplayFilter::check_and_record(const uint8_t session_id[32],
+                                           uint32_t now_sec) {
+    uint64_t shard_word = 0;
+    std::memcpy(&shard_word, session_id, sizeof(shard_word));
+    Shard& sh = shards_[shard_word & (kNumShards - 1)];
+
+    SidKey key;
+    std::memcpy(key.data(), session_id, 32);
+    const uint64_t now64 = static_cast<uint64_t>(now_sec);
+    const uint64_t new_expire = now64 + static_cast<uint64_t>(window_sec_);
+
+    std::lock_guard<std::mutex> lock(sh.mu);
+
+    // 1. Reclaim expired entries from the FIFO ring head.
+    while (sh.ring_size > 0) {
+        const Entry& oldest = sh.ring[sh.ring_head];
+        if (oldest.expire_sec > now64) break;
+        if (uint64_t* cur = sh.seen.find(oldest.sid);
+            cur != nullptr && *cur == oldest.expire_sec) {
+            sh.seen.erase(oldest.sid);
+        }
+        sh.ring_head = (sh.ring_head + 1) & (sh.ring.size() - 1);
+        --sh.ring_size;
+    }
+    if (sh.ring_size == 0 && sh.ring.size() > 256) {
+        sh.ring.clear();
+        sh.ring.shrink_to_fit();
+        sh.ring_head = 0;
+        sh.seen = FlatHashMap<SidKey, uint64_t, SidKeyHash>();
+    }
+
+    // 2. Reject active replay within window.
+    if (uint64_t* existing = sh.seen.find(key)) {
+        if (*existing > now64) {
+            return false;
+        }
+    }
+
+    // 3. Enforce hard per-shard capacity cap before appending.
+    if (sh.ring_size >= kMaxPerShard) {
+        const Entry& oldest = sh.ring[sh.ring_head];
+        if (uint64_t* cur = sh.seen.find(oldest.sid);
+            cur != nullptr && *cur == oldest.expire_sec) {
+            sh.seen.erase(oldest.sid);
+        }
+        sh.ring_head = (sh.ring_head + 1) & (sh.ring.size() - 1);
+        --sh.ring_size;
+    }
+
+    sh.seen.insert_or_assign(key, new_expire);
+
+    // 4. Append to power-of-2 circular buffer.
+    if (sh.ring_size == sh.ring.size()) {
+        const size_t new_cap = sh.ring.empty() ? 64 : (sh.ring.size() * 2);
+        std::vector<Entry> next(new_cap);
+        const size_t mask = sh.ring.empty() ? 0 : (sh.ring.size() - 1);
+        for (size_t i = 0; i < sh.ring_size; ++i) {
+            next[i] = sh.ring[(sh.ring_head + i) & mask];
+        }
+        sh.ring.swap(next);
+        sh.ring_head = 0;
+    }
+    const size_t tail = (sh.ring_head + sh.ring_size) & (sh.ring.size() - 1);
+    sh.ring[tail] = Entry{key, new_expire};
+    ++sh.ring_size;
+    return true;
+}
+
 }  // namespace kerlico::vless::reality
