@@ -1,44 +1,34 @@
+# kerlico/vless — builds standalone (top level) or as a submodule of kerlico/kerlico.
+cmake_minimum_required(VERSION 3.21)
+project(kerlico-vless LANGUAGES C CXX)
+
+if(PROJECT_IS_TOP_LEVEL)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/KerlicoSdk.cmake)
+endif()
+option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
+
 add_library(kerlico-vless STATIC
-  vless.cpp
-  vision.cpp
-  reality.cpp
-  tls13.cpp
-  reality_engine.cpp
-  xhttp_h2.cpp
-  inbound.cpp
-)
-target_include_directories(kerlico-vless
-  PUBLIC ${CMAKE_SOURCE_DIR}/third_party/boringssl/include
-  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
-  PRIVATE ${CMAKE_SOURCE_DIR}/third_party/lsquic/src/lshpack
-)
-target_link_libraries(kerlico-vless
-  PRIVATE kerlico-quic kerlico-crypto
-  PUBLIC kerlico-outbound
-)
+  src/vless.cpp
+  src/vision.cpp
+  src/reality.cpp
+  src/tls13.cpp
+  src/reality_engine.cpp
+  src/xhttp_h2.cpp
+  src/inbound.cpp
+  src/module.cpp)
+target_include_directories(kerlico-vless PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(kerlico-vless PUBLIC kerlico-module kerlico-lshpack kerlico-ssl kerlico-crypto PRIVATE )
+kerlico_add_protocol(NAME vless TARGET kerlico-vless)
 
-add_executable(vless_tests tests/vless.cpp)
-target_link_libraries(vless_tests PRIVATE kerlico-vless)
-add_test(NAME vless COMMAND vless_tests)
+if(PROJECT_IS_TOP_LEVEL)
+  # Single-protocol server: same config format as kerlico-server.
+  kerlico_add_module_registry()
+  kerlico_add_server_executable(kerlico-vless-server)
+endif()
 
-add_executable(vision_tests tests/vision.cpp)
-target_link_libraries(vision_tests PRIVATE kerlico-vless)
-add_test(NAME vision COMMAND vision_tests)
-
-add_executable(reality_tests tests/reality.cpp)
-target_link_libraries(reality_tests PRIVATE kerlico-vless)
-target_include_directories(reality_tests PRIVATE ${CMAKE_SOURCE_DIR}/third_party/boringssl/include)
-add_test(NAME reality COMMAND reality_tests)
-
-add_executable(tls13_tests tests/tls13.cpp)
-target_link_libraries(tls13_tests PRIVATE kerlico-vless)
-target_include_directories(tls13_tests PRIVATE ${CMAKE_SOURCE_DIR}/third_party/boringssl/include)
-add_test(NAME tls13 COMMAND tls13_tests)
-
-add_executable(vless_e2e_tests tests/e2e.cpp)
-target_link_libraries(vless_e2e_tests PRIVATE kerlico-vless)
-target_include_directories(vless_e2e_tests PRIVATE
-  ${CMAKE_SOURCE_DIR}/third_party/boringssl/include
-  ${CMAKE_SOURCE_DIR}/third_party/lsquic/src/lshpack
-)
-add_test(NAME vless_e2e COMMAND vless_e2e_tests)
+if(KERLICO_BUILD_TESTS)
+  foreach(t vless vision reality tls13)
+    kerlico_add_test(${t} SOURCES tests/${t}.cpp LIBS kerlico-vless kerlico-crypto)
+  endforeach()
+  kerlico_add_test(vless_e2e SOURCES tests/e2e.cpp LIBS kerlico-vless kerlico-lshpack kerlico-ssl)
+endif()

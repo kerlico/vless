@@ -19,8 +19,8 @@
 ///     with 100% seamless automatic fallback to `POLL_ADD_MULTI` / `epoll` on
 ///     `KERLICO_NO_URING=1`, older kernels (`< 6.0`), or container `seccomp`.
 
-#include "../../core/fast_containers.hpp"
-#include "../../core/parallel_crypto.hpp"
+#include "kerlico/core/fast_containers.hpp"
+#include "kerlico/core/parallel_crypto.hpp"
 
 #include <algorithm>
 #include <atomic>

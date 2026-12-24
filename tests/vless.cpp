@@ -2,7 +2,7 @@
 // version, uuid (standard + custom UUIDv5 strings), addons protobuf,
 // command, port-then-address, request encoding, and response parsing.
 
-#include "../vless.hpp"
+#include "vless.hpp"
 
 #include <cassert>
 #include <cstdio>

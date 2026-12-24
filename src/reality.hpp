@@ -14,7 +14,7 @@
 /// 2. The server validates SNI, time window, and short_id; on any mismatch,
 ///    all wire bytes fall back transparently to the real target (`dest`).
 
-#include "../../core/fast_containers.hpp"
+#include "kerlico/core/fast_containers.hpp"
 
 #include <array>
 #include <cstdint>

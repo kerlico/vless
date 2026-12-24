@@ -24,7 +24,7 @@
 ///   2. Application phase: outer TLS 1.3 ApplicationData read/write +
 ///      `drain_unread_wire()` for XTLS-Vision `kCommandDirect`.
 
-#include "../../core/fast_containers.hpp"
+#include "kerlico/core/fast_containers.hpp"
 #include "reality.hpp"
 #include "tls13.hpp"
 #include "vless.hpp"

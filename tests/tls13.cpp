@@ -4,8 +4,8 @@
 // across 0x1301 (AES-128-GCM), 0x1302 (AES-256-GCM-SHA384), and 0x1303
 // (ChaCha20-Poly1305) including inner record zero-padding stripping.
 
-#include "../tls13.hpp"
-#include "../../../core/parallel_crypto.hpp"
+#include "tls13.hpp"
+#include "kerlico/core/parallel_crypto.hpp"
 
 #include <openssl/digest.h>
 #include <openssl/hkdf.h>

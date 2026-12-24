@@ -1,6 +1,6 @@
 #include "reality_engine.hpp"
 
-#include "../../core/parallel_crypto.hpp"
+#include "kerlico/core/parallel_crypto.hpp"
 
 #include <openssl/bytestring.h>
 #include <openssl/crypto.h>

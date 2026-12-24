@@ -12,8 +12,8 @@
 ///   - XHTTP over HTTP/2 + HPACK (`stream-one`, `stream-up`, `packet-up` with
 ///     cross-connection `session_uuid` pairing and `seq` packet reordering).
 
-#include "../../core/domain.hpp"
-#include "../../outbound/outbound.hpp"
+#include "kerlico/core/domain.hpp"
+#include "kerlico/outbound/outbound.hpp"
 #include "vless.hpp"
 
 #include <openssl/ssl.h>

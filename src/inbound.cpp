@@ -1,7 +1,7 @@
 #include "inbound.hpp"
-#include "../../core/fast_containers.hpp"
-#include "../../core/parallel_crypto.hpp"
-#include "../../core/socket_tune.hpp"
+#include "kerlico/core/fast_containers.hpp"
+#include "kerlico/core/parallel_crypto.hpp"
+#include "kerlico/core/socket_tune.hpp"
 
 #include "reality.hpp"
 #include "reality_engine.hpp"

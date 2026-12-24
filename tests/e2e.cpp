@@ -16,10 +16,10 @@
 //      - `packet-up` (split GET + sequenced POSTs across two REALITY TCP conns)
 //      - Out-of-order `packet-up` (`seq = 2, 1, 0`) reassembly verification!
 
-#include "../inbound.hpp"
-#include "../reality.hpp"
-#include "../reality_engine.hpp"
-#include "../xhttp_h2.hpp"
+#include "inbound.hpp"
+#include "reality.hpp"
+#include "reality_engine.hpp"
+#include "xhttp_h2.hpp"
 
 #include <openssl/bn.h>
 #include <openssl/curve25519.h>

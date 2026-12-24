@@ -3,9 +3,9 @@
 // AES-256-GCM sealed session_id roundtrip, shortId padding, and REALITY
 // X.509 Ed25519 HMAC-SHA512 certificate generation/verification.
 
-#include "../reality.hpp"
-#include "../reality_engine.hpp"
-#include "../tls13.hpp"
+#include "reality.hpp"
+#include "reality_engine.hpp"
+#include "tls13.hpp"
 
 #include <openssl/curve25519.h>
 #include <openssl/x509.h>

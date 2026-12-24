@@ -3,7 +3,7 @@
 // commands, TLS 1.3 detection, complete-record checks, and VisionCodec
 // byte-by-byte defragmentation + multi-chunk large TLS record handling.
 
-#include "../vision.hpp"
+#include "vision.hpp"
 
 #include <cassert>
 #include <cstdio>

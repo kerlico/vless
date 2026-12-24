@@ -10,7 +10,7 @@
 ///   - `packet-up`:  GET `<path>/<session_uuid>` for downlink + sequenced
 ///                   POST `<path>/<session_uuid>/<seq>` (seq = 0, 1, ...) for uplink
 
-#include "../../core/fast_containers.hpp"
+#include "kerlico/core/fast_containers.hpp"
 #include <atomic>
 #include <cstdint>
 #include <functional>
