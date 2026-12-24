@@ -134,6 +134,7 @@ public:
     bool is_recv_eof() const;
 
 private:
+    bool send_data_batch(const uint8_t* data, size_t length, uint8_t flags);
     std::shared_ptr<H2Connection> conn_;
     uint32_t stream_id_;
     std::shared_ptr<H2StreamState> state_;
@@ -168,7 +169,7 @@ private:
     explicit H2Connection(ByteTransport transport, bool is_server);
     bool start();
 
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 // ------------------------------------------------------- XHTTP metadata ---
