@@ -12,6 +12,7 @@
 #include <deque>
 #include <mutex>
 #include <sys/random.h>
+#include <system_error>
 #include <thread>
 
 namespace kerlico::vless::xhttp {
@@ -292,6 +293,13 @@ struct H2Connection::Impl {
     AlignedRawBuf frame_scratch_;
     AlignedRawBuf write_frame_scratch_;
     CompactThread reader_thread;
+    CompactThread control_thread;
+    std::condition_variable control_cv;
+    // mutex protects pending controls. Only the wire owner touches the batch.
+    static constexpr size_t kControlLimit = 16 * 1024;
+    bool terminating{false};
+    std::vector<uint8_t> pending_controls;
+    std::vector<uint8_t> control_batch;
 
     Impl(ByteTransport t, bool srv) : transport(std::move(t)), is_server(srv) {}
 
@@ -323,7 +331,6 @@ struct H2Connection::Impl {
         if (!closed && conn_recv_unacked >= kWindowUpdateThreshold) {
             const uint32_t inc = conn_recv_unacked;
             conn_recv_unacked = 0;
-            conn_recv_window += static_cast<int64_t>(inc);
             conn_wu_out += inc;
         }
     }
@@ -333,7 +340,6 @@ struct H2Connection::Impl {
             st.consumed_unacked >= kWindowUpdateThreshold) {
             const uint32_t inc = st.consumed_unacked;
             st.consumed_unacked = 0;
-            st.recv_window += static_cast<int64_t>(inc);
             stream_wu_out += inc;
         }
     }
@@ -502,22 +508,92 @@ struct H2Connection::Impl {
         return ok;
     }
 
-    bool send_frame(uint8_t type, uint8_t flags, uint32_t stream_id,
-                    const uint8_t* payload, size_t length) {
-        std::lock_guard<std::mutex> io_lock(write_io_mutex);
-        return send_frame_io_locked(type, flags, stream_id, payload, length);
+    // Keep draining the peer even if both send buffers are full. Copy replies
+    // before the input span expires. A stalled peer cannot grow this queue
+    // indefinitely, and dropping an ACK or window credit would desync H2.
+    bool queue_control(const uint8_t* data, size_t len, bool terminal = false) {
+        {
+            std::lock_guard lock(mutex);
+            if (closed || terminating) return false;
+            terminating = terminal;
+            if (len <= kControlLimit - pending_controls.size()) {
+                if (pending_controls.empty()) control_cv.notify_one();
+                pending_controls.insert(pending_controls.end(), data, data + len);
+                return true;
+            }
+        }
+        mark_all_closed();
+        return false;
+    }
+
+    bool queue_control_frame(uint8_t type, uint8_t flags, uint32_t stream_id,
+                             const uint8_t* payload, size_t length) {
+        uint8_t frame[17];  // PING, SETTINGS ACK, GOAWAY or RST_STREAM
+        if (length > 8) return false;
+        write_frame_header(frame, type, flags, stream_id, length);
+        if (length) std::memcpy(frame + 9, payload, length);
+        return queue_control(frame, 9 + length, type == kFrameGoaway);
+    }
+
+    // Only credit WINDOW_UPDATEs once the wire writer owns the batch. A peer
+    // cannot spend credit queued behind a blocked DATA send. Our own control
+    // frames have payload lengths of 0, 4 or 8 bytes.
+    void apply_control_credit_locked() {
+        auto read32 = [](const uint8_t* p) {
+            return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+                   (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+        };
+        for (size_t i = 0; i < control_batch.size(); i += 9 + control_batch[i + 2]) {
+            const auto* frame = control_batch.data() + i;
+            if (frame[3] != kFrameWindowUpdate) continue;
+            const auto sid = read32(frame + 5);
+            const auto credit = read32(frame + 9);
+            if (!sid) conn_recv_window += credit;
+            else if (auto* st = find_stream_raw_locked(sid)) st->recv_window += credit;
+        }
+    }
+
+    bool flush_controls_io_locked() {
+        bool terminal;
+        {
+            std::lock_guard lock(mutex);
+            if (closed) return false;
+            terminal = terminating;
+            if (pending_controls.empty()) return true;
+            control_batch.swap(pending_controls);
+            apply_control_credit_locked();
+        }
+        bool ok = transport.write_all &&
+                  transport.write_all(control_batch.data(), control_batch.size());
+        control_batch.clear();
+        return ok && !terminal;
+    }
+
+    void control_loop() {
+        for (;;) {
+            {
+                std::unique_lock lock(mutex);
+                control_cv.wait(lock, [&] { return closed || !pending_controls.empty(); });
+                if (closed) return;
+            }
+            {
+                std::lock_guard io_lock(write_io_mutex);
+                if (flush_controls_io_locked()) continue;
+            }
+            mark_all_closed();
+            return;
+        }
     }
 
     // Zero-copy batched H2 DATA sender: uses TLS-aligned 16375B chunks in ONE
     // `write_h2_data` call when available (zero copies, zero 9B runt TLS records).
-    bool send_data_batch(uint32_t sid, uint8_t final_flags, const uint8_t* data,
-                         size_t length) {
-        std::lock_guard<std::mutex> io_lock(write_io_mutex);
+    bool send_data_io_locked(uint32_t sid, uint8_t final_flags, const uint8_t* data,
+                             size_t length, size_t max_frame) {
         if (transport.write_h2_data) {
             return transport.write_h2_data(sid, final_flags, data, length,
-                                           peer_max_frame_size);
+                                           max_frame);
         }
-        const size_t chunk_cap = std::min(peer_max_frame_size, kAlignedH2DataChunk);
+        const size_t chunk_cap = std::min(max_frame, kAlignedH2DataChunk);
         if (length == 0) {
             return send_frame_io_locked(kFrameData, final_flags, sid, nullptr, 0);
         }
@@ -547,14 +623,14 @@ struct H2Connection::Impl {
             write_window_update_frame(buf + len, sid, stream_inc);
             len += 13;
         }
-        return send_raw(buf, len);
+        return queue_control(buf, len);
     }
 
     bool send_window_update_unlocked(uint32_t sid, uint32_t inc) {
         if (inc == 0) return true;
         uint8_t buf[13];
         write_window_update_frame(buf, sid, inc);
-        return send_raw(buf, 13);
+        return queue_control(buf, 13);
     }
 
     void mark_all_closed() {
@@ -579,6 +655,8 @@ struct H2Connection::Impl {
             mru_sid = 0;
             mru_st = nullptr;
         }
+        control_cv.notify_all();
+        if (transport.close_transport) transport.close_transport();
         conn_cv.notify_all();
         for (auto& st : all) {
             st->cv.notify_all();
@@ -681,10 +759,12 @@ struct H2Connection::Impl {
                         static_cast<uint8_t>(goaway_last_sid & 0xFF),
                         0x00, 0x00, 0x00, 0x03  // FLOW_CONTROL_ERROR
                     };
-                    (void)send_frame(kFrameGoaway, 0, 0, goaway, 8);
-                    mark_all_closed();
-                    if (transport.close_transport) {
-                        transport.close_transport();
+                    // Give the terminal reply a bounded chance to reach the peer.
+                    // Even an uncontended write can block on a full socket.
+                    if (queue_control_frame(kFrameGoaway, 0, 0, goaway, 8)) {
+                        std::unique_lock lock(mutex);
+                        control_cv.wait_for(lock, std::chrono::milliseconds(100),
+                                            [&] { return closed; });
                     }
                     break;
                 }
@@ -693,15 +773,16 @@ struct H2Connection::Impl {
                     int64_t accepted = direct_sink(data_ptr, data_len, end_stream);
                     if (accepted < 0) {
                         // Target error -> send RST_STREAM CANCEL and close stream.
-                        std::lock_guard<std::mutex> lock(mutex);
+                        std::unique_lock lock(mutex);
                         if (!st->reset) {
                             st->reset = true;
                             conn_recv_unacked += static_cast<uint32_t>(data_len);
                             claim_conn_wu_locked(conn_wu);
                             maybe_erase_stream_locked(frame.stream_id, conn_wu);
                         }
+                        lock.unlock();
                         const uint8_t kCancelCode[4] = {0, 0, 0, 8};
-                        (void)send_frame(kFrameRstStream, 0, frame.stream_id, kCancelCode, 4);
+                        (void)queue_control_frame(kFrameRstStream, 0, frame.stream_id, kCancelCode, 4);
                     } else if (accepted > 0) {
                         std::lock_guard<std::mutex> lock(mutex);
                         st->consumed_unacked += static_cast<uint32_t>(accepted);
@@ -711,12 +792,12 @@ struct H2Connection::Impl {
                     }
                 }
 
+                if (erased) conn_cv.notify_all();
+                if (wake_reader && st) st->cv.notify_all();
                 if ((conn_wu > 0 || stream_wu > 0) &&
                     !send_window_updates_unlocked(conn_wu, frame.stream_id, stream_wu)) {
                     break;
                 }
-                if (erased) conn_cv.notify_all();
-                if (wake_reader && st) st->cv.notify_all();
                 continue;
             }
 
@@ -902,7 +983,7 @@ struct H2Connection::Impl {
                 if (protocol_error) break;
                 if (refuse_stream) {
                     const uint8_t kRefusedCode[4] = {0x00, 0x00, 0x00, 0x07};
-                    if (!send_frame(kFrameRstStream, 0, frame.stream_id, kRefusedCode, 4)) {
+                    if (!queue_control_frame(kFrameRstStream, 0, frame.stream_id, kRefusedCode, 4)) {
                         break;
                     }
                     continue;
@@ -910,11 +991,11 @@ struct H2Connection::Impl {
                 if (eof_sink) {
                     (void)eof_sink(nullptr, 0, /*end_stream=*/true);
                 }
+                if (notify_conn) conn_cv.notify_all();
+                if (target_st) target_st->cv.notify_all();
                 if (conn_wu > 0 && !send_window_update_unlocked(0, conn_wu)) {
                     break;
                 }
-                if (notify_conn) conn_cv.notify_all();
-                if (target_st) target_st->cv.notify_all();
                 continue;
             }
 
@@ -968,17 +1049,18 @@ struct H2Connection::Impl {
                     }
                 }
                 if (bad) break;
-                if (!send_frame(kFrameSettings, kFlagAck, 0, nullptr, 0)) break;
+                bool queued = queue_control_frame(kFrameSettings, kFlagAck, 0, nullptr, 0);
                 conn_cv.notify_all();
                 for (auto& st : to_wake) st->cv.notify_all();
                 for (size_t i = 0; i < win_cbs.size(); ++i) win_cbs[i]();
+                if (!queued) break;
                 continue;
             }
 
             if (frame.type == kFramePing) {
                 if (frame.stream_id != 0 || frame.length != 8) break;
                 if ((frame.flags & kFlagAck) == 0) {
-                    if (!send_frame(kFramePing, kFlagAck, 0, frame.payload, 8)) {
+                    if (!queue_control_frame(kFramePing, kFlagAck, 0, frame.payload, 8)) {
                         break;
                     }
                 }
@@ -1006,13 +1088,13 @@ struct H2Connection::Impl {
                         maybe_erase_stream_locked(frame.stream_id, conn_wu);
                     }
                 }
-                if (conn_wu > 0 && !send_window_update_unlocked(0, conn_wu)) {
-                    break;
-                }
                 conn_cv.notify_all();
                 if (st) st->cv.notify_all();
                 if (win_cb) win_cb();
                 if (close_cb) close_cb();
+                if (conn_wu > 0 && !send_window_update_unlocked(0, conn_wu)) {
+                    break;
+                }
                 continue;
             }
 
@@ -1031,12 +1113,15 @@ struct H2Connection::Impl {
 // ============================================================= H2Connection ==
 
 H2Connection::H2Connection(ByteTransport transport, bool is_server)
-    : impl_(std::make_unique<Impl>(std::move(transport), is_server)) {}
+    : impl_(std::make_shared<Impl>(std::move(transport), is_server)) {}
 
 H2Connection::~H2Connection() {
     shutdown();
-    if (impl_->reader_thread.joinable()) {
-        impl_->reader_thread.join();
+    // A close callback can release the last stream on either worker. Its
+    // capture keeps Impl alive until the loop exits, including this case.
+    for (auto* thread : {&impl_->control_thread, &impl_->reader_thread}) {
+        if (thread->is_current_thread()) thread->detach();
+        else if (thread->joinable()) thread->join();
     }
 }
 
@@ -1101,7 +1186,14 @@ bool H2Connection::start() {
         }
     }
 
-    impl_->reader_thread = CompactThread([this]() { impl_->reader_loop(); });
+    try {
+        impl_->control_thread = CompactThread(
+            [impl = impl_] { impl->control_loop(); }, 256 * 1024);
+        impl_->reader_thread = CompactThread([impl = impl_] { impl->reader_loop(); });
+    } catch (const std::system_error&) {
+        shutdown();
+        return false;
+    }
     return true;
 }
 
@@ -1130,19 +1222,7 @@ size_t H2Connection::active_stream_count() const {
 }
 
 void H2Connection::shutdown() {
-    bool do_close = false;
-    {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (!impl_->closed) {
-            do_close = true;
-        }
-    }
-    if (do_close) {
-        impl_->mark_all_closed();
-        if (impl_->transport.close_transport) {
-            impl_->transport.close_transport();
-        }
-    }
+    impl_->mark_all_closed();
 }
 
 std::shared_ptr<H2Stream> H2Connection::accept_stream() {
@@ -1167,7 +1247,7 @@ std::shared_ptr<H2Stream> H2Connection::open_stream(
                    (impl_->streams.size() + impl_->pending_client_opens <
                     impl_->peer_max_concurrent_streams);
         });
-        if (impl_->closed || impl_->is_server) return nullptr;
+        if (impl_->closed || impl_->terminating || impl_->is_server) return nullptr;
         impl_->pending_client_opens += 1;
     }
 
@@ -1178,7 +1258,7 @@ std::shared_ptr<H2Stream> H2Connection::open_stream(
         {
             std::lock_guard<std::mutex> lock(impl_->mutex);
             impl_->pending_client_opens -= 1;
-            if (impl_->closed || impl_->is_server) {
+            if (impl_->closed || impl_->terminating || impl_->is_server) {
                 impl_->conn_cv.notify_all();
                 return nullptr;
             }
@@ -1285,7 +1365,8 @@ bool H2Stream::send_response_headers(int status_code, const HeaderList& extra,
         std::lock_guard<std::mutex> io_lock(conn_->impl_->write_io_mutex);
         {
             std::lock_guard<std::mutex> lock(conn_->impl_->mutex);
-            if (conn_->impl_->closed || state_->reset || state_->sent_headers) {
+            if (conn_->impl_->closed || conn_->impl_->terminating || state_->reset ||
+                state_->sent_headers) {
                 return false;
             }
             state_->sent_headers = true;
@@ -1524,6 +1605,34 @@ std::optional<std::vector<uint8_t>> H2Stream::read_all_body(size_t max_bytes) {
     return out;
 }
 
+bool H2Stream::send_data_batch(const uint8_t* data, size_t length, uint8_t flags) {
+    auto& impl = *conn_->impl_;
+    {
+        std::unique_lock io_lock(impl.write_io_mutex);
+        // Prioritize queued replies even if a bulk sender reacquires the wire
+        // before the control thread. Recheck cancellation after any queued RST.
+        if (impl.flush_controls_io_locked()) {
+            size_t max_frame;
+            {
+                std::unique_lock lock(impl.mutex);
+                if (impl.closed || impl.terminating) return false;
+                if (state_->reset) {
+                    lock.unlock();
+                    io_lock.unlock();
+                    refund_send_window(length);
+                    return false;
+                }
+                max_frame = impl.peer_max_frame_size;
+            }
+            if (impl.send_data_io_locked(stream_id_, flags, data, length, max_frame)) {
+                return true;
+            }
+        }
+    }
+    impl.mark_all_closed();
+    return false;
+}
+
 bool H2Stream::write_body(const uint8_t* data, size_t length, bool end_stream) {
     if (!conn_ || !state_) return false;
     auto& st = state_;
@@ -1539,7 +1648,7 @@ bool H2Stream::write_body(const uint8_t* data, size_t length, bool end_stream) {
             st->sent_eof = true;
             erased = conn_->impl_->maybe_erase_stream_locked(stream_id_, conn_wu);
         }
-        bool ok = conn_->impl_->send_data_batch(stream_id_, kFlagEndStream, nullptr, 0);
+        bool ok = send_data_batch(nullptr, 0, kFlagEndStream);
         if (conn_wu > 0) {
             (void)conn_->impl_->send_window_update_unlocked(0, conn_wu);
         }
@@ -1583,8 +1692,7 @@ bool H2Stream::write_body(const uint8_t* data, size_t length, bool end_stream) {
         }
 
         uint8_t flags = last_chunk ? kFlagEndStream : 0;
-        if (!conn_->impl_->send_data_batch(stream_id_, flags, data + sent, batch)) {
-            conn_->impl_->mark_all_closed();
+        if (!send_data_batch(data + sent, batch, flags)) {
             return false;
         }
         if (conn_wu > 0) {
@@ -1633,7 +1741,7 @@ void H2Stream::cancel() {
     }
     if (send_rst) {
         const uint8_t kCancelCode[4] = {0x00, 0x00, 0x00, 0x08};
-        (void)conn_->impl_->send_frame(kFrameRstStream, 0, stream_id_, kCancelCode, 4);
+        (void)conn_->impl_->queue_control_frame(kFrameRstStream, 0, stream_id_, kCancelCode, 4);
     }
     if (win_cb) win_cb();
     if (close_cb) close_cb();
@@ -1771,8 +1879,7 @@ bool H2Stream::write_reserved_data(const uint8_t* data, size_t length, bool end_
         erased = conn_->impl_->maybe_erase_stream_locked(stream_id_, conn_wu);
     }
     const uint8_t flags = end_stream ? kFlagEndStream : 0;
-    if (!conn_->impl_->send_data_batch(stream_id_, flags, data, length)) {
-        conn_->impl_->mark_all_closed();
+    if (!send_data_batch(data, length, flags)) {
         return false;
     }
     if (conn_wu > 0) {

@@ -27,7 +27,7 @@ if(PROJECT_IS_TOP_LEVEL)
 endif()
 
 if(KERLICO_BUILD_TESTS)
-  foreach(t vless vision reality tls13)
+  foreach(t vless vision reality tls13 xhttp_duplex)
     kerlico_add_test(${t} SOURCES tests/${t}.cpp LIBS kerlico-vless kerlico-crypto)
   endforeach()
   kerlico_add_test(vless_e2e SOURCES tests/e2e.cpp LIBS kerlico-vless kerlico-lshpack kerlico-ssl)

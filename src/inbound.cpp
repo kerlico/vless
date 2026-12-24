@@ -6917,7 +6917,10 @@ struct ClientH2Holder {
     std::shared_ptr<xhttp::H2Connection> h2;
 
     ~ClientH2Holder() {
-        if (h2) h2->shutdown();
+        if (h2) {
+            h2->shutdown();
+            h2.reset();  // Join the H2 threads before the descriptor can be reused.
+        }
         if (fd >= 0) {
             ::shutdown(fd, SHUT_RDWR);
             ::close(fd);

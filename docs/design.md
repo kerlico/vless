@@ -123,6 +123,23 @@ flowchart LR
 
 Details and measured effects: [optimization.md §6](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) (io_uring dual backend §6.4, SOCKHASH §6.6, socket baselines §6.5) and §7.4–§7.5 for the measured baselines.
 
+### XHTTP full-duplex writes
+
+```mermaid
+flowchart LR
+    Reader["H2 reader"] -->|"WINDOW_UPDATE, ACK, RST_STREAM, GOAWAY"| Queue["16 KiB control FIFO"]
+    Queue --> Control["Control worker"]
+    Queue -->|"before each DATA batch"| Data["DATA sender"]
+    Control & Data & Headers["HEADERS sender"] --> Wire["One wire lock"]
+    Wire --> TLS["REALITY transport"]
+```
+
+When both peers fill their send buffers, each reader must keep consuming DATA for the other writer to make progress. The reader copies control replies into the FIFO under the connection state lock. The control worker waits for that queue to become nonempty and takes the wire lock before swapping out a batch. A DATA sender also drains pending replies before each batch so a busy connection cannot starve control output. Neither holds the state lock during transport I/O. Credit counts toward the 1.5 MiB receive window when the wire writer takes the batch. After a reset, a pending sender returns unused credit without sending DATA on the canceled stream.
+
+Each H2 connection adds one control worker to its reader, regardless of stream count. It requests a 256 KiB pthread stack and holds at most 16 KiB of pending control bytes plus 16 KiB in flight. At 1,000 connections this adds 1,000 threads, 250 MiB of requested stack space and at most 31.25 MiB of control payload, excluding allocator and thread overhead. Stack reservations do not measure resident memory.
+
+Queue overflow, failed output, peer EOF and shutdown interrupt the transport and wake waiters. A receive window violation allows up to 100 ms for the terminal `GOAWAY(FLOW_CONTROL_ERROR)` to flush before interrupting a blocked writer. The workers retain the connection state until they exit, including when a close callback releases the last stream.
+
 ## 7. Configuration
 
 Inbound `settings` (`src/module.cpp`):
@@ -164,6 +181,7 @@ Landing `settings`:
 | `vision` | pad/unpad roundtrip, UUID stripping, command semantics, TLS 1.3 detection, defragmentation |
 | `reality` | ClientHello parsing (X25519MLKEM768 0x11ec and X25519 0x001d), key derivation, sealed session_id, shortId, X.509 Ed25519 HMAC cert |
 | `tls13` | RFC 8446 §5.3/§7.1/§7.3 key schedule, Finished, RecordCipher across 0x1301/0x1302/0x1303 |
+| `xhttp_duplex` | In-memory blocked DATA writes, FIFO credit and ACK delivery, peer EOF, queue overflow on reset, write failure, stream cancellation and the receive window limit |
 | `vless_e2e` | inbound ↔ landing over a real TLS 1.3 dest: Vision `kCommandDirect` splice, fallback, UDP/XUDP, custom UUID, IPv6, replay, backpressure (A1c), 4 MiB bulk (A1b) |
 
 ## 10. Performance
