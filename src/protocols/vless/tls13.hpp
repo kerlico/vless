@@ -154,6 +154,44 @@ public:
     bool open_inplace(uint8_t* __restrict record, size_t length,
                       uint8_t& content_type, size_t& out_plain_len) noexcept;
 
+    // Sequence-explicit thread-safe batch AEAD primitives: BoringSSL's
+    // `const EVP_AEAD_CTX` is immutable after `EVP_AEAD_CTX_init`, so claiming
+    // `count` contiguous sequence numbers up front lets multiple cores seal or
+    // open records of one TLS 1.3 direction concurrently without contention.
+    uint64_t claim_write_sequences(size_t count) noexcept {
+        uint64_t base = write_sequence_;
+        write_sequence_ += count;
+        return base;
+    }
+    uint64_t claim_read_sequences(size_t count) noexcept {
+        uint64_t base = read_sequence_;
+        read_sequence_ += count;
+        return base;
+    }
+    void rollback_read_sequences(uint64_t to_seq) noexcept {
+        read_sequence_ = to_seq;
+    }
+
+    size_t seal_inplace_at_seq(uint64_t seq, uint8_t* __restrict rec,
+                               uint8_t content_type, size_t payload_len,
+                               size_t zero_padding = 0) const noexcept;
+
+    size_t seal_into_at_seq(uint64_t seq, uint8_t* __restrict rec,
+                            uint8_t content_type,
+                            const uint8_t* __restrict payload,
+                            size_t payload_len,
+                            size_t zero_padding = 0) const noexcept;
+
+    size_t seal_two_into_at_seq(uint64_t seq, uint8_t* __restrict rec,
+                                uint8_t content_type,
+                                const uint8_t* __restrict p1, size_t n1,
+                                const uint8_t* __restrict p2,
+                                size_t n2) const noexcept;
+
+    bool open_inplace_at_seq(uint64_t seq, uint8_t* __restrict record,
+                             size_t length, uint8_t& content_type,
+                             size_t& out_plain_len) const noexcept;
+
     // Compatibility helpers (used by handshake & unit tests).
     std::optional<std::vector<uint8_t>> seal(uint8_t content_type,
                                              const uint8_t* payload, size_t length);

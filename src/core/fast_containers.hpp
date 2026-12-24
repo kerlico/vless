@@ -491,7 +491,6 @@ public:
             std::memcpy(buf_, src + first, len - first);
         }
         size_ += len;
-        if (size_ > 65536) idle_drains_ = 0;
     }
 
     int readable_iov(struct iovec iov[2]) const noexcept {
@@ -523,7 +522,12 @@ public:
         if (n >= size_) {
             head_ = 0;
             size_ = 0;
-            if (cap_ > 65536 && ++idle_drains_ >= 8) {
+            if (cap_ > 262144) {
+                // Oversized backpressure spike (> 256 KiB): reclaim immediately
+                // on empty drain so transient bursts never pin multi-MB slabs.
+                shrink_to(32768);
+                idle_drains_ = 0;
+            } else if (cap_ > 65536 && ++idle_drains_ >= 8) {
                 shrink_to(16384);
                 idle_drains_ = 0;
             }
@@ -531,6 +535,16 @@ public:
         }
         head_ = (head_ + n) & (cap_ - 1);
         size_ -= n;
+    }
+
+    void trim_if_empty(size_t max_keep_cap = 0) noexcept {
+        if (size_ > 0) return;
+        if (max_keep_cap == 0) {
+            release();
+        } else if (cap_ > max_keep_cap) {
+            shrink_to(max_keep_cap);
+            idle_drains_ = 0;
+        }
     }
 
     void clear() noexcept {
@@ -570,6 +584,7 @@ private:
         buf_ = next;
         cap_ = next_cap;
         head_ = 0;
+        idle_drains_ = 0;
     }
 
     void shrink_to(size_t target_cap) noexcept {
@@ -600,12 +615,17 @@ public:
     CompactWorkerPool(const CompactWorkerPool&) = delete;
     CompactWorkerPool& operator=(const CompactWorkerPool&) = delete;
 
+    size_t inflight_tasks() const noexcept {
+        return inflight_.load(std::memory_order_relaxed);
+    }
+
     void submit(std::function<void()> task) {
         if (!task) return;
         bool spawn = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (stopping_) return;
+            inflight_.fetch_add(1, std::memory_order_relaxed);
             queue_.push_back(std::move(task));
             if (queue_.size() > idle_workers_ && total_workers_ < max_workers_) {
                 ++total_workers_;
@@ -617,7 +637,10 @@ public:
             std::lock_guard<std::mutex> lock(mu_);
             threads_.push_back(std::move(t));
         } else {
-            cv_.notify_one();
+            // Use notify_all() (`pthread_cond_broadcast`) to avoid glibc 2.25..2.35
+            // (RHEL 8/9, Ubuntu 20.04/22.04) `pthread_cond_signal` G1/G2 lost wakeup
+            // (glibc BZ #25847) under rapid LIFO worker reuse.
+            cv_.notify_all();
         }
     }
 
@@ -627,6 +650,7 @@ public:
             std::lock_guard<std::mutex> lock(mu_);
             if (stopping_) return;
             stopping_ = true;
+            inflight_.fetch_sub(queue_.size(), std::memory_order_relaxed);
             queue_.clear();
             to_join.swap(threads_);
         }
@@ -651,10 +675,12 @@ private:
                 queue_.pop_back();
             }
             if (task) task();
+            inflight_.fetch_sub(1, std::memory_order_relaxed);
         }
     }
 
     size_t max_workers_;
+    std::atomic<size_t> inflight_{0};
     std::mutex mu_;
     std::condition_variable cv_;
     bool stopping_{false};

@@ -33,7 +33,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.0.0";
+constexpr const char* kVersion = "1.1.0";
 std::atomic<bool> g_stop_requested{false};
 
 void on_signal(int) {
@@ -304,9 +304,9 @@ int main(int argc, char** argv) {
     (void)::prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
 #endif
 #if defined(__linux__) && defined(__GLIBC__)
-    ::mallopt(M_ARENA_MAX, 2);
-    ::mallopt(M_TRIM_THRESHOLD, 64 * 1024);
-    ::mallopt(M_MMAP_THRESHOLD, 64 * 1024);
+    ::mallopt(M_ARENA_MAX, 4);
+    ::mallopt(M_TRIM_THRESHOLD, 256 * 1024);
+    ::mallopt(M_MMAP_THRESHOLD, 512 * 1024);
 #endif
 #ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);

@@ -65,9 +65,9 @@ int random_below(int max) {
                             32);
 }
 
-void pad_append(std::vector<uint8_t>& out, uint8_t command, const uint8_t* content,
-                size_t length, bool include_uuid,
-                const std::array<uint8_t, 16>& uuid, bool long_padding) {
+size_t pad_write_to(uint8_t* dst, uint8_t command, const uint8_t* content,
+                    size_t length, bool include_uuid,
+                    const std::array<uint8_t, 16>& uuid, bool long_padding) {
     int padding_len = 0;
     if (long_padding && length < 900) {
         padding_len = random_below(kSeedLongMax) + kSeedLongBase - static_cast<int>(length);
@@ -78,28 +78,38 @@ void pad_append(std::vector<uint8_t>& out, uint8_t command, const uint8_t* conte
     if (padding_len > cap) padding_len = cap;
     if (padding_len < 0) padding_len = 0;
 
-    const size_t uuid_len = include_uuid ? 16 : 0;
     const size_t pad_bytes = static_cast<size_t>(padding_len);
-    const size_t base = out.size();
-    out.resize(base + uuid_len + 5 + length + pad_bytes);
-    uint8_t* dst = out.data() + base;
+    uint8_t* p = dst;
     if (include_uuid) {
-        std::memcpy(dst, uuid.data(), 16);
-        dst += 16;
+        std::memcpy(p, uuid.data(), 16);
+        p += 16;
     }
-    dst[0] = command;
-    dst[1] = static_cast<uint8_t>(length >> 8);
-    dst[2] = static_cast<uint8_t>(length);
-    dst[3] = static_cast<uint8_t>(padding_len >> 8);
-    dst[4] = static_cast<uint8_t>(padding_len);
-    dst += 5;
+    p[0] = command;
+    p[1] = static_cast<uint8_t>(length >> 8);
+    p[2] = static_cast<uint8_t>(length);
+    p[3] = static_cast<uint8_t>(padding_len >> 8);
+    p[4] = static_cast<uint8_t>(padding_len);
+    p += 5;
     if (content != nullptr && length > 0) {
-        std::memcpy(dst, content, length);
-        dst += length;
+        std::memcpy(p, content, length);
+        p += length;
     }
     if (pad_bytes > 0) {
-        std::memset(dst, 0, pad_bytes);
+        std::memset(p, 0, pad_bytes);
+        p += pad_bytes;
     }
+    return static_cast<size_t>(p - dst);
+}
+
+void pad_append(std::vector<uint8_t>& out, uint8_t command, const uint8_t* content,
+                size_t length, bool include_uuid,
+                const std::array<uint8_t, 16>& uuid, bool long_padding) {
+    const size_t max_pad = (long_padding && length < 900) ? 1400 : 256;
+    const size_t base = out.size();
+    out.resize(base + (include_uuid ? 16 : 0) + 5 + length + max_pad);
+    const size_t written = pad_write_to(out.data() + base, command, content,
+                                        length, include_uuid, uuid, long_padding);
+    out.resize(base + written);
 }
 
 }  // namespace
@@ -294,6 +304,9 @@ size_t VisionCodec::pop_plain(uint8_t* buffer, size_t capacity) {
     if (plain_cursor_ == plain_.size()) {
         plain_.clear();
         plain_cursor_ = 0;
+        if (unpad_done_.load(std::memory_order_relaxed)) {
+            plain_.shrink_to_fit();
+        }
     } else if (plain_cursor_ >= 16384) {
         plain_.erase(plain_.begin(), plain_.begin() + static_cast<ptrdiff_t>(plain_cursor_));
         plain_cursor_ = 0;
@@ -301,11 +314,27 @@ size_t VisionCodec::pop_plain(uint8_t* buffer, size_t capacity) {
     return n;
 }
 
+void VisionCodec::release_buffers() noexcept {
+    inbox_.clear();
+    inbox_.shrink_to_fit();
+    inbox_cursor_ = 0;
+    if (plain_cursor_ >= plain_.size()) {
+        plain_.clear();
+        plain_.shrink_to_fit();
+        plain_cursor_ = 0;
+    }
+    std::lock_guard<std::mutex> lock(filter_mutex_);
+    state_.server_hello_buf.clear();
+    state_.server_hello_buf.shrink_to_fit();
+    state_.header_peek_buf.clear();
+    state_.header_peek_buf.shrink_to_fit();
+}
+
 void VisionCodec::push_wire(const uint8_t* data, size_t length,
                             bool& switch_outer_read_direct) {
     switch_outer_read_direct = false;
     if (length == 0 || data == nullptr) return;
-    if (unpad_done_) {
+    if (unpad_done_.load(std::memory_order_relaxed)) {
         plain_.insert(plain_.end(), data, data + length);
         return;
     }
@@ -329,7 +358,7 @@ void VisionCodec::pump(bool& switch_outer_read_direct) {
     };
 
     for (;;) {
-        if (unpad_done_) {
+        if (unpad_done_.load(std::memory_order_relaxed)) {
             if (avail() > 0) {
                 plain_.insert(plain_.end(), ptr(), ptr() + avail());
                 advance(avail());
@@ -344,9 +373,11 @@ void VisionCodec::pump(bool& switch_outer_read_direct) {
                 rem_cmd_ = 5;
             } else {
                 // Unpadded stream fallback (matches Xray XtlsUnpadding).
-                unpad_done_ = true;
+                unpad_done_.store(true, std::memory_order_release);
                 plain_.insert(plain_.end(), ptr(), ptr() + avail());
-                advance(avail());
+                inbox_.clear();
+                inbox_.shrink_to_fit();
+                inbox_cursor_ = 0;
                 return;
             }
         }
@@ -394,25 +425,42 @@ void VisionCodec::pump(bool& switch_outer_read_direct) {
         rem_cmd_ = -1;
         rem_content_ = -1;
         rem_pad_ = -1;
-        unpad_done_ = true;
+        unpad_done_.store(true, std::memory_order_release);
         if (cur_cmd_ == kCommandDirect) {
             switch_outer_read_direct = true;
         }
         if (avail() > 0) {
             plain_.insert(plain_.end(), ptr(), ptr() + avail());
-            advance(avail());
         }
+        inbox_.clear();
+        inbox_.shrink_to_fit();
+        inbox_cursor_ = 0;
         return;
     }
 }
 
-std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length,
-                                             bool& switch_outer_write_direct,
-                                             std::vector<uint8_t>* direct_tail) {
+void VisionCodec::seal_write_into(const uint8_t* plain, size_t length,
+                                  AlignedRawBuf& out_framed, size_t& out_len,
+                                  const uint8_t*& out_direct_tail,
+                                  size_t& out_direct_tail_len,
+                                  bool& switch_outer_write_direct,
+                                  const uint8_t* prefix,
+                                  size_t prefix_len) {
     switch_outer_write_direct = false;
-    if (direct_tail != nullptr) direct_tail->clear();
-    if (!writer_padding_) {
-        return std::vector<uint8_t>(plain, plain + length);
+    out_direct_tail = nullptr;
+    out_direct_tail_len = 0;
+    out_len = 0;
+
+    if (!writer_padding_.load(std::memory_order_relaxed)) {
+        out_framed.ensure_capacity(prefix_len + length);
+        if (prefix_len > 0 && prefix != nullptr) {
+            std::memcpy(out_framed.data(), prefix, prefix_len);
+        }
+        if (length > 0 && plain != nullptr) {
+            std::memcpy(out_framed.data() + prefix_len, plain, length);
+        }
+        out_len = prefix_len + length;
+        return;
     }
 
     if (length == 0) {
@@ -423,19 +471,49 @@ std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length
         }
         bool include_uuid = !uuid_written_;
         uuid_written_ = true;
-        return pad(kCommandContinue, nullptr, 0, include_uuid, state_.user_uuid, is_tls);
+        out_framed.ensure_capacity(prefix_len + 16 + 5 + 1400);
+        uint8_t* dst = out_framed.data();
+        if (prefix_len > 0 && prefix != nullptr) {
+            std::memcpy(dst, prefix, prefix_len);
+        }
+        out_len = prefix_len + pad_write_to(dst + prefix_len, kCommandContinue,
+                                            nullptr, 0, include_uuid,
+                                            state_.user_uuid, is_tls);
+        return;
     }
 
     const size_t num_chunks = (length + kMaxChunkContent - 1) / kMaxChunkContent;
+    const size_t max_framed =
+        prefix_len + length + num_chunks * 1410 + 32;
+    out_framed.ensure_capacity(max_framed);
+    uint8_t* dst = out_framed.data();
+    if (prefix_len > 0 && prefix != nullptr) {
+        std::memcpy(dst, prefix, prefix_len);
+        out_len = prefix_len;
+    }
 
     bool is_tls = false;
     bool is_tls12 = false;
     bool enable_xtls = false;
     int packets_left = 0;
     {
+        // Filter chunk 0 first (matching Xray ReshapeMultiBuffer(8171) +
+        // XtlsFilterTls). If chunk 0 indicates inner TLS (or inner TLS was
+        // already detected) and a large fragmented ServerHello spans >8171B,
+        // filter remaining chunks immediately; otherwise for plain non-TLS
+        // streams, filter per chunk in the chunk loop below so bulk >64 KiB
+        // plain writes emit kCommandEnd on chunk 8 instead of padding 8 full writes!
         std::lock_guard<std::mutex> lock(filter_mutex_);
         if (state_.packets_to_filter > 0) {
-            filter_tls(plain, length, state_);
+            const size_t take0 = std::min(kMaxChunkContent, length);
+            filter_tls(plain, take0, state_);
+            if (state_.is_tls) {
+                for (size_t idx = 1; idx < num_chunks && state_.packets_to_filter > 0; ++idx) {
+                    const size_t off = idx * kMaxChunkContent;
+                    const size_t take = std::min(kMaxChunkContent, length - off);
+                    filter_tls(plain + off, take, state_);
+                }
+            }
         }
         is_tls = state_.is_tls;
         is_tls12 = state_.is_tls12_or_above;
@@ -443,33 +521,31 @@ std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length
         packets_left = state_.packets_to_filter;
     }
 
-    // Helper to seal `plain[0..seal_len]` into <= kMaxChunkContent blocks with
-    // `final_cmd` on the last chunk (`kCommandContinue` on all preceding chunks).
-    auto emit_range = [&](size_t seal_len, uint8_t final_cmd) -> std::vector<uint8_t> {
+    auto emit_range = [&](size_t seal_len, uint8_t final_cmd) {
         const size_t chunks = (seal_len + kMaxChunkContent - 1) / kMaxChunkContent;
-        std::vector<uint8_t> out;
-        out.reserve(seal_len + chunks * 280 + 16);
         for (size_t idx = 0; idx < chunks; ++idx) {
-            size_t off = idx * kMaxChunkContent;
-            size_t take = std::min(kMaxChunkContent, seal_len - off);
-            uint8_t cmd = (idx + 1 == chunks) ? final_cmd : kCommandContinue;
-            bool include_uuid = !uuid_written_;
+            const size_t off = idx * kMaxChunkContent;
+            const size_t take = std::min(kMaxChunkContent, seal_len - off);
+            const uint8_t cmd = (idx + 1 == chunks) ? final_cmd : kCommandContinue;
+            const bool include_uuid = !uuid_written_;
             uuid_written_ = true;
-            bool long_pad = is_tls && (cmd == kCommandContinue);
-            pad_append(out, cmd, plain + off, take, include_uuid, state_.user_uuid, long_pad);
+            const bool long_pad = is_tls && (cmd == kCommandContinue);
+            out_len += pad_write_to(dst + out_len, cmd, plain + off, take,
+                                    include_uuid, state_.user_uuid, long_pad);
         }
         if (final_cmd != kCommandContinue) {
-            writer_padding_ = false;
+            writer_padding_.store(false, std::memory_order_release);
             switch_outer_write_direct = (final_cmd == kCommandDirect);
             if (seal_len < length) {
-                if (final_cmd == kCommandDirect && direct_tail != nullptr) {
-                    direct_tail->assign(plain + seal_len, plain + length);
+                if (final_cmd == kCommandDirect) {
+                    out_direct_tail = plain + seal_len;
+                    out_direct_tail_len = length - seal_len;
                 } else {
-                    out.insert(out.end(), plain + seal_len, plain + length);
+                    std::memcpy(dst + out_len, plain + seal_len, length - seal_len);
+                    out_len += (length - seal_len);
                 }
             }
         }
-        return out;
     };
 
     // Stateful inner TLS record boundary tracking across chunks (fixes back-to-back
@@ -530,17 +606,22 @@ std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length
 
         if (last_app_boundary > 0) {
             uint8_t term_cmd = enable_xtls ? kCommandDirect : kCommandEnd;
-            return emit_range(last_app_boundary, term_cmd);
+            emit_range(last_app_boundary, term_cmd);
+            return;
         }
         if (!writer_tls_desynced_) {
             if (!is_tls12 && packets_left <= 0) {
-                return emit_range(length, kCommandEnd);
+                emit_range(length, kCommandEnd);
+                return;
             }
-            return emit_range(length, kCommandContinue);
+            emit_range(length, kCommandContinue);
+            return;
         }
     }
 
-    // Fallback stateless check (non-TLS or desynced inner stream).
+    // Non-TLS or desynced inner stream: filter per <= 8171B chunk (chunk 0 was
+    // already filtered above) so bulk plain writes switch to kCommandEnd after
+    // 8 chunks (~64 KiB) exactly like Xray-core.
     auto command_for = [&](const uint8_t* buf, size_t len) -> uint8_t {
         bool app = len >= 6 && buf[0] == 0x17 && buf[1] == 0x03 && buf[2] == 0x03 &&
                    is_complete_record(buf, len);
@@ -553,39 +634,73 @@ std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length
         return kCommandContinue;
     };
 
-    uint8_t whole_cmd = command_for(plain, length);
-    if (whole_cmd == kCommandDirect || whole_cmd == kCommandEnd) {
-        return emit_range(length, whole_cmd);
+    if (num_chunks == 1) {
+        uint8_t whole_cmd = command_for(plain, length);
+        emit_range(length, whole_cmd);
+        return;
     }
 
-    std::vector<uint8_t> out;
-    out.reserve(length + num_chunks * 280 + 16);
     for (size_t idx = 0; idx < num_chunks; ++idx) {
-        size_t off = idx * kMaxChunkContent;
-        size_t take = std::min(kMaxChunkContent, length - off);
+        const size_t off = idx * kMaxChunkContent;
+        const size_t take = std::min(kMaxChunkContent, length - off);
         const uint8_t* cdata = plain + off;
-        uint8_t cmd = command_for(cdata, take);
-
-        bool include_uuid = !uuid_written_;
+        if (idx > 0 && packets_left > 0) {
+            std::lock_guard<std::mutex> lock(filter_mutex_);
+            if (state_.packets_to_filter > 0) {
+                filter_tls(cdata, take, state_);
+            }
+            is_tls = state_.is_tls;
+            is_tls12 = state_.is_tls12_or_above;
+            enable_xtls = state_.enable_xtls;
+            packets_left = state_.packets_to_filter;
+        }
+        const uint8_t cmd = command_for(cdata, take);
+        const bool include_uuid = !uuid_written_;
         uuid_written_ = true;
-        bool long_pad = is_tls && (cmd == kCommandContinue);
-        pad_append(out, cmd, cdata, take, include_uuid, state_.user_uuid, long_pad);
+        const bool long_pad = is_tls && (cmd == kCommandContinue);
+        out_len += pad_write_to(dst + out_len, cmd, cdata, take,
+                                include_uuid, state_.user_uuid, long_pad);
 
         if (cmd != kCommandContinue) {
-            writer_padding_ = false;
+            writer_padding_.store(false, std::memory_order_release);
             switch_outer_write_direct = (cmd == kCommandDirect);
-            size_t rest_off = off + take;
+            const size_t rest_off = off + take;
             if (rest_off < length) {
-                if (cmd == kCommandDirect && direct_tail != nullptr) {
-                    direct_tail->assign(plain + rest_off, plain + length);
+                if (cmd == kCommandDirect) {
+                    out_direct_tail = plain + rest_off;
+                    out_direct_tail_len = length - rest_off;
                 } else {
-                    out.insert(out.end(), plain + rest_off, plain + length);
+                    std::memcpy(dst + out_len, plain + rest_off, length - rest_off);
+                    out_len += (length - rest_off);
                 }
             }
             break;
         }
     }
-    return out;
+}
+
+std::vector<uint8_t> VisionCodec::seal_write(const uint8_t* plain, size_t length,
+                                             bool& switch_outer_write_direct,
+                                             std::vector<uint8_t>* direct_tail) {
+    if (direct_tail != nullptr) direct_tail->clear();
+    AlignedRawBuf scratch;
+    size_t out_len = 0;
+    const uint8_t* tail_ptr = nullptr;
+    size_t tail_len = 0;
+    seal_write_into(plain, length, scratch, out_len, tail_ptr, tail_len,
+                    switch_outer_write_direct);
+    if (tail_len > 0) {
+        if (direct_tail != nullptr) {
+            direct_tail->assign(tail_ptr, tail_ptr + tail_len);
+        } else {
+            // Backward-compatible fallback if caller omitted direct_tail.
+            std::vector<uint8_t> out(out_len + tail_len);
+            std::memcpy(out.data(), scratch.data(), out_len);
+            std::memcpy(out.data() + out_len, tail_ptr, tail_len);
+            return out;
+        }
+    }
+    return std::vector<uint8_t>(scratch.data(), scratch.data() + out_len);
 }
 
 }  // namespace kerlico::vless::vision

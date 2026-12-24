@@ -6,12 +6,12 @@
 
 - **完整 REALITY / XTLS-Vision / XHTTP / XUDP 支持**：
   - **REALITY TLS 1.3**：支持 `X25519MLKEM768` 抗量子混合密钥交换与 `X25519`、HMAC-SHA512 Ed25519 证书鉴权、鉴权失败透明回落真实 `dest`。
-  - **XTLS-Vision**：外层 TLS 1.3 内联零拷贝 AEAD（`seal_inplace` / `seal_two_into` / `open_inplace`）+ 识别内层 TLS 1.3 后切换 `kCommandDirect` 零拷贝直通。
-  - **XHTTP（HTTP/2 + HPACK）**：完整支持 `stream-one` / `stream-up` / `packet-up` / `auto`，`16375B` 对齐分片彻底消灭 9 字节碎 TLS 记录倍增，4 帧合包单次 `::send` 与 `DirectDataSink` 无线程直写。
+  - **XTLS-Vision**：外层 TLS 1.3 内联零拷贝 AEAD + 序号批申领无锁多核并行 `ParallelCryptoPool`（`seal_inplace_at_seq` / `seal_two_into_at_seq` / `open_inplace_at_seq`），零分配 `VisionCodec::seal_write_into` + 按 `<= 8171B` 分块 `filter_tls`（大块普通明文首次写入即速切 `kCommandEnd` 并当场释放 `VisionCodec` 缓冲），识别内层 TLS 1.3 后切换 `kCommandDirect` 零拷贝直通；支持节点/用户级显式 `"flow": ""` 覆盖。
+  - **XHTTP（HTTP/2 + HPACK）**：完整支持 `stream-one` / `stream-up` / `packet-up` / `auto`，`16375B` 对齐分片彻底消灭 9 字节碎 TLS 记录倍增，多核并行合包单次 `::send`、`DirectDataSink` 原子按序直写、严格强校验 `1.5 MiB` H2 接收流控窗口（超窗即回 `GOAWAY(FLOW_CONTROL_ERROR)` 断连）与 `PacketUp` `2 MiB / 8 MiB` 背压上限。
   - **CommandMux / XUDP**：零拷贝 `MuxFrameView` + 预编码二进制头 + 原生 UDP fd 零线程接管。
 - **Linux 内核级数据面加速**：
   - **零依赖原生 eBPF `SOCKHASH`**（`src/protocols/vless/sockmap.hpp`）：内嵌 20 条原生 `struct bpf_insn` 字节码，经 `syscall(__NR_bpf)` 直接加载 `BPF_MAP_TYPE_SOCKHASH` + `BPF_SK_SKB_STREAM_VERDICT`（零 `libbpf` / 编译依赖），在 Vision `kCommandDirect` 态将 TCP 字节流留在内核直导，用户态 **0 唤醒、0 系统调用**；无权限或设 `KERLICO_NO_SOCKMAP=1` 自动无感回落 256 KiB `::splice()`。
-  - **Linux 6.x Proactor `io_uring`**：4 分片无线程 `VlessRelayReactor`、`SINGLE_ISSUER | DEFER_TASKRUN`、`IORING_REGISTER_FILES`、512 KiB L2 驻留 `PBUF_RING` + 多发 `IORING_OP_RECV` + 原地 TLS 1.3 封包直发，老内核或设 `KERLICO_NO_URING=1` 自动回落 `epoll`（macOS / BSD 原生 `kqueue`）。
+  - **Linux 6.x Proactor `io_uring`**：`4..16` 自适应分片无线程 `VlessRelayReactor`、`SINGLE_ISSUER | DEFER_TASKRUN`、`IORING_REGISTER_FILES`、L2 驻留 `PBUF_RING` + 多发 `IORING_OP_RECV` + 取消优先刷出与 `256 KiB / 64 KiB` 高低水位背压滞回 + 原地多核并行 TLS 1.3 封包直发，老内核或设 `KERLICO_NO_URING=1` 自动回落 `epoll`（macOS / BSD 原生 `kqueue`）。
 
 ## 实测性能（东京三机真实公网 1 Gbps，MTU 1500，零回环）
 

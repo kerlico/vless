@@ -5,6 +5,7 @@
 // (ChaCha20-Poly1305) including inner record zero-padding stripping.
 
 #include "../tls13.hpp"
+#include "../../../core/parallel_crypto.hpp"
 
 #include <openssl/digest.h>
 #include <openssl/hkdf.h>
@@ -139,6 +140,63 @@ int main() {
         auto kr = sr.export_read_material();
         assert(kw.key_len > 0 && kw.suite == suite && kw.seq == 4);
         assert(kr.key_len > 0 && kr.suite == suite && kr.seq == 4);
+
+        // Multi-core parallel batch seal_inplace_at_seq + open_inplace_at_seq +
+        // rollback_read_sequences verification across 16 consecutive TLS 1.3 records!
+        static constexpr size_t kBatchRecs = 16;
+        static constexpr size_t kSlotStride = 5 + 16384 + 1 + 16;
+        std::vector<uint8_t> batch_wire(kBatchRecs * kSlotStride);
+        std::vector<std::vector<uint8_t>> batch_orig(kBatchRecs);
+        for (size_t k = 0; k < kBatchRecs; ++k) {
+            const size_t plen = (k + 1 == kBatchRecs) ? 7777 : 16384;
+            batch_orig[k].resize(plen);
+            for (size_t i = 0; i < plen; ++i) {
+                uint8_t b = static_cast<uint8_t>((i * 47 + k * 13 + 5) & 0xFF);
+                batch_orig[k][i] = b;
+                batch_wire[k * kSlotStride + 5 + i] = b;
+            }
+        }
+        const uint64_t w_base = sw.claim_write_sequences(kBatchRecs);
+        assert(w_base == 4);
+        size_t wire_lens[kBatchRecs]{};
+        kerlico::ParallelCryptoPool::instance().try_parallel_for(
+            kBatchRecs, 4, [&](size_t b, size_t e) noexcept {
+                for (size_t k = b; k < e; ++k) {
+                    wire_lens[k] = sw.seal_inplace_at_seq(
+                        w_base + k, batch_wire.data() + k * kSlotStride,
+                        23, batch_orig[k].size(), 0);
+                }
+            });
+        for (size_t k = 0; k < kBatchRecs; ++k) {
+            assert(wire_lens[k] == 5 + batch_orig[k].size() + 1 + 16);
+        }
+
+        // Verify rollback_read_sequences restores exact sequence state.
+        const uint64_t r_probe = sr.claim_read_sequences(5);
+        assert(r_probe == 4);
+        sr.rollback_read_sequences(r_probe);
+
+        const uint64_t r_base = sr.claim_read_sequences(kBatchRecs);
+        assert(r_base == 4);
+        bool open_ok[kBatchRecs]{};
+        uint8_t open_ct[kBatchRecs]{};
+        size_t open_plen[kBatchRecs]{};
+        kerlico::ParallelCryptoPool::instance().try_parallel_for(
+            kBatchRecs, 4, [&](size_t b, size_t e) noexcept {
+                for (size_t k = b; k < e; ++k) {
+                    open_ok[k] = sr.open_inplace_at_seq(
+                        r_base + k, batch_wire.data() + k * kSlotStride,
+                        wire_lens[k], open_ct[k], open_plen[k]);
+                }
+            });
+        for (size_t k = 0; k < kBatchRecs; ++k) {
+            assert(open_ok[k] && open_ct[k] == 23 &&
+                   open_plen[k] == batch_orig[k].size());
+            assert(std::memcmp(batch_wire.data() + k * kSlotStride + 5,
+                               batch_orig[k].data(), batch_orig[k].size()) == 0);
+        }
+        assert(sw.export_write_material().seq == 4 + kBatchRecs);
+        assert(sr.export_read_material().seq == 4 + kBatchRecs);
     }
 
     std::printf("tls13 key schedule tests ok\n");

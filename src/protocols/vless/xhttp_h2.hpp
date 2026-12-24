@@ -124,9 +124,11 @@ public:
     void refund_recv_window(uint32_t bytes);
 
     // Non-blocking send flow-control reservation: reserves up to `want` bytes
-    // from `min(conn_send_window, stream_send_window)`. Returns 0 if blocked
-    // (registering one-shot `on_window_avail`), or `SIZE_MAX` if closed/reset.
-    size_t try_reserve_send_window(size_t want, std::function<void()> on_window_avail);
+    // (at least `min_want`) from `min(conn_send_window, stream_send_window)`.
+    // Returns 0 if blocked (registering one-shot `on_window_avail`), or
+    // `SIZE_MAX` if closed/reset.
+    size_t try_reserve_send_window(size_t want, std::function<void()> on_window_avail,
+                                   size_t min_want = 1);
     void refund_send_window(size_t unused);
     bool write_reserved_data(const uint8_t* data, size_t length, bool end_stream);
     bool is_recv_eof() const;

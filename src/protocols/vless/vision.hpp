@@ -12,7 +12,10 @@
 ///                 outer TLS 1.3 record drains, bypass outer TLS 1.3 framing
 ///                 and splice raw TCP records directly!)
 
+#include "../../core/fast_containers.hpp"
+
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -96,11 +99,14 @@ public:
     bool has_plain() const;
 
     // True once the peer has ended Vision padding (`kCommandEnd` or `kCommandDirect`).
-    bool unpad_finished() const { return unpad_done_; }
+    bool unpad_finished() const noexcept {
+        return unpad_done_.load(std::memory_order_acquire);
+    }
 
-    // True while the write direction is still emitting Vision padding blocks
-    // (only accessed by the writer thread).
-    bool writer_is_padding() const { return writer_padding_; }
+    // True while the write direction is still emitting Vision padding blocks.
+    bool writer_is_padding() const noexcept {
+        return writer_padding_.load(std::memory_order_acquire);
+    }
 
     // Seals an outbound payload buffer into one or more Vision blocks (or raw
     // bytes once Vision padding has ended in the write direction).
@@ -115,6 +121,23 @@ public:
                                     bool& switch_outer_write_direct,
                                     std::vector<uint8_t>* direct_tail = nullptr);
 
+    // Zero-allocation hot-path Vision writer: writes optional `prefix` followed
+    // by Vision-framed `plain[0..length)` directly into reusable `out_framed`
+    // (`[0..out_len)`), and sets `(out_direct_tail, out_direct_tail_len)` as a
+    // zero-copy slice into `plain` if `kCommandDirect` splits at an interior
+    // inner-TLS-record boundary.
+    void seal_write_into(const uint8_t* plain, size_t length,
+                         AlignedRawBuf& out_framed, size_t& out_len,
+                         const uint8_t*& out_direct_tail,
+                         size_t& out_direct_tail_len,
+                         bool& switch_outer_write_direct,
+                         const uint8_t* prefix = nullptr,
+                         size_t prefix_len = 0);
+
+    // Releases all internal reassembly/unpad heap vectors once Vision framing
+    // has finished in both directions.
+    void release_buffers() noexcept;
+
 private:
     void pump(bool& switch_outer_read_direct);
 
@@ -126,14 +149,15 @@ private:
     size_t inbox_cursor_{0};
     std::vector<uint8_t> plain_;
     size_t plain_cursor_{0};
-    bool unpad_done_{false};
+    std::atomic<bool> unpad_done_{false};
     int rem_cmd_{-1};
     int rem_content_{-1};
     int rem_pad_{-1};
     int cur_cmd_{0};
 
-    // Writer state (accessed only by the downlink/write thread).
-    bool writer_padding_{true};
+    // Writer state (accessed only by the downlink/write thread; `writer_padding_`
+    // is atomic so the reader thread can safely query `writer_is_padding()`).
+    std::atomic<bool> writer_padding_{true};
     bool uuid_written_{false};
     bool writer_tls_desynced_{false};
     bool writer_in_app_data_{false};

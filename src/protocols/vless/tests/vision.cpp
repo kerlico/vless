@@ -278,6 +278,57 @@ int main() {
                st12_split.packets_to_filter == 0);
     }
 
+    // Single-call 128 KiB plain non-TLS bulk write (`普通明文`) via zero-alloc
+    // `seal_write_into` with 2-byte VLESS response prefix:
+    // MUST filter per 8171B chunk (matching Xray ReshapeMultiBuffer + XtlsFilterTls)
+    // and emit `kCommandEnd` on chunk 8 within that single call instead of staying
+    // stuck in Vision padding across 8 full 128 KiB writes!
+    {
+        VisionCodec writer(uuid);
+        VisionCodec reader(uuid);
+
+        std::vector<uint8_t> plain_bulk(128 * 1024);
+        for (size_t i = 0; i < plain_bulk.size(); ++i) {
+            plain_bulk[i] = static_cast<uint8_t>((i * 59 + 23) & 0xFF);
+        }
+        const uint8_t vless_resp[2] = {0x00, 0x00};
+        kerlico::AlignedRawBuf scratch;
+        size_t framed_len = 0;
+        const uint8_t* tail_ptr = nullptr;
+        size_t tail_len = 0;
+        bool sw_write = false;
+        writer.seal_write_into(plain_bulk.data(), plain_bulk.size(), scratch,
+                               framed_len, tail_ptr, tail_len, sw_write,
+                               vless_resp, 2);
+        assert(!sw_write);
+        assert(!writer.writer_is_padding());  // transitioned to kCommandEnd on chunk 8!
+        assert(tail_ptr == nullptr && tail_len == 0);
+        assert(framed_len > 2 + plain_bulk.size());
+        assert(scratch.data()[0] == 0x00 && scratch.data()[1] == 0x00);
+
+        // Feed past the 2B VLESS response prefix in fragmented TLS-record slices.
+        bool sw_read = false;
+        size_t pos = 2;
+        while (pos < framed_len) {
+            size_t step = std::min<size_t>(4099, framed_len - pos);
+            reader.push_wire(scratch.data() + pos, step, sw_read);
+            assert(!sw_read);
+            pos += step;
+        }
+        assert(reader.unpad_finished());
+
+        std::vector<uint8_t> recovered;
+        recovered.reserve(plain_bulk.size());
+        uint8_t out_buf[8192];
+        while (reader.has_plain()) {
+            size_t n = reader.pop_plain(out_buf, sizeof(out_buf));
+            recovered.insert(recovered.end(), out_buf, out_buf + n);
+        }
+        assert(recovered == plain_bulk);
+        writer.release_buffers();
+        reader.release_buffers();
+    }
+
     std::printf("vision protocol tests ok\n");
     return 0;
 }
