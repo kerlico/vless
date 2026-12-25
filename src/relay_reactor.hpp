@@ -116,6 +116,21 @@ struct ReactorSession : public std::enable_shared_from_this<ReactorSession> {
     bool closing_owner{false};
 };
 
+template <typename Session, typename Shard>
+inline void flush_tcp_tick(Session& session, Shard& shard) noexcept {
+    if (session.closed) return;
+    session.kick_client_tx(shard);
+    const bool had_target_work = !session.target_tx_idle();
+    session.kick_target_tx(shard);
+    session.maybe_finish_or_update(shard);
+    // Draining here removes the target POLLOUT that would resume the uplink.
+    // A multishot POLLIN need not fire again for bytes already in the socket.
+    if (had_target_work && !session.closed && session.target_tx_idle() &&
+        !session.client_eof_ && !shard.is_proactor_recv_fd(session.client_fd_)) {
+        shard.requeue_read(session.client_fd_);
+    }
+}
+
 using FdEventFn = void (*)(void* ctx, int fd, uint32_t events, int64_t now_ms,
                            VlessRelayShard& shard) noexcept;
 
