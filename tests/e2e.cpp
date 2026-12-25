@@ -445,6 +445,7 @@ int main() {
         lcfg.dns = resolver;
         auto land = make_vless_landing(lcfg);
 
+        std::fprintf(stderr, "vless_e2e A1 plain TCP\n");
         // A1. Plain HTTP inner payload across 12 rounds + 96 KiB bulk transfer
         //     (Vision transitions to kCommandEnd while staying inside outer TLS 1.3!).
         {
@@ -474,6 +475,7 @@ int main() {
             assert(stream->splice_write_fd() == -1);
         }
 
+        std::fprintf(stderr, "vless_e2e A1b bulk TCP\n");
         // A1b. 4 MiB high-throughput bulk transfer over BOTH `REALITY + VLESS Vision, 普通明文`
         //      and `REALITY + VLESS 空 flow` (`flow == ""`), exercising ParallelCryptoPool
         //      multi-record batch AEAD, reactor Path C -> Path B transition, VisionCodec
@@ -546,6 +548,7 @@ int main() {
                                kBackpressureBytes) == 0);
         }
 
+        std::fprintf(stderr, "vless_e2e A1c backpressure\n");
         // A1c. Force downlink backpressure across multiple provided-buffer
         // waves. A writable event must not overtake queued TLS records or FIN.
         {
@@ -584,6 +587,7 @@ int main() {
             stream->close_write();
         }
 
+        std::fprintf(stderr, "vless_e2e A2 inner TLS\n");
         // A2. Real inner TLS 1.3 handshake + 128 KiB payload over Vision + REALITY!
         //     Exercise the direct transition and short splice drain on each shard.
         for (int round = 0; round < 4; ++round) {
@@ -629,6 +633,7 @@ int main() {
             SSL_free(inner_ssl);
         }
 
+        std::fprintf(stderr, "vless_e2e A2b outbound dispatch\n");
         // A2b. Full Outbound::dispatch <-> make_vless_landing <-> VlessInbound <-> TLS 1.3 origin
         //      (exercises splice_read_fd()/splice_write_fd() + coalesced drain_unread_wire()
         //      inside Outbound's copy loop on BOTH client and server Vision TCP streams!).
@@ -721,6 +726,7 @@ int main() {
             relay_thr.join();
         }
 
+        std::fprintf(stderr, "vless_e2e A3 fallback\n");
         // A3. Unauthenticated plain TLS 1.3 client connecting to VlessInbound
         //     transparently reaches the real decoy `dest` server!
         {
@@ -751,6 +757,7 @@ int main() {
             ::close(cfd);
         }
 
+        std::fprintf(stderr, "vless_e2e A4 short ID\n");
         // A4. Wrong shortId on `make_vless_landing`: VlessInbound falls back to
         //     decoy dest, `make_vless_landing` rejects unauthenticated decoy cert,
         //     and `Outbound` multi-landing policy fails over to the good endpoint!
@@ -800,6 +807,7 @@ int main() {
             assert(user_side->connected.load());
         }
 
+        std::fprintf(stderr, "vless_e2e A5 UDP\n");
         // A5. Standalone `CommandUdp` (Transport::Udp) over VLESS + REALITY!
         {
             auto udp_stream = land(Destination{"127.0.0.1", udp_origin_server.port(),
@@ -817,6 +825,7 @@ int main() {
             }
         }
 
+        std::fprintf(stderr, "vless_e2e A6 server first\n");
         // A6. Server-first protocol over TCP+Vision with `sniff: true`!
         //     Exercises BOTH `VlessServerTcpStream::read_sniff` AND deferred
         //     Vision header flush on `VlessClientTcpStream::read()`!
@@ -830,6 +839,7 @@ int main() {
             assert(std::memcmp(got, expected, std::strlen(expected)) == 0);
         }
 
+        std::fprintf(stderr, "vless_e2e A7 multiplexing\n");
         // A7. Vision + CommandMux: allow empty-flow id=0 XUDP with GlobalID,
         //     and reject smuggled TCP over Vision + CommandMux!
         {
@@ -1161,12 +1171,14 @@ int main() {
                 ::close(rfd);
             }
         }
+        std::fprintf(stderr, "vless_e2e A shutdown\n");
     }
 
     // =========================================================================
     // TEST SUITE B: IPv6 Listener (`[::1]`, `IPV6_V6ONLY=1`)
     // =========================================================================
     {
+        std::fprintf(stderr, "vless_e2e B IPv6\n");
         int probe6 = ::socket(AF_INET6, SOCK_STREAM, 0);
         if (probe6 >= 0) {
             ::close(probe6);
@@ -1198,6 +1210,7 @@ int main() {
                                   std::strlen(msg));
                 assert(std::memcmp(reply, msg, std::strlen(msg)) == 0);
             }
+            std::fprintf(stderr, "vless_e2e B shutdown\n");
         }
     }
 
@@ -1224,6 +1237,7 @@ int main() {
         assert(xport > 0);
 
         for (const char* mode : {"stream-one", "stream-up", "packet-up"}) {
+            std::fprintf(stderr, "vless_e2e C1 %s\n", mode);
             VlessLandingConfig xcfg;
             xcfg.address = "127.0.0.1";
             xcfg.port = xport;
@@ -1266,6 +1280,7 @@ int main() {
             assert(un == exp.size() && std::memcmp(ubuf, exp.data(), un) == 0);
         }
 
+        std::fprintf(stderr, "vless_e2e C2 packet ordering\n");
         // C2. Out-of-order `packet-up` (`seq = 2`, then `seq = 1`, then `seq = 0`)
         //     across two separate REALITY TCP connections!
         {
@@ -1353,6 +1368,7 @@ int main() {
                                expected.size());
             assert(actual == expected);
 
+            std::fprintf(stderr, "vless_e2e C3 stream cleanup\n");
             // C3. XHTTP H2 stream erasure on close + OPTIONS CORS preflight +
             //     413 oversized packet-up POST rejection!
             for (int i = 0; i < 8; ++i) {
@@ -1382,6 +1398,7 @@ int main() {
             }
             assert(up_h2->active_stream_count() == 0);
 
+            std::fprintf(stderr, "vless_e2e C4 unpaired GET\n");
             // C4. P0-7: Unpaired GET times out at pairing_timeout (200ms), while
             //     a PAIRED packet-up session survives > 2x pairing_timeout (450ms)
             //     with ZERO uplink activity!
@@ -1395,6 +1412,7 @@ int main() {
                 size_t u_n = u_get->read_body(u_tmp, sizeof(u_tmp), u_failed);
                 assert(u_n == 0);  // closed cleanly after pairing timeout!
             }
+            std::fprintf(stderr, "vless_e2e C4 paired GET\n");
             {
                 std::string paired_sess = xhttp::generate_session_uuid();
                 auto p_get = down_h2->open_stream(
@@ -1436,6 +1454,7 @@ int main() {
                 p_get->cancel();
             }
 
+            std::fprintf(stderr, "vless_e2e C5 server first\n");
             // C5. Server-first banner over XHTTP stream-one with `sniff: true`!
             {
                 VlessLandingConfig bcfg;
@@ -1457,6 +1476,7 @@ int main() {
                 assert(std::memcmp(bgot, exp, std::strlen(exp)) == 0);
             }
 
+            std::fprintf(stderr, "vless_e2e C6 multiplexing\n");
             // C6. Mux TCP >65535B write chunking + duplicate SessionID cleanup!
             {
                 auto mux_s = up_h2->open_stream(
@@ -1550,6 +1570,7 @@ int main() {
             ::close(down_fd);
             ::close(up_fd);
 
+            std::fprintf(stderr, "vless_e2e C7 flow control\n");
             // C7. H2 strict receive flow-control enforcement: a malicious peer
             //     that ignores the advertised 1.5 MiB window and blasts > 1.5 MiB
             //     of DATA frames into an unread stream receives GOAWAY with
@@ -1690,6 +1711,7 @@ int main() {
             //     handoff byte reordering at 32,742B and premature EOF truncation
             //     when `sent_eof && recv_eof` fires while `recv_buf` is non-empty).
             for (const char* xmode : {"stream-one", "stream-up", "packet-up"}) {
+                std::fprintf(stderr, "vless_e2e C8 %s\n", xmode);
                 VlessLandingConfig mcfg;
                 mcfg.address = "127.0.0.1";
                 mcfg.port = xport;
@@ -1747,8 +1769,10 @@ int main() {
                 for (auto& w : workers) w.join();
             }
         }
+        std::fprintf(stderr, "vless_e2e C shutdown\n");
     }
 
+    std::fprintf(stderr, "vless_e2e origin shutdown\n");
     std::printf("vless e2e tests (tcp+vision+reality, fallback, udp, ipv6, xhttp) ok\n");
     return 0;
 }

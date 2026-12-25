@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <poll.h>
+#include <system_error>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -92,12 +93,10 @@ inline int vless_async_send_flags() noexcept {
 #endif
 }
 
-inline void set_nonblocking_fd(int fd) noexcept {
-    if (fd < 0) return;
+inline bool set_nonblocking_fd(int fd) noexcept {
+    if (fd < 0) return false;
     int fl = ::fcntl(fd, F_GETFL, 0);
-    if (fl >= 0 && (fl & O_NONBLOCK) == 0) {
-        (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
+    return fl >= 0 && ((fl & O_NONBLOCK) != 0 || ::fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0);
 }
 
 class VlessRelayShard;
@@ -114,6 +113,7 @@ struct ReactorSession : public std::enable_shared_from_this<ReactorSession> {
     void* owner_tag{nullptr};
     size_t shard_session_idx{SIZE_MAX};
     bool closed{false};
+    bool closing_owner{false};
 };
 
 using FdEventFn = void (*)(void* ctx, int fd, uint32_t events, int64_t now_ms,
@@ -731,103 +731,94 @@ public:
     VlessRelayShard& operator=(const VlessRelayShard&) = delete;
 
     bool start() {
-        if (started_.exchange(true)) return true;
-        if (::pipe(wake_pipe_) != 0) {
-            started_.store(false);
+        if (started_.load(std::memory_order_acquire)) return true;
+        std::lock_guard lock(lifecycle_mu_);
+        if (started_.load(std::memory_order_relaxed)) return true;
+        if (stopping_.load(std::memory_order_acquire)) return false;
+        if (::pipe(wake_pipe_) != 0) return false;
+        auto fail = [this] {
+            close_descriptors();
             return false;
+        };
+        if (!set_nonblocking_fd(wake_pipe_[0]) || !set_nonblocking_fd(wake_pipe_[1])) {
+            return fail();
         }
-        set_nonblocking_fd(wake_pipe_[0]);
-        set_nonblocking_fd(wake_pipe_[1]);
 #if KERLICO_VLESS_USE_KQUEUE
         kq_fd_ = ::kqueue();
-        if (kq_fd_ < 0) {
-            ::close(wake_pipe_[0]);
-            ::close(wake_pipe_[1]);
-            wake_pipe_[0] = wake_pipe_[1] = -1;
-            started_.store(false);
-            return false;
-        }
+        if (kq_fd_ < 0) return fail();
         struct kevent kev;
         EV_SET(&kev, wake_pipe_[0], EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
-        (void)::kevent(kq_fd_, &kev, 1, nullptr, 0, nullptr);
+        if (::kevent(kq_fd_, &kev, 1, nullptr, 0, nullptr) < 0) return fail();
 #elif defined(__linux__)
         ep_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
-        if (ep_fd_ < 0) {
-            ::close(wake_pipe_[0]);
-            ::close(wake_pipe_[1]);
-            wake_pipe_[0] = wake_pipe_[1] = -1;
-            started_.store(false);
-            return false;
-        }
+        if (ep_fd_ < 0) return fail();
         epoll_event ev{};
         ev.events = EPOLLIN;
         ev.data.fd = wake_pipe_[0];
-        (void)::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, wake_pipe_[0], &ev);
+        if (::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, wake_pipe_[0], &ev) < 0) return fail();
         if (::pipe2(splice_pipe_, O_CLOEXEC | O_NONBLOCK) == 0) {
             (void)::fcntl(splice_pipe_[0], F_SETPIPE_SZ, 262144);
         } else {
             splice_pipe_[0] = splice_pipe_[1] = -1;
         }
 #endif
-        thread_ = CompactThread([this]() { run_loop(); });
+        try {
+            thread_ = CompactThread([this] {
+                current_shard_ = this;
+                run_loop();
+                current_shard_ = nullptr;
+            });
+        } catch (const std::system_error&) {
+            return fail();
+        } catch (...) {
+            close_descriptors();
+            throw;
+        }
+        // Concurrent callers may post as soon as start returns.
+        started_.store(true, std::memory_order_release);
         return true;
     }
 
     void stop() {
-        if (!started_.exchange(false)) return;
-        stopping_.store(true, std::memory_order_release);
-        wake();
+        {
+            std::lock_guard lifecycle(lifecycle_mu_);
+            std::lock_guard lock(ops_mu_);
+            if (!started_.exchange(false)) return;
+            stopping_.store(true, std::memory_order_release);
+            wake();
+        }
         if (thread_.joinable()) {
             thread_.join();
         }
-#if KERLICO_VLESS_USE_KQUEUE
-        if (kq_fd_ >= 0) {
-            ::close(kq_fd_);
-            kq_fd_ = -1;
-        }
-#elif defined(__linux__)
-        if (ep_fd_ >= 0) {
-            ::close(ep_fd_);
-            ep_fd_ = -1;
-        }
-        if (splice_pipe_[0] >= 0) {
-            ::close(splice_pipe_[0]);
-            splice_pipe_[0] = -1;
-        }
-        if (splice_pipe_[1] >= 0) {
-            ::close(splice_pipe_[1]);
-            splice_pipe_[1] = -1;
-        }
-#endif
-        if (wake_pipe_[0] >= 0) {
-            ::close(wake_pipe_[0]);
-            wake_pipe_[0] = -1;
-        }
-        if (wake_pipe_[1] >= 0) {
-            ::close(wake_pipe_[1]);
-            wake_pipe_[1] = -1;
-        }
+        close_descriptors();
     }
 
     void post_attach(std::shared_ptr<ReactorSession> sess) {
-        if (!sess || stopping_.load(std::memory_order_acquire)) return;
-        {
-            std::lock_guard<std::mutex> lock(ops_mu_);
-            pending_attaches_.push_back(std::move(sess));
-        }
-        wake();
+        if (!sess) return;
+        std::lock_guard lock(ops_mu_);
+        if (!started_.load(std::memory_order_acquire)) return;
+        const bool first = pending_attaches_.empty() && pending_tasks_.empty();
+        pending_attaches_.push_back(std::move(sess));
+        if (first) wake();
     }
 
     void post_task(std::function<void(VlessRelayShard&)> fn) {
-        if (!fn || stopping_.load(std::memory_order_acquire)) return;
-        {
-            std::lock_guard<std::mutex> lock(ops_mu_);
-            pending_tasks_.push_back(std::move(fn));
-        }
-        wake();
+        if (!fn) return;
+        std::lock_guard lock(ops_mu_);
+        if (!started_.load(std::memory_order_acquire)) return;
+        const bool first = pending_attaches_.empty() && pending_tasks_.empty();
+        pending_tasks_.push_back(std::move(fn));
+        if (first) wake();
     }
 
     void close_owner_sync(void* owner) {
+        // A shard callback must not queue a task and then wait on itself.
+        if (current_shard_ == this) {
+            close_owner_on_shard(owner);
+            return;
+        }
+        // stop must not retire the worker with a synchronous task outstanding.
+        std::lock_guard lifecycle(lifecycle_mu_);
         if (!started_.load(std::memory_order_acquire) ||
             stopping_.load(std::memory_order_acquire)) {
             return;
@@ -837,14 +828,13 @@ public:
         bool done = false;
         post_task([owner, &done_mu, &done_cv, &done](VlessRelayShard& sh) {
             sh.close_owner_on_shard(owner);
-            {
-                std::lock_guard<std::mutex> lk(done_mu);
-                done = true;
-            }
+            // The waiting caller owns the condition variable on its stack.
+            std::lock_guard<std::mutex> lk(done_mu);
+            done = true;
             done_cv.notify_all();
         });
         std::unique_lock<std::mutex> lk(done_mu);
-        done_cv.wait(lk, [&]() { return done || stopping_.load(std::memory_order_acquire); });
+        done_cv.wait(lk, [&]() { return done; });
     }
 
     // --- Shard-thread-only API ---
@@ -1294,17 +1284,50 @@ private:
                static_cast<uint32_t>(id);
     }
 
+    void close_descriptors() noexcept {
+#if KERLICO_VLESS_USE_KQUEUE
+        if (kq_fd_ >= 0) {
+            ::close(kq_fd_);
+            kq_fd_ = -1;
+        }
+#elif defined(__linux__)
+        if (ep_fd_ >= 0) {
+            ::close(ep_fd_);
+            ep_fd_ = -1;
+        }
+        if (splice_pipe_[0] >= 0) {
+            ::close(splice_pipe_[0]);
+            splice_pipe_[0] = -1;
+        }
+        if (splice_pipe_[1] >= 0) {
+            ::close(splice_pipe_[1]);
+            splice_pipe_[1] = -1;
+        }
+#endif
+        if (wake_pipe_[0] >= 0) {
+            ::close(wake_pipe_[0]);
+            wake_pipe_[0] = -1;
+        }
+        if (wake_pipe_[1] >= 0) {
+            ::close(wake_pipe_[1]);
+            wake_pipe_[1] = -1;
+        }
+    }
+
+    // Under ops_mu_, the first pending operation signals the nonblocking pipe.
+    // Posts during the drain join this batch. After the queue swap the next
+    // post writes a fresh byte, so no separate wake flag can get out of sync.
     void wake() noexcept {
-        if (wake_pending_.exchange(true, std::memory_order_acq_rel)) return;
         const uint8_t b = 1;
-        ssize_t r = ::write(wake_pipe_[1], &b, 1);
-        (void)r;
+        while (::write(wake_pipe_[1], &b, 1) < 0 && errno == EINTR) {}
     }
 
     void drain_wake_pipe() noexcept {
-        wake_pending_.store(false, std::memory_order_release);
         uint8_t buf[64];
-        while (::read(wake_pipe_[0], buf, sizeof(buf)) > 0) {}
+        ssize_t n;
+        do {
+            n = ::read(wake_pipe_[0], buf, sizeof(buf));
+        } while (n > 0 || (n < 0 && errno == EINTR));
     }
 
     void apply_fd_mask(FdSlot& slot, bool is_new) noexcept {
@@ -1419,8 +1442,10 @@ private:
 
     void close_owner_on_shard(void* owner) noexcept {
         for (size_t i = sessions_.size(); i > 0; --i) {
+            if (i > sessions_.size()) continue;  // A nested close can remove other sessions.
             auto s = sessions_[i - 1];
-            if (s && s->owner_tag == owner) {
+            if (s && s->owner_tag == owner && !s->closing_owner) {
+                s->closing_owner = true;
                 s->force_close(*this);
             }
         }
@@ -1906,7 +1931,8 @@ private:
 
     std::atomic<bool> started_{false};
     std::atomic<bool> stopping_{false};
-    std::atomic<bool> wake_pending_{false};
+    inline static thread_local VlessRelayShard* current_shard_{nullptr};
+    std::mutex lifecycle_mu_;
     int wake_pipe_[2]{-1, -1};
 #if KERLICO_VLESS_USE_KQUEUE
     int kq_fd_{-1};
@@ -1953,20 +1979,18 @@ public:
 
     size_t shard_count() const noexcept { return num_shards_; }
 
-    VlessRelayShard& shard_for(uintptr_t key) {
+    VlessRelayShard* shard_for(uintptr_t key) {
         key ^= key >> 16;
         key *= 0x45d9f3bu;
         key ^= key >> 16;
         const size_t idx = key % num_shards_;
-        (void)shards_[idx].start();
-        return shards_[idx];
+        return shards_[idx].start() ? &shards_[idx] : nullptr;
     }
 
-    VlessRelayShard& next_shard() {
+    VlessRelayShard* next_shard() {
         const size_t idx =
             rr_.fetch_add(1, std::memory_order_relaxed) % num_shards_;
-        (void)shards_[idx].start();
-        return shards_[idx];
+        return shards_[idx].start() ? &shards_[idx] : nullptr;
     }
 
     void close_owner_sync(void* owner) {
