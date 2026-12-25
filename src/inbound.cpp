@@ -411,13 +411,12 @@ private:
             fd, res, now_ms, shard);
     }
 
+    template <typename Session, typename Shard>
+    friend void vl::flush_tcp_tick(Session&, Shard&) noexcept;
+
     static void on_tick_flush_trampoline(void* ctx,
                                          vl::VlessRelayShard& shard) noexcept {
-        auto* self = static_cast<VlessTcpReactorSession*>(ctx);
-        if (self->closed) return;
-        self->kick_client_tx(shard);
-        self->kick_target_tx(shard);
-        self->maybe_finish_or_update(shard);
+        vl::flush_tcp_tick(*static_cast<VlessTcpReactorSession*>(ctx), shard);
     }
 
     void maybe_retire_vision_buffers() noexcept {

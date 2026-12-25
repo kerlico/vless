@@ -143,6 +143,20 @@ A shard accepts work only after registering its nonblocking pipe and starting it
 
 Shard shutdown waits for synchronous owner cleanup to finish. The worker signals completion under the caller's mutex so the caller can safely destroy its condition variable after waking. A callback on the same shard closes sessions directly and skips sessions already closing.
 
+### Resuming a TCP uplink after backpressure
+
+```mermaid
+flowchart LR
+    Pause["Target write leaves pending bytes"] --> Wait["Wait for target POLLOUT"]
+    Wait --> Event["POLLOUT drains the queue"]
+    Wait --> Tick["End-of-batch flush drains the queue first"]
+    Event --> Read["Resume client reads"]
+    Tick --> Carry["Queue client read for the next io_uring iteration"]
+    Carry --> Read
+```
+
+A batch flush can remove target write interest before the writable callback runs. The client's multishot `POLLIN` may have already reported the remaining bytes. When the target changes from busy to idle, the flush schedules a continuation for a live, polled client. The shard checks read interest again before dispatch and skips the continuation if a read event already serviced the socket. Partial writes keep their normal write interest. Empty ticks schedule nothing.
+
 ### XHTTP full-duplex writes
 
 ```mermaid
@@ -202,7 +216,7 @@ Landing `settings`:
 | `reality` | ClientHello parsing (X25519MLKEM768 0x11ec and X25519 0x001d), key derivation, sealed session_id, shortId, X.509 Ed25519 HMAC cert |
 | `tls13` | RFC 8446 §5.3/§7.1/§7.3 key schedule, Finished, RecordCipher across 0x1301/0x1302/0x1303 |
 | `xhttp_duplex` | In-memory blocked DATA writes, FIFO credit and ACK delivery, peer EOF, queue overflow on reset, write failure, stream cancellation and the receive window limit |
-| `vless_relay_wake` | A post during the pipe drain, a subsequent independent wake, mixed task and session bursts, reentrant owner shutdown and startup retry after descriptor exhaustion |
+| `vless_relay_wake` | TCP uplink resumption after a batch flush, a post during the pipe drain, a subsequent independent wake, mixed task and session bursts, reentrant owner shutdown and startup retry after descriptor exhaustion |
 | `vless_e2e` | inbound ↔ landing over a real TLS 1.3 dest: Vision `kCommandDirect` splice, fallback, UDP/XUDP, custom UUID, IPv6, replay, backpressure (A1c), 4 MiB bulk (A1b) |
 
 ## 10. Performance

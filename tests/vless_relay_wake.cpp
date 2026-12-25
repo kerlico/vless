@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -40,7 +41,53 @@ struct TestSession final : ReactorSession {
     }
 };
 
+// Model one multishot POLLIN completion with unread client bytes. No more
+// input arrives, so only an explicit continuation can finish the uplink.
+static void test_tick_resume() {
+    struct Shard {
+        bool proactor = false;
+        int resumes = 0;
+        bool is_proactor_recv_fd(int) const { return proactor; }
+        void requeue_read(int fd) {
+            assert(fd == 7);
+            ++resumes;
+        }
+    };
+    struct Session {
+        int client_fd_ = 7;
+        bool closed = false;
+        bool client_eof_ = false;
+        bool close_on_flush = false;
+        size_t pending = 30464;
+        size_t writable = 30464;
+        void kick_client_tx(Shard&) {}
+        void kick_target_tx(Shard&) { pending -= std::min(pending, writable); }
+        void maybe_finish_or_update(Shard&) { closed = close_on_flush; }
+        bool target_tx_idle() const { return pending == 0; }
+    };
+
+    Shard shard;
+    Session s;
+    s.writable = 16384;
+    flush_tcp_tick(s, shard);
+    assert(s.pending > 0 && shard.resumes == 0);
+    flush_tcp_tick(s, shard);
+    assert(s.pending == 0 && shard.resumes == 1);
+    flush_tcp_tick(s, shard);
+    assert(shard.resumes == 1);
+
+    Session eof, closing, proactor;
+    eof.client_eof_ = true;
+    closing.close_on_flush = true;
+    flush_tcp_tick(eof, shard);
+    flush_tcp_tick(closing, shard);
+    shard.proactor = true;
+    flush_tcp_tick(proactor, shard);
+    assert(shard.resumes == 1);
+}
+
 int main() {
+    test_tick_resume();
     auto shard = std::make_unique<VlessRelayShard>();
     active = shard.get();
     auto second = nested.get_future();
