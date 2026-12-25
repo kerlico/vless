@@ -2262,6 +2262,8 @@ public:
         if (fd_ < 0 || target_fd < 0 || client_fd_adopted_ == nullptr) {
             return false;
         }
+        auto* shard = vl::VlessRelayReactor::instance().next_shard();
+        if (!shard) return false;
         // Drain any already-decoded plain bytes in exact order BEFORE moving vision_.
         std::vector<uint8_t> pre_plain;
         if (initial_uplink != nullptr && initial_uplink_len > 0) {
@@ -2294,7 +2296,7 @@ public:
         }
         *client_fd_adopted_ = true;
         fd_ = -1;
-        vl::VlessRelayReactor::instance().next_shard().post_attach(std::move(sess));
+        shard->post_attach(std::move(sess));
         return true;
     }
 
@@ -2769,6 +2771,8 @@ public:
         if (is_udp_ || target_fd < 0 || !xhttp_down_ || xhttp_adopted_ == nullptr) {
             return false;
         }
+        auto* shard = vl::VlessRelayReactor::instance().next_shard();
+        if (!shard) return false;
         auto sess = std::make_shared<VlessXhttpReactorSession>(
             target_fd, std::move(xhttp_down_), std::move(xhttp_up_),
             std::move(xhttp_lane_), response_pending_, counters, idle_timeout_sec,
@@ -2781,8 +2785,7 @@ public:
             pending_.clear();
         }
         *xhttp_adopted_ = true;
-        auto& shard = vl::VlessRelayReactor::instance().next_shard();
-        shard.post_attach(std::move(sess));
+        shard->post_attach(std::move(sess));
         return true;
     }
 
@@ -3466,6 +3469,8 @@ public:
                                  const uint8_t* initial_datagram = nullptr,
                                  size_t initial_datagram_len = 0) override {
         if (!is_udp_ || target_fd < 0 || reactor_owner_ == nullptr) return false;
+        auto* shard = vl::VlessRelayReactor::instance().next_shard();
+        if (!shard) return false;
         vl::set_nonblocking_fd(target_fd);
         std::shared_ptr<VlessMuxUdpReactorSession> sess;
         bool already_peer_closed = false;
@@ -3498,7 +3503,7 @@ public:
             adopted_udp_sess_ = sess;
             already_peer_closed = remote_closed_;
         }
-        vl::VlessRelayReactor::instance().next_shard().post_attach(sess);
+        shard->post_attach(sess);
         if (already_peer_closed) {
             sess->close_from_mux_peer();
         }
@@ -3510,6 +3515,8 @@ public:
                                  const uint8_t* initial_uplink = nullptr,
                                  size_t initial_uplink_len = 0) override {
         if (is_udp_ || target_fd < 0 || reactor_owner_ == nullptr) return false;
+        auto* shard = vl::VlessRelayReactor::instance().next_shard();
+        if (!shard) return false;
         vl::set_nonblocking_fd(target_fd);
         std::shared_ptr<VlessMuxTcpReactorSession> sess;
         bool already_peer_closed = false;
@@ -3536,7 +3543,7 @@ public:
             adopted_sess_ = sess;
             already_peer_closed = remote_closed_;
         }
-        vl::VlessRelayReactor::instance().next_shard().post_attach(sess);
+        shard->post_attach(sess);
         if (already_peer_closed) {
             sess->close_from_mux_peer();
         }

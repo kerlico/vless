@@ -123,6 +123,26 @@ flowchart LR
 
 Details and measured effects: [optimization.md §6](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) (io_uring dual backend §6.4, SOCKHASH §6.6, socket baselines §6.5) and §7.4–§7.5 for the measured baselines.
 
+### Relay worker notifications
+
+```mermaid
+sequenceDiagram
+    participant P as Producer
+    participant Q as Pending sessions and tasks
+    participant R as Relay shard
+    P->>Q: Append under the queue lock
+    P->>R: Write one byte if both queues were empty
+    R->>R: Drain the nonblocking pipe
+    R->>Q: Take both queues under the same lock
+    R->>R: Attach sessions and run tasks outside the lock
+```
+
+A post while the pipe drains joins the current batch. The first post after the swap writes a fresh byte. Clearing a separate wake flag before the drain allowed a new byte to be consumed while the flag stayed set. Later posts then skipped the wake, which could leave inbound shutdown waiting forever for its owner-close task.
+
+A shard accepts work only after registering its nonblocking pipe and starting its worker. If setup fails, the shard releases its descriptors and the inbound declines socket adoption before moving any buffered data. The outbound can use its normal relay path.
+
+Shard shutdown waits for synchronous owner cleanup to finish. The worker signals completion under the caller's mutex so the caller can safely destroy its condition variable after waking. A callback on the same shard closes sessions directly and skips sessions already closing.
+
 ### XHTTP full-duplex writes
 
 ```mermaid
@@ -182,6 +202,7 @@ Landing `settings`:
 | `reality` | ClientHello parsing (X25519MLKEM768 0x11ec and X25519 0x001d), key derivation, sealed session_id, shortId, X.509 Ed25519 HMAC cert |
 | `tls13` | RFC 8446 §5.3/§7.1/§7.3 key schedule, Finished, RecordCipher across 0x1301/0x1302/0x1303 |
 | `xhttp_duplex` | In-memory blocked DATA writes, FIFO credit and ACK delivery, peer EOF, queue overflow on reset, write failure, stream cancellation and the receive window limit |
+| `vless_relay_wake` | A post during the pipe drain, a subsequent independent wake, mixed task and session bursts, reentrant owner shutdown and startup retry after descriptor exhaustion |
 | `vless_e2e` | inbound ↔ landing over a real TLS 1.3 dest: Vision `kCommandDirect` splice, fallback, UDP/XUDP, custom UUID, IPv6, replay, backpressure (A1c), 4 MiB bulk (A1b) |
 
 ## 10. Performance
