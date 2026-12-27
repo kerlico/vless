@@ -9,6 +9,7 @@ option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
 
 add_library(kerlico-vless STATIC
   src/vless.cpp
+  src/vless_enc.cpp
   src/vision.cpp
   src/reality.cpp
   src/tls13.cpp
@@ -17,7 +18,7 @@ add_library(kerlico-vless STATIC
   src/inbound.cpp
   src/module.cpp)
 target_include_directories(kerlico-vless PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(kerlico-vless PUBLIC kerlico-module kerlico-lshpack kerlico-ssl kerlico-crypto PRIVATE )
+target_link_libraries(kerlico-vless PUBLIC kerlico-module kerlico-blake3 kerlico-lshpack kerlico-ssl kerlico-crypto PRIVATE )
 kerlico_add_protocol(NAME vless TARGET kerlico-vless)
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -27,7 +28,7 @@ if(PROJECT_IS_TOP_LEVEL)
 endif()
 
 if(KERLICO_BUILD_TESTS)
-  foreach(t vless vision reality tls13 xhttp_duplex)
+  foreach(t vless vless_enc vision reality tls13 xhttp_duplex)
     kerlico_add_test(${t} SOURCES tests/${t}.cpp LIBS kerlico-vless kerlico-crypto)
   endforeach()
   kerlico_add_test(vless_relay_wake SOURCES tests/vless_relay_wake.cpp LIBS kerlico-core)

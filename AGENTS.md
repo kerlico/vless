@@ -1,6 +1,6 @@
 # kerlico/vless
 
-VLESS inbound (tcp + XTLS-Vision + REALITY, xhttp + REALITY, CommandMux / XUDP) and landing dialer. Part of the Kerlico proxy server; see https://github.com/kerlico/kerlico. This repository owns exactly one protocol: everything under `src/` and `tests/` plus its private `third_party/`.
+VLESS inbound (`tcp` + XTLS-Vision + REALITY, `xhttp` + REALITY, `VLESS Encryption` `mlkem768x25519plus` over raw TCP / `h2c` XHTTP / layered REALITY, CommandMux / XUDP) and landing dialer. Part of the Kerlico proxy server; see https://github.com/kerlico/kerlico. This repository owns exactly one protocol: everything under `src/` and `tests/` plus its private `third_party/`.
 
 ## Read first
 

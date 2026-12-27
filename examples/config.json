@@ -29,6 +29,18 @@
         "shortIds": ["0123456789abcdef"],
         "users": [{ "email": "alice", "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }]
       }
+    },
+    {
+      "tag": "vless-enc",
+      "protocol": "vless",
+      "listen": "0.0.0.0",
+      "port": 9443,
+      "settings": {
+        "network": "tcp",
+        "security": "none",
+        "decryption": "mlkem768x25519plus.native.600s.REPLACE_WITH_X25519_OR_MLKEM768_PRIVATE_KEY",
+        "users": [{ "email": "alice", "id": "b831381d-6324-4d53-ad4f-8cda48b30811" }]
+      }
     }
   ]
 }

@@ -19,12 +19,14 @@
 #include "inbound.hpp"
 #include "reality.hpp"
 #include "reality_engine.hpp"
+#include "vless_enc.hpp"
 #include "xhttp_h2.hpp"
 
 #include <openssl/bn.h>
 #include <openssl/curve25519.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
+#include <openssl/mlkem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -1859,7 +1861,493 @@ int main() {
         std::fprintf(stderr, "vless_e2e C shutdown\n");
     }
 
+    // D. VLESS Post-Quantum Encryption (`mlkem768x25519plus`):
+    //    - D1: raw TCP (`security: "none"`) across `native`, `xorpub`, `random`
+    //          x `1rtt` & `0rtt` with dual-key ML-KEM-768 + X25519 relay chain,
+    //          `flow: ""`, `flow: "xtls-rprx-vision"` (plain + inner TLS 1.3
+    //          checking 3-mode kCommandDirect), `CommandUdp`, `Outbound::dispatch`,
+    //          and `CommandMux` / XUDP.
+    //    - D2: layered `REALITY + TCP + VLESS Encryption` (`DirectMode::KeepOuter`).
+    //    - D3: `XHTTP + REALITY + VLESS Encryption` (`stream-one`, `stream-up`,
+    //          `packet-up`) and raw `h2c` `XHTTP + VLESS Encryption`.
+    {
+        namespace venc = kerlico::vless::enc;
+        auto b64url = [](const uint8_t* data, size_t len) {
+            static constexpr char kTbl[] =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            std::string out;
+            out.reserve((len * 4 + 2) / 3);
+            uint32_t acc = 0;
+            int bits = 0;
+            for (size_t i = 0; i < len; ++i) {
+                acc = (acc << 8) | data[i];
+                bits += 8;
+                while (bits >= 6) {
+                    bits -= 6;
+                    out.push_back(kTbl[(acc >> bits) & 0x3Fu]);
+                }
+            }
+            if (bits > 0) out.push_back(kTbl[(acc << (6 - bits)) & 0x3Fu]);
+            return out;
+        };
+        uint8_t xpriv[32]{}, xpub[32]{};
+        X25519_keypair(xpub, xpriv);
+        uint8_t ml_seed[MLKEM_SEED_BYTES]{}, ml_ek[MLKEM768_PUBLIC_KEY_BYTES]{};
+        {
+            MLKEM768_private_key dk{};
+            MLKEM768_generate_key(ml_ek, ml_seed, &dk);
+        }
+        const std::string srv_keys =
+            b64url(ml_seed, sizeof(ml_seed)) + "." + b64url(xpriv, sizeof(xpriv));
+        const std::string cli_keys =
+            b64url(ml_ek, sizeof(ml_ek)) + "." + b64url(xpub, sizeof(xpub));
+
+        // D1. Raw TCP across native, xorpub, random x 1rtt & 0rtt.
+        for (const char* mode : {"native", "xorpub", "random"}) {
+            std::fprintf(stderr, "vless_e2e D1 %s\n", mode);
+            Outbound ob;
+            Stats st;
+            VlessInbound inbound("vless-enc-" + std::string(mode), ob, st);
+            assert(inbound.add_user({"alice", "b831381d-6324-4d53-ad4f-8cda48b30811",
+                                     "xtls-rprx-vision"}));
+            assert(inbound.add_user({"plain", "11223344-5566-7788-99aa-bbccddeeff00",
+                                     ""}));
+            VlessListenOptions opts;
+            opts.network = "tcp";
+            opts.security = "none";
+            opts.decryption = std::string("mlkem768x25519plus.") + mode + ".600s." +
+                              srv_keys;
+            assert(inbound.listen_ex("127.0.0.1", 0, "", {}, {}, "", 0, opts));
+            const uint16_t eport = inbound.bound_port();
+            assert(eport > 0);
+            const bool expect_raw_splice = (std::strcmp(mode, "random") != 0);
+
+            for (const char* rtt : {"1rtt", "0rtt"}) {
+                const std::string enc_str = std::string("mlkem768x25519plus.") + mode +
+                                            "." + rtt + "." + cli_keys;
+                // D1a. flow: "" bulk 256 KiB echo (2 rounds on 0rtt to exercise ticket cache).
+                VlessLandingConfig pcfg;
+                pcfg.address = "127.0.0.1";
+                pcfg.port = eport;
+                pcfg.uuid = "11223344-5566-7788-99aa-bbccddeeff00";
+                pcfg.flow = "";
+                pcfg.network = "tcp";
+                pcfg.security = "none";
+                pcfg.encryption = enc_str;
+                auto pland = make_vless_landing(pcfg);
+                const int rounds = (std::strcmp(rtt, "0rtt") == 0) ? 2 : 1;
+                for (int r = 0; r < rounds; ++r) {
+                    auto s = pland(Destination{"127.0.0.1", plain_echo_server.port(),
+                                               Transport::Tcp});
+                    assert(s != nullptr);
+                    std::vector<uint8_t> bulk(256 * 1024);
+                    for (size_t i = 0; i < bulk.size(); ++i) {
+                        bulk[i] = static_cast<uint8_t>((i * 131 + r * 17 + 3) & 0xFF);
+                    }
+                    std::vector<uint8_t> got(bulk.size());
+                    std::thread rthr([&]() {
+                        read_exact_stream(*s, got.data(), got.size());
+                    });
+                    write_all_stream(*s, bulk.data(), bulk.size());
+                    rthr.join();
+                    assert(got == bulk);
+                }
+
+                // D1b. Vision plain (kCommandEnd) + inner TLS 1.3 (kCommandDirect).
+                VlessLandingConfig vcfg = pcfg;
+                vcfg.uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+                vcfg.flow = "xtls-rprx-vision";
+                auto vland = make_vless_landing(vcfg);
+                for (int r = 0; r < rounds; ++r) {
+                    auto ps = vland(Destination{"127.0.0.1", plain_echo_server.port(),
+                                                Transport::Tcp});
+                    assert(ps != nullptr);
+                    std::string ping = "GET /enc HTTP/1.1\r\nHost: test\r\n\r\n";
+                    write_all_stream(*ps,
+                                     reinterpret_cast<const uint8_t*>(ping.data()),
+                                     ping.size());
+                    std::string pong(ping.size(), '\0');
+                    read_exact_stream(*ps,
+                                      reinterpret_cast<uint8_t*>(pong.data()),
+                                      pong.size());
+                    assert(pong == ping);
+                    assert(ps->splice_read_fd() == -1);
+
+                    auto ts = vland(Destination{"127.0.0.1", tls13_origin_server.port(),
+                                                Transport::Tcp});
+                    assert(ts != nullptr);
+                    SSL* inner_ssl = SSL_new(tls_ctx.client_ctx);
+                    BIO* bio = BIO_new(make_stream_bio_method());
+                    BIO_set_data(bio, ts.get());
+                    SSL_set_bio(inner_ssl, bio, bio);
+                    SSL_set_tlsext_host_name(inner_ssl, "enc.origin.test");
+                    assert(SSL_connect(inner_ssl) == 1);
+                    std::vector<uint8_t> payload(128 * 1024);
+                    for (size_t i = 0; i < payload.size(); ++i) {
+                        payload[i] = static_cast<uint8_t>((i * 73 + r * 11 + 9) & 0xFF);
+                    }
+                    std::vector<uint8_t> recv(payload.size());
+                    size_t woff = 0;
+                    while (woff < payload.size()) {
+                        int n = SSL_write(inner_ssl, payload.data() + woff,
+                                          static_cast<int>(std::min<size_t>(
+                                              20000, payload.size() - woff)));
+                        assert(n > 0);
+                        woff += static_cast<size_t>(n);
+                    }
+                    size_t roff = 0;
+                    while (roff < recv.size()) {
+                        int n = SSL_read(inner_ssl, recv.data() + roff,
+                                         static_cast<int>(recv.size() - roff));
+                        assert(n > 0);
+                        roff += static_cast<size_t>(n);
+                    }
+                    assert(recv == payload);
+                    if (expect_raw_splice) {
+                        assert(ts->splice_read_fd() >= 0);
+                        assert(ts->splice_write_fd() >= 0);
+                    } else {
+                        assert(ts->splice_read_fd() == -1);
+                        assert(ts->splice_write_fd() == -1);
+                    }
+                    SSL_free(inner_ssl);
+                }
+
+                // D1c. CommandUdp over VLESS Encryption.
+                {
+                    auto us = pland(Destination{"127.0.0.1", udp_origin_server.port(),
+                                                Transport::Udp});
+                    assert(us != nullptr);
+                    for (int i = 0; i < 4; ++i) {
+                        std::string dg = std::string("enc-udp-") + mode + "-" +
+                                         std::to_string(i);
+                        assert(us->write(reinterpret_cast<const uint8_t*>(dg.data()),
+                                         dg.size()) == dg.size());
+                        uint8_t rbuf[512];
+                        size_t rn = us->read(rbuf, sizeof(rbuf));
+                        std::string exp = "UDP_ECHO:" + dg;
+                        assert(rn == exp.size());
+                        assert(std::memcmp(rbuf, exp.data(), rn) == 0);
+                    }
+                }
+            }
+
+            // D1d. Outbound::dispatch + Vision + inner TLS 1.3 (exercises both
+            //      RawSocket splice and XorHeadersOnly fallback inside Outbound).
+            if (std::strcmp(mode, "native") == 0 || std::strcmp(mode, "random") == 0) {
+                VlessLandingConfig dcfg;
+                dcfg.address = "127.0.0.1";
+                dcfg.port = eport;
+                dcfg.uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+                dcfg.flow = "xtls-rprx-vision";
+                dcfg.network = "tcp";
+                dcfg.security = "none";
+                dcfg.encryption = std::string("mlkem768x25519plus.") + mode +
+                                  ".0rtt." + cli_keys;
+                auto dland = make_vless_landing(dcfg);
+                Outbound client_ob;
+                Stats client_stats;
+                client_ob.add_landing_endpoint({"enc-ep", dland});
+                int sp[2];
+                assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+#ifdef SO_NOSIGPIPE
+                int one = 1;
+                ::setsockopt(sp[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+                ::setsockopt(sp[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+                class PairStream : public InboundStream {
+                public:
+                    explicit PairStream(int fd) : fd_(fd) {}
+                    ~PairStream() override { if (fd_ >= 0) ::close(fd_); }
+                    int splice_read_fd() const override { return fd_; }
+                    int splice_write_fd() const override { return fd_; }
+                    size_t read(uint8_t* buf, size_t cap) override {
+                        ssize_t n = ::recv(fd_, buf, cap, 0);
+                        return n > 0 ? static_cast<size_t>(n) : 0;
+                    }
+                    size_t write(const uint8_t* data, size_t len) override {
+                        size_t d = 0;
+                        while (d < len) {
+                            ssize_t n = ::send(fd_, data + d, len - d, 0);
+                            if (n <= 0) return 0;
+                            d += static_cast<size_t>(n);
+                        }
+                        return d;
+                    }
+                    void close_write() override {
+                        if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
+                    }
+                private:
+                    int fd_{-1};
+                };
+                auto local_st = std::make_shared<PairStream>(sp[0]);
+                std::thread rthr([&]() {
+                    Handoff h{"cli", "u1",
+                              Destination{"127.0.0.1", tls13_origin_server.port(),
+                                          Transport::Tcp},
+                              local_st};
+                    assert(client_ob.dispatch(std::move(h), {}, OutboundChoice::Landing,
+                                              client_stats,
+                                              std::optional<std::string>{"enc-ep"}));
+                });
+                SSL* ssl = SSL_new(tls_ctx.client_ctx);
+                SSL_set_fd(ssl, sp[1]);
+                SSL_set_tlsext_host_name(ssl, "enc.dispatch.test");
+                assert(SSL_connect(ssl) == 1);
+                std::vector<uint8_t> big(256 * 1024);
+                for (size_t i = 0; i < big.size(); ++i) {
+                    big[i] = static_cast<uint8_t>((i * 97 + 31) & 0xFF);
+                }
+                std::vector<uint8_t> echoed(big.size());
+                for (size_t r = 0; r < 4; ++r) {
+                    size_t base = r * 65536, woff = 0, roff = 0;
+                    while (woff < 65536) {
+                        int n = SSL_write(ssl, big.data() + base + woff,
+                                          static_cast<int>(65536 - woff));
+                        assert(n > 0);
+                        woff += static_cast<size_t>(n);
+                    }
+                    while (roff < 65536) {
+                        int n = SSL_read(ssl, echoed.data() + base + roff,
+                                         static_cast<int>(65536 - roff));
+                        assert(n > 0);
+                        roff += static_cast<size_t>(n);
+                    }
+                }
+                assert(echoed == big);
+                SSL_shutdown(ssl);
+                SSL_free(ssl);
+                ::close(sp[1]);
+                rthr.join();
+            }
+
+            // D1e. CommandMux / XUDP over raw TCP VLESS Encryption.
+            if (std::strcmp(mode, "native") == 0) {
+                venc::ParsedEncryption pe;
+                std::string perr;
+                assert(venc::parse_encryption(
+                    "mlkem768x25519plus.native.1rtt." + cli_keys, pe, perr));
+                auto cstate = venc::ClientState::create(pe, perr);
+                assert(cstate != nullptr);
+                int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+                assert(fd >= 0);
+                sockaddr_in sin{};
+                sin.sin_family = AF_INET;
+                sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                sin.sin_port = htons(eport);
+                assert(::connect(fd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
+                venc::ClientSessionEngine ceng(cstate);
+                assert(ceng.handshake_fd(fd));
+                vl::Request req;
+                req.user_id =
+                    vl::parse_uuid("11223344-5566-7788-99aa-bbccddeeff00").value();
+                req.command = vl::CommandMux;
+                auto req_wire = vl::encode_request(req).value();
+                vl::MuxFrame mf;
+                mf.id = 0;
+                mf.status = vl::kMuxStatusNew;
+                mf.option = vl::kMuxOptionData;
+                mf.network = vl::kMuxNetUdp;
+                mf.host = "127.0.0.1";
+                mf.port = udp_origin_server.port();
+                mf.has_target = true;
+                mf.has_global_id = true;
+                mf.global_id = {9, 8, 7, 6, 5, 4, 3, 2};
+                const char* msg = "enc-xudp-ok";
+                mf.payload.assign(msg, msg + std::strlen(msg));
+                auto mf_wire = vl::encode_mux_frame(mf).value();
+                std::vector<uint8_t> first = req_wire;
+                first.insert(first.end(), mf_wire.begin(), mf_wire.end());
+                assert(ceng.write_server(fd, first.data(), first.size()));
+                std::vector<uint8_t> rx;
+                bool resp_stripped = false;
+                for (;;) {
+                    std::vector<uint8_t> chunk;
+                    assert(ceng.read_server_into(fd, chunk));
+                    rx.insert(rx.end(), chunk.begin(), chunk.end());
+                    if (!resp_stripped) {
+                        size_t used = 0;
+                        auto st2 = vl::try_parse_response(rx.data(), rx.size(), used);
+                        assert(st2 != vl::ParseStatus::Invalid);
+                        if (st2 == vl::ParseStatus::Ok) {
+                            rx.erase(rx.begin(), rx.begin() + static_cast<std::ptrdiff_t>(used));
+                            resp_stripped = true;
+                        }
+                    }
+                    if (resp_stripped) {
+                        vl::MuxFrame rf;
+                        size_t used = 0;
+                        auto st2 = vl::try_decode_mux_frame(rx.data(), rx.size(), rf, used);
+                        assert(st2 != vl::ParseStatus::Invalid);
+                        if (st2 == vl::ParseStatus::Ok) {
+                            std::string got_s(rf.payload.begin(), rf.payload.end());
+                            assert(got_s == "UDP_ECHO:enc-xudp-ok");
+                            break;
+                        }
+                    }
+                }
+                ::close(fd);
+            }
+        }
+
+        // D2. Layered REALITY + TCP + VLESS Encryption (`DirectMode::KeepOuter`).
+        {
+            std::fprintf(stderr, "vless_e2e D2 layered reality+enc\n");
+            Outbound ob;
+            ob.set_dns(resolver);
+            Stats st;
+            VlessInbound inbound("vless-layered", ob, st);
+            assert(inbound.add_user({"alice", "b831381d-6324-4d53-ad4f-8cda48b30811",
+                                     "xtls-rprx-vision"}));
+            auto sid = reality::parse_short_id("22334455").value();
+            VlessListenOptions opts;
+            opts.network = "tcp";
+            opts.security = "reality";
+            opts.decryption = "mlkem768x25519plus.native.600s." + srv_keys;
+            assert(inbound.listen_ex("127.0.0.1", 0, priv_b64, {"www.example.com"},
+                                     {sid}, "decoy.internal.test", decoy_server.port(),
+                                     opts));
+            VlessLandingConfig lcfg;
+            lcfg.address = "127.0.0.1";
+            lcfg.port = inbound.bound_port();
+            lcfg.uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+            lcfg.flow = "xtls-rprx-vision";
+            lcfg.network = "tcp";
+            lcfg.security = "reality";
+            lcfg.encryption = "mlkem768x25519plus.native.0rtt." + cli_keys;
+            lcfg.server_name = "www.example.com";
+            lcfg.public_key = pub_b64;
+            lcfg.short_id = "22334455";
+            lcfg.dns = resolver;
+            auto land = make_vless_landing(lcfg);
+            auto ts = land(Destination{"127.0.0.1", tls13_origin_server.port(),
+                                       Transport::Tcp});
+            assert(ts != nullptr);
+            SSL* inner_ssl = SSL_new(tls_ctx.client_ctx);
+            BIO* bio = BIO_new(make_stream_bio_method());
+            BIO_set_data(bio, ts.get());
+            SSL_set_bio(inner_ssl, bio, bio);
+            SSL_set_tlsext_host_name(inner_ssl, "layered.origin.test");
+            assert(SSL_connect(inner_ssl) == 1);
+            std::vector<uint8_t> payload(128 * 1024);
+            for (size_t i = 0; i < payload.size(); ++i) {
+                payload[i] = static_cast<uint8_t>((i * 41 + 7) & 0xFF);
+            }
+            size_t woff = 0, roff = 0;
+            std::vector<uint8_t> recv(payload.size());
+            while (woff < payload.size()) {
+                int n = SSL_write(inner_ssl, payload.data() + woff,
+                                  static_cast<int>(std::min<size_t>(
+                                      20000, payload.size() - woff)));
+                assert(n > 0);
+                woff += static_cast<size_t>(n);
+            }
+            while (roff < recv.size()) {
+                int n = SSL_read(inner_ssl, recv.data() + roff,
+                                 static_cast<int>(recv.size() - roff));
+                assert(n > 0);
+                roff += static_cast<size_t>(n);
+            }
+            assert(recv == payload);
+            assert(ts->splice_read_fd() == -1);
+            assert(ts->splice_write_fd() == -1);
+            SSL_free(inner_ssl);
+        }
+
+        // D3. XHTTP + REALITY + VLESS Encryption (`stream-one`, `stream-up`,
+        //     `packet-up`) and raw `h2c` XHTTP + VLESS Encryption (`stream-one`).
+        {
+            std::fprintf(stderr, "vless_e2e D3 xhttp reality+enc\n");
+            Outbound ob;
+            ob.set_dns(resolver);
+            Stats st;
+            VlessInbound inbound("vless-xhttp-enc", ob, st);
+            assert(inbound.add_user({"alice", "b831381d-6324-4d53-ad4f-8cda48b30811",
+                                     ""}));
+            auto sid = reality::parse_short_id("66778899").value();
+            VlessListenOptions opts;
+            opts.network = "xhttp";
+            opts.security = "reality";
+            opts.decryption = "mlkem768x25519plus.native.600s." + srv_keys;
+            opts.xhttp_path = "/enc-xhttp";
+            opts.xhttp_mode = "auto";
+            assert(inbound.listen_ex("127.0.0.1", 0, priv_b64, {"www.example.com"},
+                                     {sid}, "decoy.internal.test", decoy_server.port(),
+                                     opts));
+            for (const char* xmode : {"stream-one", "stream-up", "packet-up"}) {
+                VlessLandingConfig xcfg;
+                xcfg.address = "127.0.0.1";
+                xcfg.port = inbound.bound_port();
+                xcfg.uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+                xcfg.network = "xhttp";
+                xcfg.security = "reality";
+                xcfg.encryption = "mlkem768x25519plus.native.1rtt." + cli_keys;
+                xcfg.xhttp_path = "/enc-xhttp";
+                xcfg.xhttp_mode = xmode;
+                xcfg.server_name = "www.example.com";
+                xcfg.public_key = pub_b64;
+                xcfg.short_id = "66778899";
+                xcfg.dns = resolver;
+                auto xland = make_vless_landing(xcfg);
+                auto s = xland(Destination{"127.0.0.1", plain_echo_server.port(),
+                                           Transport::Tcp});
+                assert(s != nullptr);
+                std::vector<uint8_t> bulk(256 * 1024);
+                for (size_t i = 0; i < bulk.size(); ++i) {
+                    bulk[i] = static_cast<uint8_t>((i * 53 + 19) & 0xFF);
+                }
+                std::vector<uint8_t> got(bulk.size());
+                std::thread rthr([&]() {
+                    read_exact_stream(*s, got.data(), got.size());
+                });
+                write_all_stream(*s, bulk.data(), bulk.size());
+                s->close_write();
+                rthr.join();
+                assert(got == bulk);
+            }
+
+            std::fprintf(stderr, "vless_e2e D3b xhttp h2c+enc\n");
+            Outbound hob;
+            Stats hst;
+            VlessInbound hinbound("vless-h2c-enc", hob, hst);
+            assert(hinbound.add_user({"alice", "b831381d-6324-4d53-ad4f-8cda48b30811",
+                                      ""}));
+            VlessListenOptions hopts;
+            hopts.network = "xhttp";
+            hopts.security = "none";
+            hopts.decryption = "mlkem768x25519plus.random.600s." + srv_keys;
+            hopts.xhttp_path = "/h2c-enc";
+            hopts.xhttp_mode = "auto";
+            assert(hinbound.listen_ex("127.0.0.1", 0, "", {}, {}, "", 0, hopts));
+            VlessLandingConfig hcfg;
+            hcfg.address = "127.0.0.1";
+            hcfg.port = hinbound.bound_port();
+            hcfg.uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+            hcfg.network = "xhttp";
+            hcfg.security = "none";
+            hcfg.encryption = "mlkem768x25519plus.random.1rtt." + cli_keys;
+            hcfg.xhttp_path = "/h2c-enc";
+            hcfg.xhttp_mode = "stream-one";
+            auto hland = make_vless_landing(hcfg);
+            auto hs = hland(Destination{"127.0.0.1", plain_echo_server.port(),
+                                        Transport::Tcp});
+            assert(hs != nullptr);
+            std::vector<uint8_t> bulk(256 * 1024);
+            for (size_t i = 0; i < bulk.size(); ++i) {
+                bulk[i] = static_cast<uint8_t>((i * 61 + 23) & 0xFF);
+            }
+            std::vector<uint8_t> got(bulk.size());
+            std::thread rthr([&]() {
+                read_exact_stream(*hs, got.data(), got.size());
+            });
+            write_all_stream(*hs, bulk.data(), bulk.size());
+            hs->close_write();
+            rthr.join();
+            assert(got == bulk);
+        }
+    }
+
     std::fprintf(stderr, "vless_e2e origin shutdown\n");
-    std::printf("vless e2e tests (tcp+vision+reality, fallback, udp, ipv6, xhttp) ok\n");
+    std::printf("vless e2e tests (tcp+vision+reality, fallback, udp, ipv6, xhttp, vless-enc) ok\n");
     return 0;
 }
