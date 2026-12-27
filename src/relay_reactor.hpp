@@ -358,7 +358,11 @@ public:
         cqes_ = reinterpret_cast<io_uring_cqe*>(cqb + p.cq_off.cqes);
         local_sq_tail_ = sq_tail_->load(std::memory_order_relaxed);
 
-        init_fixed_files();
+        // Do not register fixed files (`IORING_REGISTER_FILES`). On Linux 6.x,
+        // `IORING_REGISTER_FILES_UPDATE` rotates `io_rsrc_node` onto
+        // `ctx->rsrc_ref_list` and drains `fput()` in strict FIFO order; any
+        // long-lived multishot POLL_ADD (such as `wake_pipe_[0]`) or RECV pins
+        // the head node forever and leaks every closed socket in kernel slab.
         init_pbuf_ring();
         return true;
     }
@@ -1150,20 +1154,21 @@ public:
 #elif defined(__linux__)
 #if KERLICO_VLESS_HAS_URING
         if (use_uring_) {
+            bool queued_cancel = false;
             if (slot->uring_read_armed) {
-                (void)uring_.prep_poll_remove(
+                queued_cancel |= uring_.prep_poll_remove(
                     make_ud(kTagPollRead, slot->read_gen, fd));
                 slot->uring_read_armed = false;
             }
             if (slot->uring_write_armed) {
-                (void)uring_.prep_poll_remove(
+                queued_cancel |= uring_.prep_poll_remove(
                     make_ud(kTagPollWrite, slot->write_gen, fd));
                 slot->uring_write_armed = false;
             }
             if (slot->uring_recv_armed || slot->active_recv_gen != 0) {
                 const uint32_t cancel_gen =
                     slot->active_recv_gen != 0 ? slot->active_recv_gen : slot->recv_gen;
-                (void)uring_.prep_cancel_ud(
+                queued_cancel |= uring_.prep_cancel_ud(
                     make_ud(kTagRecvMulti, cancel_gen, fd));
                 slot->uring_recv_armed = false;
                 slot->active_recv_gen = 0;
@@ -1177,13 +1182,16 @@ public:
                     op.canceled = true;
                     op.ctx = nullptr;
                     op.fn = nullptr;
-                    (void)uring_.prep_cancel_ud(
+                    queued_cancel |= uring_.prep_cancel_ud(
                         make_ud(kTagSendOp, op.gen, static_cast<int>(i)));
                 }
             }
             if (slot->fixed_idx >= 0) {
                 uring_.unregister_fixed_fd(slot->fixed_idx);
                 slot->fixed_idx = -1;
+            }
+            if (queued_cancel) {
+                uring_.submit_now();
             }
         } else
 #endif

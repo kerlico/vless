@@ -121,7 +121,7 @@ flowchart LR
     SM --> SP
 ```
 
-Details and measured effects: [optimization.md §6](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) (io_uring dual backend §6.4, SOCKHASH §6.6, socket baselines §6.5) and §7.4–§7.5 for the measured baselines.
+Details and measured effects: [optimization.md §6](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) (io_uring dual backend §6.4, SOCKHASH §6.6, socket baselines §6.5) and §7.4–§7.5 for the measured baselines. On Linux 6.x, `VlessProactorUring` uses raw descriptors rather than `IORING_REGISTER_FILES` so long-lived multishot `POLL_ADD`/`RECV` operations never pin `io_rsrc_node` epochs on `ctx->rsrc_ref_list`, and `del_fd()` submits queued cancellations immediately. CommandMux/XUDP caps per-session `udp_legs` at `512` and shared `fullcone_legs` at `2048` (sweeping closed entries before rejecting new targets).
 
 ### Relay worker notifications
 

@@ -50,6 +50,8 @@ constexpr size_t kMaxBufferedPackets = 30;
 constexpr size_t kMaxPacketUpPostBytes = 1024 * 1024;              // 1 MiB single POST cap (413)
 constexpr size_t kMaxPendingUnauthSessions = 256;
 constexpr size_t kMaxTotalUnauthBufferedBytes = 16 * 1024 * 1024;  // 16 MiB pre-auth cap
+constexpr size_t kMaxMuxUdpLegs = 512;
+constexpr size_t kMaxFullConeLegs = 2048;
 
 int send_flags() {
 #ifdef MSG_NOSIGNAL
@@ -5417,7 +5419,8 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                                  const uint8_t* raw_addr_ptr, size_t raw_addr_len,
                                  const std::string* preformatted_host)
             -> std::shared_ptr<MuxSubStream> {
-            std::optional<AttachedUdpLeg> stale_fc;
+            std::vector<AttachedUdpLeg> stale_fcs;
+            bool at_cap = false;
             {
                 std::lock_guard<std::mutex> llock(sess->legs_mutex);
                 if (sess->closed) return nullptr;
@@ -5433,7 +5436,7 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                         return found->sub;
                     }
                     if (found->is_fullcone) {
-                        stale_fc = std::move(*found);
+                        stale_fcs.push_back(std::move(*found));
                     }
                     sess->udp_legs.erase(key);
                     if (sess->has_mru_leg && sess->mru_leg_key == key) {
@@ -5441,10 +5444,28 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                         sess->mru_leg_sub.reset();
                     }
                 }
+                if (sess->udp_legs.size() >= kMaxMuxUdpLegs) {
+                    sess->udp_legs.erase_if(
+                        [&](const MuxTargetKey& ek, AttachedUdpLeg& leg) {
+                            if (leg.sub && !leg.sub->is_closed()) return false;
+                            if (sess->has_mru_leg && sess->mru_leg_key == ek) {
+                                sess->has_mru_leg = false;
+                                sess->mru_leg_sub.reset();
+                            }
+                            if (leg.is_fullcone && leg.fc_leg) {
+                                stale_fcs.push_back(std::move(leg));
+                            }
+                            return true;
+                        });
+                    if (sess->udp_legs.size() >= kMaxMuxUdpLegs) {
+                        at_cap = true;
+                    }
+                }
             }
-            if (stale_fc.has_value()) {
-                detach_fullcone_sink(*stale_fc);
+            for (const auto& sfc : stale_fcs) {
+                detach_fullcone_sink(sfc);
             }
+            if (at_cap) return nullptr;
 
             // Format string host ONLY on new leg creation (never per packet!).
             std::string dst_host;
@@ -5504,6 +5525,20 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                     } else {
                         if (fit != fullcone_legs.end()) {
                             fullcone_legs.erase(fit);
+                        }
+                        if (fullcone_legs.size() >= kMaxFullConeLegs) {
+                            for (auto it = fullcone_legs.begin();
+                                 it != fullcone_legs.end();) {
+                                if (!it->second || !it->second->sub ||
+                                    it->second->sub->is_closed()) {
+                                    it = fullcone_legs.erase(it);
+                                } else {
+                                    ++it;
+                                }
+                            }
+                            if (fullcone_legs.size() >= kMaxFullConeLegs) {
+                                return nullptr;
+                            }
                         }
                         fc_leg = std::make_shared<FullConeUdpLeg>();
                         fc_leg->sinks.push_back(FullConeUdpLeg::Sink{
@@ -5576,7 +5611,9 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
                 bool raced_closed = false;
                 {
                     std::lock_guard<std::mutex> llock(sess->legs_mutex);
-                    if (sess->closed) {
+                    if (sess->closed ||
+                        (sess->udp_legs.find(key) == nullptr &&
+                         sess->udp_legs.size() >= kMaxMuxUdpLegs)) {
                         raced_closed = true;
                     } else {
                         sess->udp_legs.insert_or_assign(key, attached);
@@ -5616,7 +5653,11 @@ struct VlessInbound::Impl : public std::enable_shared_from_this<Impl> {
             sub->set_on_adopted_closed(cleanup_sub);
             {
                 std::lock_guard<std::mutex> llock(sess->legs_mutex);
-                if (sess->closed) return nullptr;
+                if (sess->closed ||
+                    (sess->udp_legs.find(key) == nullptr &&
+                     sess->udp_legs.size() >= kMaxMuxUdpLegs)) {
+                    return nullptr;
+                }
                 AttachedUdpLeg attached;
                 attached.sub = sub;
                 sess->udp_legs.insert_or_assign(key, std::move(attached));

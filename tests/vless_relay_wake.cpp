@@ -127,6 +127,34 @@ int main() {
     assert(closing.wait_for(3s) == std::future_status::ready);
     closing.get();
     assert(first->closed && last->closed);
+    // Exercise rapid add_fd/del_fd churn to verify event teardown & FD release.
+    auto churn = std::async(std::launch::async, [&] {
+        for (int i = 0; i < 128; ++i) {
+            int sp[2] = {-1, -1};
+            assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+            int fd0 = sp[0];
+            int fd1 = sp[1];
+            std::promise<void> added;
+            auto added_f = added.get_future();
+            shard->post_task([fd0, &added](VlessRelayShard& s) {
+                s.add_fd(fd0, kEvRead, nullptr,
+                         [](void*, int, uint32_t, int64_t, VlessRelayShard&) noexcept {});
+                added.set_value();
+            });
+            assert(added_f.wait_for(3s) == std::future_status::ready);
+            std::promise<void> removed;
+            auto removed_f = removed.get_future();
+            shard->post_task([fd0, &removed](VlessRelayShard& s) {
+                s.del_fd(fd0);
+                removed.set_value();
+            });
+            assert(removed_f.wait_for(3s) == std::future_status::ready);
+            ::close(fd0);
+            ::close(fd1);
+        }
+    });
+    assert(churn.wait_for(5s) == std::future_status::ready);
+    churn.get();
     shard->stop();
 
     // Exhaust the test process's descriptor budget before any new shard starts.

@@ -1071,6 +1071,93 @@ int main() {
                 outbound.set_node_route("vless-tcp-node", prev_route);
             }
 
+            // 7a-ter. XUDP per-session `udp_legs` cap regression test:
+            //         560 distinct UDP destinations on one Mux session must be
+            //         capped at kMaxMuxUdpLegs (512) without unbounded growth.
+            {
+                std::mutex hold_m;
+                std::condition_variable hold_cv;
+                bool release_legs = false;
+                std::atomic<int> cap_spawns{0};
+
+                class HoldUdpStream : public InboundStream {
+                public:
+                    HoldUdpStream(std::mutex& m, std::condition_variable& cv, bool& rel)
+                        : m_(m), cv_(cv), rel_(rel) {}
+                    size_t read(uint8_t*, size_t) override {
+                        std::unique_lock<std::mutex> lock(m_);
+                        cv_.wait_for(lock, std::chrono::seconds(5), [&] { return rel_; });
+                        return 0;
+                    }
+                    size_t write(const uint8_t*, size_t len) override { return len; }
+                private:
+                    std::mutex& m_;
+                    std::condition_variable& cv_;
+                    bool& rel_;
+                };
+
+                outbound.add_landing_endpoint(
+                    {"cap-udp", [&](const Destination&) -> std::shared_ptr<InboundStream> {
+                         ++cap_spawns;
+                         return std::make_shared<HoldUdpStream>(hold_m, hold_cv, release_legs);
+                     }});
+                NodeRoute prev_route =
+                    outbound.get_node_route("vless-tcp-node").value_or(NodeRoute{});
+                NodeRoute test_route = prev_route;
+                test_route.rules.push_back(
+                    Rule{{"full:cap.udp.test"}, OutboundChoice::Landing, "cap-udp"});
+                outbound.set_node_route("vless-tcp-node", test_route);
+
+                auto [fd, eng] = dial_raw_reality();
+                vl::Request req;
+                req.user_id =
+                    vl::parse_uuid("b831381d-6324-4d53-ad4f-8cda48b30811").value();
+                req.command = vl::CommandMux;
+                req.flow = "";
+                std::vector<uint8_t> burst = vl::encode_request(req).value();
+                constexpr int kBurstTargets = 560;
+                for (int i = 0; i < kBurstTargets; ++i) {
+                    vl::MuxFrame mf;
+                    mf.id = 12;
+                    mf.status = (i == 0) ? vl::kMuxStatusNew : vl::kMuxStatusKeep;
+                    mf.option = vl::kMuxOptionData;
+                    mf.network = vl::kMuxNetUdp;
+                    mf.host = "cap.udp.test";
+                    mf.port = static_cast<uint16_t>(20000 + i);
+                    mf.has_target = true;
+                    mf.payload = {'x'};
+                    auto w = vl::encode_mux_frame(mf).value();
+                    burst.insert(burst.end(), w.begin(), w.end());
+                }
+                assert(eng->write_server(fd, burst.data(), burst.size()));
+
+                // Wait until the worker pool saturates at 128 concurrent dials
+                // and the mux reader finishes enforcing the 512-leg cap.
+                auto wait_sat = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (cap_spawns.load() < 128 &&
+                       std::chrono::steady_clock::now() < wait_sat) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                {
+                    std::lock_guard<std::mutex> lock(hold_m);
+                    release_legs = true;
+                }
+                hold_cv.notify_all();
+                // Wait for the capped 512 legs to drain before restoring route.
+                auto wait_drain = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (cap_spawns.load() < 512 &&
+                       std::chrono::steady_clock::now() < wait_drain) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                ::close(fd);
+                const int spawns = cap_spawns.load();
+                assert(spawns == 512);
+                (void)spawns;
+                outbound.set_node_route("vless-tcp-node", prev_route);
+            }
+
             // 7b. Smuggled TCP over Vision + CommandMux MUST be rejected!
             {
                 auto [fd, eng] = dial_raw_reality();
