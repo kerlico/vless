@@ -1,11 +1,16 @@
-// VLESS module entry point: `vless + tcp + XTLS-Vision + REALITY` and
-// `vless + xhttp + REALITY` inbounds plus the VLESS landing. See docs/architecture.md.
+// VLESS module entry point: `vless + tcp + XTLS-Vision + REALITY`,
+// `vless + xhttp + REALITY`, and `VLESS Encryption` (`mlkem768x25519plus`) over
+// raw TCP, `h2c` XHTTP, or layered inside REALITY, plus the VLESS landing.
+// See docs/design.md and docs/architecture.md.
 
 #include "kerlico/module/module.hpp"
 #include "inbound.hpp"
 #include "reality.hpp"
+#include "vless_enc.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <set>
 
 namespace kerlico::modules {
@@ -14,43 +19,77 @@ namespace {
 
 using namespace kerlico::modjson;
 
+std::string lower_ascii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
 std::unique_ptr<InboundNode> make_inbound(const InboundSpec& spec, Outbound& outbound,
                                           Stats& stats, std::string& error) {
     const json& s = spec.settings;
     auto private_key = str(s, "privateKey");
     auto target = str(s, "target", "dest");
-    if (private_key.empty() || target.empty()) {
-        error = "privateKey and target are required";
+    auto security = lower_ascii(str(s, "security"));
+    auto decryption = str(s, "decryption");
+
+    if (!security.empty() && security != "reality" && security != "none") {
+        error = "unsupported VLESS security";
         return nullptr;
     }
+
+    const bool has_reality = (security == "reality") ||
+                             (security.empty() && !private_key.empty());
+    const bool has_decryption = !decryption.empty() && decryption != "none";
+
+    if (!has_reality && !has_decryption) {
+        error = "REALITY settings or VLESS decryption are required";
+        return nullptr;
+    }
+
+    vless::enc::ParsedDecryption parsed_dec;
+    if (has_decryption &&
+        !vless::enc::parse_decryption(decryption, parsed_dec, error)) {
+        return nullptr;
+    }
+
     std::set<std::string> server_names;
-    for (auto& name : str_list(s, "serverNames", "serverName")) {
-        if (!name.empty()) server_names.insert(std::move(name));
-    }
     std::set<std::array<uint8_t, 8>> short_ids;
-    auto sid_list = str_list(s, "shortIds", "shortId");
-    if (sid_list.empty()) {
-        short_ids.insert(std::array<uint8_t, 8>{});
-    } else {
-        for (const auto& sid_txt : sid_list) {
-            auto parsed = vless::reality::parse_short_id(sid_txt);
-            if (!parsed.has_value()) {
-                error = "invalid shortId";
-                return nullptr;
-            }
-            short_ids.insert(*parsed);
-        }
-    }
     std::string dest_host;
     uint16_t dest_port = 0;
-    if (!split_host_port(target, dest_host, dest_port) || server_names.empty()) {
-        error = "invalid target or empty serverNames";
-        return nullptr;
+
+    if (has_reality) {
+        if (private_key.empty() || target.empty()) {
+            error = "privateKey and target are required";
+            return nullptr;
+        }
+        for (auto& name : str_list(s, "serverNames", "serverName")) {
+            if (!name.empty()) server_names.insert(std::move(name));
+        }
+        auto sid_list = str_list(s, "shortIds", "shortId");
+        if (sid_list.empty()) {
+            short_ids.insert(std::array<uint8_t, 8>{});
+        } else {
+            for (const auto& sid_txt : sid_list) {
+                auto parsed = vless::reality::parse_short_id(sid_txt);
+                if (!parsed.has_value()) {
+                    error = "invalid shortId";
+                    return nullptr;
+                }
+                short_ids.insert(*parsed);
+            }
+        }
+        if (!split_host_port(target, dest_host, dest_port) || server_names.empty()) {
+            error = "invalid target or empty serverNames";
+            return nullptr;
+        }
     }
 
     VlessListenOptions opts;
     opts.network = str(s, "network", "transport");
     if (opts.network.empty()) opts.network = "tcp";
+    opts.security = has_reality ? "reality" : "none";
+    opts.decryption = has_decryption ? decryption : "";
     opts.xhttp_path = str(s, "path", "xhttpPath");
     if (opts.xhttp_path.empty()) opts.xhttp_path = "/";
     opts.xhttp_mode = str(s, "mode", "xhttpMode");
@@ -58,7 +97,9 @@ std::unique_ptr<InboundNode> make_inbound(const InboundSpec& spec, Outbound& out
 
     const bool is_xhttp = opts.network == "xhttp" || opts.network == "splithttp";
     std::string node_flow = str(s, "flow");
-    if (!has_str(s, "flow") && !is_xhttp) node_flow = "xtls-rprx-vision";
+    if (!has_str(s, "flow") && !is_xhttp && has_reality && !has_decryption) {
+        node_flow = "xtls-rprx-vision";
+    }
 
     auto inbound = std::make_unique<VlessInbound>(spec.tag, outbound, stats);
     for (const auto& account : spec.accounts) {
@@ -92,10 +133,8 @@ LandFn make_landing(const LandingSpec& spec, std::string& error) {
     cfg.uuid = str(s, "id", "uuid");
     cfg.network = str(s, "network", "transport");
     if (cfg.network.empty()) cfg.network = "tcp";
-    cfg.flow = str(s, "flow");
-    if (!has_str(s, "flow") && (cfg.network == "tcp" || cfg.network == "raw")) {
-        cfg.flow = "xtls-rprx-vision";
-    }
+    cfg.security = lower_ascii(str(s, "security"));
+    cfg.encryption = str(s, "encryption");
     cfg.xhttp_path = str(s, "path", "xhttpPath");
     if (cfg.xhttp_path.empty()) cfg.xhttp_path = "/";
     cfg.xhttp_mode = str(s, "mode", "xhttpMode");
@@ -104,9 +143,38 @@ LandFn make_landing(const LandingSpec& spec, std::string& error) {
     cfg.public_key = str(s, "publicKey");
     cfg.short_id = str(s, "shortId");
     cfg.dns = spec.dns;
-    if (cfg.uuid.empty() || cfg.public_key.empty()) {
-        error = "id and publicKey are required";
+
+    if (!cfg.security.empty() && cfg.security != "reality" && cfg.security != "none") {
+        error = "unsupported VLESS security";
         return {};
+    }
+    const bool has_reality = (cfg.security == "reality") ||
+                             (cfg.security.empty() && !cfg.public_key.empty());
+    const bool has_encryption = !cfg.encryption.empty() && cfg.encryption != "none";
+    if (!has_reality && !has_encryption) {
+        error = "publicKey or encryption is required";
+        return {};
+    }
+    if (cfg.uuid.empty()) {
+        error = "id is required";
+        return {};
+    }
+    if (has_reality && cfg.public_key.empty()) {
+        error = "publicKey is required for REALITY";
+        return {};
+    }
+    vless::enc::ParsedEncryption parsed_enc;
+    if (has_encryption &&
+        !vless::enc::parse_encryption(cfg.encryption, parsed_enc, error)) {
+        return {};
+    }
+    cfg.security = has_reality ? "reality" : "none";
+    cfg.encryption = has_encryption ? cfg.encryption : "";
+
+    cfg.flow = str(s, "flow");
+    const bool is_tcp = (cfg.network == "tcp" || cfg.network == "raw");
+    if (!has_str(s, "flow") && is_tcp && has_reality && !has_encryption) {
+        cfg.flow = "xtls-rprx-vision";
     }
     return make_vless_landing(std::move(cfg));
 }
