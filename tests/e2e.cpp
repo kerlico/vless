@@ -2347,6 +2347,460 @@ int main() {
         }
     }
 
+    // E. Review-hardening regressions:
+    //    - E1: XHTTP `StreamUp` client reset (> 128 worker pool size) & unpaired
+    //          pairing timeout wake workers immediately without wedging `worker_pool_`.
+    //    - E2: Pre-auth XHTTP `PacketUp` pending queue stays bounded (`<= 2 MiB`
+    //          per session / `<= 16 MiB` global) even after `GET` claims downlink.
+    //    - E3: Stalled `CommandMux` client socket never blocks `VlessRelayShard`
+    //          threads for sibling sessions.
+    //    - E4: `InboundStream::abort()` immediately interrupts blocked `read()`
+    //          on landing streams, and REALITY `fallback_relay` concurrency cap
+    //          prevents worker-pool starvation under unauthenticated floods.
+    {
+        std::fprintf(stderr, "vless_e2e E1 xhttp stream-up reset & pairing timeout\n");
+        auto b64url_e = [](const uint8_t* data, size_t len) {
+            static constexpr char kTbl[] =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            std::string out;
+            out.reserve((len * 4 + 2) / 3);
+            uint32_t acc = 0;
+            int bits = 0;
+            for (size_t i = 0; i < len; ++i) {
+                acc = (acc << 8) | data[i];
+                bits += 8;
+                while (bits >= 6) {
+                    bits -= 6;
+                    out.push_back(kTbl[(acc >> bits) & 0x3Fu]);
+                }
+            }
+            if (bits > 0) out.push_back(kTbl[(acc << (6 - bits)) & 0x3Fu]);
+            return out;
+        };
+        uint8_t xpriv_e[32]{}, xpub_e[32]{};
+        X25519_keypair(xpub_e, xpriv_e);
+        const std::string srv_key_e = b64url_e(xpriv_e, sizeof(xpriv_e));
+        const std::string cli_key_e = b64url_e(xpub_e, sizeof(xpub_e));
+
+        // E1 & E2 over h2c XHTTP inbound (`xhttp_pairing_timeout_ms = 200`).
+        {
+            Outbound xob;
+            Stats xst;
+            VlessInbound xinbound("vless-e-xhttp", xob, xst);
+            assert(xinbound.add_user({"alice", "b831381d-6324-4d53-ad4f-8cda48b30811", ""}));
+            VlessListenOptions xopts;
+            xopts.network = "xhttp";
+            xopts.security = "none";
+            xopts.decryption = "mlkem768x25519plus.native.600s." + srv_key_e;
+            xopts.xhttp_path = "/hardening";
+            xopts.xhttp_mode = "auto";
+            xopts.xhttp_pairing_timeout_ms = 200;
+            assert(xinbound.listen_ex("127.0.0.1", 0, "", {}, {}, "", 0, xopts));
+            const uint16_t hport = xinbound.bound_port();
+
+            auto dial_raw_h2c = [hport]() -> std::pair<int, std::shared_ptr<xhttp::H2Connection>> {
+                int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+                assert(fd >= 0);
+                sockaddr_in sin{};
+                sin.sin_family = AF_INET;
+                sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                sin.sin_port = htons(hport);
+                assert(::connect(fd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
+                xhttp::ByteTransport bio;
+                bio.read_chunk = [fd](std::vector<uint8_t>& out) -> bool {
+                    out.resize(32768);
+                    for (;;) {
+                        ssize_t n = ::recv(fd, out.data(), out.size(), 0);
+                        if (n < 0 && errno == EINTR) continue;
+                        if (n <= 0) {
+                            out.clear();
+                            return false;
+                        }
+                        out.resize(static_cast<size_t>(n));
+                        return true;
+                    }
+                };
+                bio.write_all = [fd](const uint8_t* d, size_t len) -> bool {
+                    size_t off = 0;
+                    while (off < len) {
+                        ssize_t w = ::send(fd, d + off, len - off, 0);
+                        if (w <= 0) return false;
+                        off += static_cast<size_t>(w);
+                    }
+                    return true;
+                };
+                bio.close_transport = [fd]() { ::shutdown(fd, SHUT_RDWR); };
+                auto h2 = xhttp::H2Connection::create_client(std::move(bio));
+                assert(h2 != nullptr);
+                return {fd, std::move(h2)};
+            };
+
+            // E1a. Open 160 (> 128 worker_pool_ threads!) unpaired StreamUp POSTs,
+            //      wait for `:status 200`, and immediately `cancel()` (`RST_STREAM`).
+            //      Every worker must wake immediately on `set_close_callback`.
+            const auto t0 = std::chrono::steady_clock::now();
+            {
+                auto [fd, h2] = dial_raw_h2c();
+                for (int i = 0; i < 160; ++i) {
+                    std::string p = "/hardening/rst-sess-" + std::to_string(i);
+                    auto s = h2->open_stream("POST", "http", "localhost", p, {}, false);
+                    assert(s != nullptr);
+                    auto status = s->wait_response_status();
+                    assert(status.has_value() && *status == 200);
+                    s->cancel();
+                }
+                // Also leave 8 unpaired StreamUp streams open without RST_STREAM;
+                // `xhttp_pairing_timeout_ms = 200` must expire and cancel them promptly.
+                std::vector<std::shared_ptr<xhttp::H2Stream>> idle_ups;
+                for (int i = 0; i < 8; ++i) {
+                    std::string p = "/hardening/timeout-sess-" + std::to_string(i);
+                    auto s = h2->open_stream("POST", "http", "localhost", p, {}, false);
+                    assert(s != nullptr);
+                    auto status = s->wait_response_status();
+                    assert(status.has_value() && *status == 200);
+                    idle_ups.push_back(std::move(s));
+                }
+                uint8_t dummy = 0;
+                bool failed = false;
+                // Server cancels the unpaired stream after ~200ms pairing timeout.
+                assert(idle_ups[0]->read_body(&dummy, 1, failed) == 0);
+                h2->shutdown();
+                ::close(fd);
+            }
+
+            // E1b. Verify `worker_pool_` is completely healthy by running a real
+            //      `stream-up` VLESS echo immediately afterward.
+            {
+                VlessLandingConfig lcfg;
+                lcfg.address = "127.0.0.1";
+                lcfg.port = hport;
+                lcfg.uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+                lcfg.network = "xhttp";
+                lcfg.security = "none";
+                lcfg.encryption = "mlkem768x25519plus.native.1rtt." + cli_key_e;
+                lcfg.xhttp_path = "/hardening";
+                lcfg.xhttp_mode = "stream-up";
+                auto land = make_vless_landing(lcfg);
+                auto s = land(Destination{"127.0.0.1", plain_echo_server.port(),
+                                          Transport::Tcp});
+                assert(s != nullptr);
+                const std::string msg = "stream-up-healthy-after-160-resets";
+                write_all_stream(*s, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+                std::string echoed(msg.size(), '\0');
+                read_exact_stream(*s, reinterpret_cast<uint8_t*>(echoed.data()), echoed.size());
+                assert(echoed == msg);
+                s->close_write();
+            }
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+            assert(elapsed_ms < 5000);
+
+            // E2. Pre-auth PacketUp GET-first memory cap:
+            //     Even when `GET /hardening/<sid>` claims `download_claimed = true`,
+            //     out-of-order `seq >= 1` POSTs before VLESS auth (`seq = 0` omitted)
+            //     must enforce the 2 MiB per-session cap (returning 409 on the 3rd 900 KiB POST).
+            std::fprintf(stderr, "vless_e2e E2 xhttp pre-auth packet-up cap\n");
+            {
+                auto [dfd, dh2] = dial_raw_h2c();
+                auto [ufd, uh2] = dial_raw_h2c();
+                auto down_s = dh2->open_stream("GET", "http", "localhost",
+                                               "/hardening/preauth-cap-sid", {}, true);
+                assert(down_s != nullptr);
+                auto dst = down_s->wait_response_status();
+                assert(dst.has_value() && *dst == 200);
+
+                std::vector<uint8_t> chunk900k(900 * 1024, 0x33);
+                auto post_seq = [&](int seq) -> int {
+                    std::string p = "/hardening/preauth-cap-sid/" + std::to_string(seq);
+                    auto ps = uh2->open_stream(
+                        "POST", "http", "localhost", p,
+                        {{"content-length", std::to_string(chunk900k.size())}}, false);
+                    assert(ps != nullptr);
+                    assert(ps->write_body(chunk900k.data(), chunk900k.size(), true));
+                    auto st = ps->wait_response_status();
+                    assert(st.has_value());
+                    return *st;
+                };
+                assert(post_seq(1) == 200);  // 900 KiB <= 2 MiB
+                assert(post_seq(2) == 200);  // 1800 KiB <= 2 MiB
+                assert(post_seq(3) == 409);  // 2700 KiB > 2 MiB per-session pre-auth cap!
+
+                down_s->cancel();
+                dh2->shutdown();
+                uh2->shutdown();
+                ::close(dfd);
+                ::close(ufd);
+            }
+        }
+
+        // E3. Stalled CommandMux client socket must NOT block `VlessRelayShard`
+        //     threads for sibling sessions sharing the 4 reactor shards.
+        std::fprintf(stderr, "vless_e2e E3 stalled mux carrier shard isolation\n");
+        {
+            std::atomic<bool> stop_blast{false};
+            LocalTcpServer blast_server([&](int cfd) {
+                std::vector<uint8_t> chunk(65536, 0x55);
+                for (int i = 0; i < 96 && !stop_blast.load(std::memory_order_relaxed); ++i) {
+                    pollfd wpfd{cfd, POLLOUT, 0};
+                    int pr = ::poll(&wpfd, 1, 50);
+                    if (pr < 0) break;
+                    if (pr == 0) continue;
+                    ssize_t w = ::send(cfd, chunk.data(), chunk.size(), MSG_DONTWAIT);
+                    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                    if (w <= 0) break;
+                }
+                while (!stop_blast.load(std::memory_order_relaxed)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            });
+
+            Outbound mob;
+            Stats mst;
+            VlessInbound minbound("vless-e-mux", mob, mst);
+            assert(minbound.add_user({"plain", "11223344-5566-7788-99aa-bbccddeeff00", ""}));
+            VlessListenOptions mopts;
+            mopts.network = "tcp";
+            mopts.security = "none";
+            mopts.decryption = "mlkem768x25519plus.native.600s." + srv_key_e;
+            assert(minbound.listen_ex("127.0.0.1", 0, "", {}, {}, "", 0, mopts));
+            const uint16_t mport = minbound.bound_port();
+
+            namespace venc = kerlico::vless::enc;
+            venc::ParsedEncryption pe;
+            std::string perr;
+            assert(venc::parse_encryption("mlkem768x25519plus.native.1rtt." + cli_key_e,
+                                          pe, perr));
+            auto cstate = venc::ClientState::create(pe, perr);
+            assert(cstate != nullptr);
+
+            // Connect a Mux client with tiny SO_RCVBUF that opens 4 TCP substreams
+            // to `blast_server` (spanning reactor shards) and NEVER calls `recv()`!
+            int stalled_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(stalled_fd >= 0);
+            int tiny_rcv = 8192;
+            (void)::setsockopt(stalled_fd, SOL_SOCKET, SO_RCVBUF, &tiny_rcv, sizeof(tiny_rcv));
+            sockaddr_in sin{};
+            sin.sin_family = AF_INET;
+            sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sin.sin_port = htons(mport);
+            assert(::connect(stalled_fd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
+            venc::ClientSessionEngine stalled_eng(cstate);
+            assert(stalled_eng.handshake_fd(stalled_fd));
+
+            vl::Request mreq;
+            mreq.user_id = vl::parse_uuid("11223344-5566-7788-99aa-bbccddeeff00").value();
+            mreq.command = vl::CommandMux;
+            std::vector<uint8_t> init_mux = vl::encode_request(mreq).value();
+            for (uint16_t sid = 1; sid <= 4; ++sid) {
+                vl::MuxFrame nf;
+                nf.id = sid;
+                nf.status = vl::kMuxStatusNew;
+                nf.option = vl::kMuxOptionData;
+                nf.network = vl::kMuxNetTcp;
+                nf.host = "127.0.0.1";
+                nf.port = blast_server.port();
+                nf.has_target = true;
+                nf.payload = {'g', 'o'};
+                auto fw = vl::encode_mux_frame(nf).value();
+                init_mux.insert(init_mux.end(), fw.begin(), fw.end());
+            }
+            assert(stalled_eng.write_server(stalled_fd, init_mux.data(), init_mux.size()));
+            // Let `blast_server` fill `stalled_fd`'s receive window + `MuxCarrierTx` queue.
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+            // Now run 8 concurrent normal VLESS TCP echo streams (hitting all 4 shards)
+            // while `stalled_fd` remains completely unread!
+            VlessLandingConfig lcfg;
+            lcfg.address = "127.0.0.1";
+            lcfg.port = mport;
+            lcfg.uuid = "11223344-5566-7788-99aa-bbccddeeff00";
+            lcfg.network = "tcp";
+            lcfg.security = "none";
+            lcfg.encryption = "mlkem768x25519plus.native.1rtt." + cli_key_e;
+            auto land = make_vless_landing(lcfg);
+
+            const auto mux_t0 = std::chrono::steady_clock::now();
+            std::vector<std::thread> siblings;
+            for (int i = 0; i < 8; ++i) {
+                siblings.emplace_back([&, i]() {
+                    auto s = land(Destination{"127.0.0.1", plain_echo_server.port(),
+                                              Transport::Tcp});
+                    assert(s != nullptr);
+                    std::vector<uint8_t> payload(65536, static_cast<uint8_t>(0x40 + i));
+                    std::vector<uint8_t> got(payload.size());
+                    std::thread rt([&]() { read_exact_stream(*s, got.data(), got.size()); });
+                    write_all_stream(*s, payload.data(), payload.size());
+                    rt.join();
+                    assert(got == payload);
+                });
+            }
+            for (auto& t : siblings) t.join();
+            const auto sibling_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - mux_t0)
+                    .count();
+            assert(sibling_ms < 4000);
+
+            stop_blast.store(true, std::memory_order_release);
+            ::close(stalled_fd);
+        }
+
+        // E4. Landing stream `abort()` immediately wakes blocked `read()`, and
+        //     bounded REALITY `fallback_relay` concurrency preserves worker availability.
+        std::fprintf(stderr, "vless_e2e E4 stream abort & fallback concurrency bound\n");
+        {
+            std::atomic<bool> release_hold{false};
+            LocalTcpServer silent_hold_server([&](int cfd) {
+                pollfd pp{cfd, POLLIN, 0};
+                if (::poll(&pp, 1, 1000) > 0) {
+                    uint8_t b0 = 0;
+                    if (::recv(cfd, &b0, 1, MSG_PEEK) == 1 && b0 == 0x16) {
+                        SSL* ssl = SSL_new(tls_ctx.server_ctx);
+                        SSL_set_fd(ssl, cfd);
+                        (void)SSL_accept(ssl);
+                        SSL_free(ssl);
+                        return;
+                    }
+                }
+                while (!release_hold.load(std::memory_order_acquire)) {
+                    pollfd rpfd{cfd, POLLIN, 0};
+                    if (::poll(&rpfd, 1, 50) > 0) {
+                        uint8_t sink[1024];
+                        if (::recv(cfd, sink, sizeof(sink), 0) <= 0) break;
+                    }
+                }
+            });
+
+            Outbound rob;
+            rob.set_dns(resolver);
+            Stats rst;
+            VlessInbound rinbound("vless-e-reality", rob, rst);
+            assert(rinbound.add_user({"alice", "b831381d-6324-4d53-ad4f-8cda48b30811",
+                                      "xtls-rprx-vision"}));
+            auto rsid = reality::parse_short_id("aabbccdd").value();
+            VlessListenOptions ropts;
+            ropts.network = "tcp";
+            ropts.security = "reality";
+            ropts.fallback_idle_timeout_ms = 300;
+            ropts.max_concurrent_fallbacks = 4;
+            assert(rinbound.listen_ex("127.0.0.1", 0, priv_b64, {"www.example.com"},
+                                      {rsid}, "127.0.0.1", silent_hold_server.port(),
+                                      ropts));
+            const uint16_t rport = rinbound.bound_port();
+
+            // E4a. 20 concurrent unauthenticated probes hit `fallback_relay` against
+            //      `silent_hold_server`; `max_concurrent_fallbacks = 4` keeps workers free
+            //      and `fallback_idle_timeout_ms = 300` closes the 4 active fallbacks.
+            std::vector<int> probe_fds;
+            for (int i = 0; i < 20; ++i) {
+                int pfd = ::socket(AF_INET, SOCK_STREAM, 0);
+                assert(pfd >= 0);
+                sockaddr_in sin{};
+                sin.sin_family = AF_INET;
+                sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                sin.sin_port = htons(rport);
+                assert(::connect(pfd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
+                const char* probe = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+                (void)::send(pfd, probe, std::strlen(probe), 0);
+                probe_fds.push_back(pfd);
+            }
+
+            VlessLandingConfig tcfg;
+            tcfg.address = "127.0.0.1";
+            tcfg.port = rport;
+            tcfg.uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+            tcfg.flow = "xtls-rprx-vision";
+            tcfg.network = "tcp";
+            tcfg.server_name = "www.example.com";
+            tcfg.public_key = pub_b64;
+            tcfg.short_id = "aabbccdd";
+            auto tland = make_vless_landing(tcfg);
+
+            // Authenticated VLESS stream succeeds promptly despite the 20 probes!
+            {
+                auto ok_s = tland(Destination{"127.0.0.1", plain_echo_server.port(),
+                                              Transport::Tcp});
+                assert(ok_s != nullptr);
+                const char* hi = "auth-under-fallback-flood";
+                write_all_stream(*ok_s, reinterpret_cast<const uint8_t*>(hi), std::strlen(hi));
+                std::string got_hi(std::strlen(hi), '\0');
+                read_exact_stream(*ok_s, reinterpret_cast<uint8_t*>(got_hi.data()),
+                                  got_hi.size());
+                assert(got_hi == hi);
+            }
+
+            // E4b. `abort()` on a blocked `VlessClientTcpStream::read()` returns 0 promptly!
+            {
+                auto blocked_tcp = tland(Destination{"127.0.0.1", silent_hold_server.port(),
+                                                     Transport::Tcp});
+                assert(blocked_tcp != nullptr);
+                const uint8_t b = 'x';
+                assert(blocked_tcp->write(&b, 1) == 1);
+                const auto ab_t0 = std::chrono::steady_clock::now();
+                std::thread aborter([&]() {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                    blocked_tcp->abort();
+                });
+                uint8_t rbuf[64];
+                assert(blocked_tcp->read(rbuf, sizeof(rbuf)) == 0);
+                aborter.join();
+                const auto ab_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - ab_t0)
+                                       .count();
+                assert(ab_ms < 1500);
+            }
+
+            // E4c. `abort()` on a blocked `VlessClientXhttpStream::read()` returns 0 promptly!
+            {
+                Outbound xob2;
+                Stats xst2;
+                VlessInbound xin2("vless-e-xabort", xob2, xst2);
+                assert(xin2.add_user({"alice", "b831381d-6324-4d53-ad4f-8cda48b30811", ""}));
+                VlessListenOptions xopts2;
+                xopts2.network = "xhttp";
+                xopts2.security = "none";
+                xopts2.decryption = "mlkem768x25519plus.native.600s." + srv_key_e;
+                assert(xin2.listen_ex("127.0.0.1", 0, "", {}, {}, "", 0, xopts2));
+
+                VlessLandingConfig xcfg2;
+                xcfg2.address = "127.0.0.1";
+                xcfg2.port = xin2.bound_port();
+                xcfg2.uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+                xcfg2.network = "xhttp";
+                xcfg2.security = "none";
+                xcfg2.encryption = "mlkem768x25519plus.native.1rtt." + cli_key_e;
+                xcfg2.xhttp_mode = "stream-one";
+                auto xland2 = make_vless_landing(xcfg2);
+                auto blocked_xh = xland2(Destination{"127.0.0.1", silent_hold_server.port(),
+                                                     Transport::Tcp});
+                assert(blocked_xh != nullptr);
+                const auto ab_t0 = std::chrono::steady_clock::now();
+                std::thread aborter([&]() {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                    blocked_xh->abort();
+                });
+                uint8_t rbuf[64];
+                assert(blocked_xh->read(rbuf, sizeof(rbuf)) == 0);
+                aborter.join();
+                const auto ab_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - ab_t0)
+                                       .count();
+                assert(ab_ms < 1500);
+            }
+
+            // All 20 unauthenticated fallback probes close within fallback_idle_timeout_ms!
+            for (int pfd : probe_fds) {
+                pollfd rpfd{pfd, POLLIN, 0};
+                assert(::poll(&rpfd, 1, 1500) > 0);
+                uint8_t sink[64];
+                assert(::recv(pfd, sink, sizeof(sink), 0) <= 0);
+                ::close(pfd);
+            }
+            release_hold.store(true, std::memory_order_release);
+        }
+    }
+
     std::fprintf(stderr, "vless_e2e origin shutdown\n");
     std::printf("vless e2e tests (tcp+vision+reality, fallback, udp, ipv6, xhttp, vless-enc) ok\n");
     return 0;

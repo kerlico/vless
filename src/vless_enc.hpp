@@ -513,7 +513,8 @@ private:
     bool complete_handshake(const ReadFn& read_exact, const WriteFn& write_all,
                             const std::atomic<bool>* stopping,
                             const uint8_t* pre_read_hdr, size_t pre_read_len);
-    bool fill_wire_fd(int fd, int timeout_ms, bool& timed_out);
+    bool fill_wire_fd(int fd, int timeout_ms, bool& timed_out,
+                      size_t min_cap = 32768);
 
     std::shared_ptr<ServerState> state_;
     EncAead app_reader_;
@@ -530,6 +531,8 @@ private:
     AlignedRawBuf client_wire_;
     size_t wire_head_{0};
     size_t wire_tail_{0};
+    std::vector<uint8_t> plain_spill_;
+    size_t plain_spill_pos_{0};
     std::mutex write_mutex_;
     AlignedRawBuf write_scratch_;
     std::vector<uint8_t> stream_rx_buf_;
@@ -573,6 +576,7 @@ public:
                              size_t prefix_len, const uint8_t* payload, size_t length);
 
     // Raw socket helpers for DirectMode::XorHeadersOnly on landing client.
+    EncAead* app_writer() noexcept { return app_writer_.ok() ? &app_writer_ : nullptr; }
     void tx_xor_inplace(uint8_t* data, size_t len) noexcept {
         if (xor_filter_.tx_active()) xor_filter_.tx_xor_inplace(data, len);
     }
@@ -586,6 +590,7 @@ public:
 private:
     bool ensure_peer_ready_fd(int fd);
     bool ensure_peer_ready_stream(const ReadFn& read_exact);
+    bool fill_wire_fd(int fd, size_t min_cap);
     bool write_records_locked(const WriteFn& write_all,
                               const uint8_t* p1, size_t n1,
                               const uint8_t* p2, size_t n2);
@@ -607,6 +612,8 @@ private:
     AlignedRawBuf wire_;
     size_t wire_head_{0};
     size_t wire_tail_{0};
+    std::vector<uint8_t> plain_spill_;
+    size_t plain_spill_pos_{0};
     std::mutex write_mutex_;
     AlignedRawBuf write_scratch_;
     std::vector<uint8_t> stream_rx_buf_;

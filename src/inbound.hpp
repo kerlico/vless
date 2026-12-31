@@ -47,6 +47,8 @@ struct VlessListenOptions {
     std::string xhttp_path{"/"};    // path prefix for xhttp
     std::string xhttp_mode{"auto"}; // "auto", "stream-one", "stream-up", "packet-up"
     int xhttp_pairing_timeout_ms{30000};  // initial GET/POST pairing timeout (ms)
+    int fallback_idle_timeout_ms{15000};  // unauthenticated REALITY fallback idle timeout (ms)
+    size_t max_concurrent_fallbacks{16};  // max concurrent unauthenticated REALITY fallback relays
 };
 
 using VlessServerOptions = VlessListenOptions;

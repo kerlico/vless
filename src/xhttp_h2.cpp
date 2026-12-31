@@ -48,7 +48,11 @@ constexpr size_t kDefaultMaxFrameSize = 16384;
 constexpr size_t kAlignedH2DataChunk = 16384 - 9;
 constexpr size_t kMaxAcceptFrameSize = 1024 * 1024;
 constexpr size_t kMaxHeaderBlockSize = 128 * 1024;
+constexpr size_t kMaxDecodedHeaderListSize = 128 * 1024;
+constexpr size_t kMaxDecodedHeaderFields = 256;
 constexpr uint32_t kMaxConcurrentStreams = 128;
+constexpr size_t kMaxAcceptQueueSize = 128;
+constexpr uint32_t kMaxRapidResetBurst = 256;
 
 std::string ascii_lower(std::string s) {
     for (char& c : s) {
@@ -236,10 +240,12 @@ struct H2StreamState {
     bool sent_headers{false};
     bool sent_eof{false};
     bool reset{false};
+    bool accepted{false};
 
     int64_t send_window{kDefaultH2Window};
     int64_t recv_window{kAdvertiseWindow};
     uint32_t consumed_unacked{0};
+    uint32_t direct_unacked_bytes{0};
     std::condition_variable cv;
     std::function<void()> on_close;
     bool close_notified{false};
@@ -270,6 +276,7 @@ struct H2Connection::Impl {
     uint32_t next_client_stream_id{1};
     uint32_t last_peer_stream_id{0};
     size_t pending_client_opens{0};
+    uint32_t rapid_reset_streak{0};
 
     FlatHashMap<uint32_t, std::shared_ptr<H2StreamState>> streams;
     // Single-slot MRU cache inside `mutex` (95%+ hit rate on bulk single/few-stream H2).
@@ -346,11 +353,39 @@ struct H2Connection::Impl {
 
     void discard_unread_recv_buf_locked(H2StreamState& st,
                                         uint32_t& conn_wu_out) noexcept {
+        uint32_t reclaim = 0;
         if (!st.recv_buf.empty()) {
-            const uint32_t discarded = static_cast<uint32_t>(st.recv_buf.size());
+            reclaim += static_cast<uint32_t>(st.recv_buf.size());
             st.recv_buf.clear();
-            conn_recv_unacked += discarded;
+        }
+        if (st.direct_unacked_bytes > 0) {
+            reclaim += st.direct_unacked_bytes;
+            st.direct_unacked_bytes = 0;
+        }
+        if (reclaim > 0) {
+            conn_recv_unacked += reclaim;
             claim_conn_wu_locked(conn_wu_out);
+        }
+    }
+
+    void prune_reset_accept_queue_locked() noexcept {
+        while (!accept_queue.empty() && accept_queue.front()->reset) {
+            accept_queue.pop_front();
+        }
+    }
+
+    void send_goaway_and_wait(uint32_t last_sid, uint8_t err_code) {
+        const uint8_t goaway[8] = {
+            static_cast<uint8_t>((last_sid >> 24) & 0x7F),
+            static_cast<uint8_t>((last_sid >> 16) & 0xFF),
+            static_cast<uint8_t>((last_sid >> 8) & 0xFF),
+            static_cast<uint8_t>(last_sid & 0xFF),
+            0x00, 0x00, 0x00, err_code,
+        };
+        if (queue_control_frame(kFrameGoaway, 0, 0, goaway, 8)) {
+            std::unique_lock lock(mutex);
+            control_cv.wait_for(lock, std::chrono::milliseconds(100),
+                                [&] { return closed; });
         }
     }
 
@@ -652,6 +687,7 @@ struct H2Connection::Impl {
                 }
             });
             streams.clear();
+            accept_queue.clear();
             mru_sid = 0;
             mru_st = nullptr;
         }
@@ -713,6 +749,7 @@ struct H2Connection::Impl {
                             if (st->direct_sink) {
                                 // Zero-copy direct uplink fast path: run sink outside lock!
                                 direct_sink = st->direct_sink;
+                                st->direct_unacked_bytes += static_cast<uint32_t>(data_len);
                                 st->consumed_unacked += pad_overhead;
                                 conn_recv_unacked += pad_overhead;
                                 if (end_stream) {
@@ -752,43 +789,41 @@ struct H2Connection::Impl {
                     }
                 }
                 if (flow_error) {
-                    const uint8_t goaway[8] = {
-                        static_cast<uint8_t>((goaway_last_sid >> 24) & 0x7F),
-                        static_cast<uint8_t>((goaway_last_sid >> 16) & 0xFF),
-                        static_cast<uint8_t>((goaway_last_sid >> 8) & 0xFF),
-                        static_cast<uint8_t>(goaway_last_sid & 0xFF),
-                        0x00, 0x00, 0x00, 0x03  // FLOW_CONTROL_ERROR
-                    };
-                    // Give the terminal reply a bounded chance to reach the peer.
-                    // Even an uncontended write can block on a full socket.
-                    if (queue_control_frame(kFrameGoaway, 0, 0, goaway, 8)) {
-                        std::unique_lock lock(mutex);
-                        control_cv.wait_for(lock, std::chrono::milliseconds(100),
-                                            [&] { return closed; });
-                    }
+                    send_goaway_and_wait(goaway_last_sid, 0x03);  // FLOW_CONTROL_ERROR
                     break;
                 }
 
                 if (direct_sink) {
                     int64_t accepted = direct_sink(data_ptr, data_len, end_stream);
                     if (accepted < 0) {
-                        // Target error -> send RST_STREAM CANCEL and close stream.
-                        std::unique_lock lock(mutex);
-                        if (!st->reset) {
-                            st->reset = true;
-                            conn_recv_unacked += static_cast<uint32_t>(data_len);
-                            claim_conn_wu_locked(conn_wu);
-                            maybe_erase_stream_locked(frame.stream_id, conn_wu);
+                        // Target error -> refund any unacked bytes, send RST_STREAM CANCEL.
+                        bool send_rst = false;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            if (!st->reset) {
+                                st->reset = true;
+                                send_rst = true;
+                            }
+                            discard_unread_recv_buf_locked(*st, conn_wu);
+                            if (maybe_erase_stream_locked(frame.stream_id, conn_wu)) {
+                                erased = true;
+                            }
                         }
-                        lock.unlock();
-                        const uint8_t kCancelCode[4] = {0, 0, 0, 8};
-                        (void)queue_control_frame(kFrameRstStream, 0, frame.stream_id, kCancelCode, 4);
+                        if (send_rst) {
+                            const uint8_t kCancelCode[4] = {0, 0, 0, 8};
+                            (void)queue_control_frame(kFrameRstStream, 0, frame.stream_id, kCancelCode, 4);
+                        }
                     } else if (accepted > 0) {
                         std::lock_guard<std::mutex> lock(mutex);
-                        st->consumed_unacked += static_cast<uint32_t>(accepted);
-                        conn_recv_unacked += static_cast<uint32_t>(accepted);
-                        claim_conn_wu_locked(conn_wu);
-                        claim_stream_wu_locked(*st, stream_wu);
+                        const uint32_t credit = std::min<uint32_t>(
+                            st->direct_unacked_bytes, static_cast<uint32_t>(accepted));
+                        if (credit > 0) {
+                            st->direct_unacked_bytes -= credit;
+                            st->consumed_unacked += credit;
+                            conn_recv_unacked += credit;
+                            claim_conn_wu_locked(conn_wu);
+                            claim_stream_wu_locked(*st, stream_wu);
+                        }
                     }
                 }
 
@@ -859,17 +894,31 @@ struct H2Connection::Impl {
 
                 const uint8_t* hblock_ptr = frame.payload + start;
                 size_t hblock_len = end - start;
+                if (hblock_len > kMaxHeaderBlockSize) {
+                    uint32_t last_sid = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        last_sid = last_peer_stream_id;
+                    }
+                    send_goaway_and_wait(last_sid, 0x0b);  // ENHANCE_YOUR_CALM
+                    break;
+                }
                 std::vector<uint8_t> hblock_heap;
                 if ((frame.flags & kFlagEndHeaders) == 0) {
                     hblock_heap.assign(hblock_ptr, hblock_ptr + hblock_len);
                     uint8_t cur_flags = frame.flags;
                     bool cont_ok = true;
+                    bool cont_too_large = false;
                     while ((cur_flags & kFlagEndHeaders) == 0) {
                         if (!read_frame_view(cont_frame) ||
                             cont_frame.type != kFrameContinuation ||
-                            cont_frame.stream_id != frame.stream_id ||
-                            hblock_heap.size() + cont_frame.length > kMaxHeaderBlockSize) {
+                            cont_frame.stream_id != frame.stream_id) {
                             cont_ok = false;
+                            break;
+                        }
+                        if (hblock_heap.size() + cont_frame.length > kMaxHeaderBlockSize) {
+                            cont_ok = false;
+                            cont_too_large = true;
                             break;
                         }
                         if (cont_frame.length > 0) {
@@ -878,7 +927,17 @@ struct H2Connection::Impl {
                         }
                         cur_flags = cont_frame.flags;
                     }
-                    if (!cont_ok) break;
+                    if (!cont_ok) {
+                        if (cont_too_large) {
+                            uint32_t last_sid = 0;
+                            {
+                                std::lock_guard<std::mutex> lock(mutex);
+                                last_sid = last_peer_stream_id;
+                            }
+                            send_goaway_and_wait(last_sid, 0x0b);  // ENHANCE_YOUR_CALM
+                        }
+                        break;
+                    }
                     hblock_ptr = hblock_heap.data();
                     hblock_len = hblock_heap.size();
                 }
@@ -889,6 +948,9 @@ struct H2Connection::Impl {
                     const unsigned char* src = hblock_ptr;
                     const unsigned char* src_end = src + hblock_len;
                     bool hpack_ok = true;
+                    bool header_limit_exceeded = false;
+                    size_t decoded_list_bytes = 0;
+                    size_t decoded_fields = 0;
                     while (src < src_end) {
                         lsxpack_header_t xhdr;
                         lsxpack_header_prepare_decode(
@@ -898,6 +960,19 @@ struct H2Connection::Impl {
                             hpack_ok = false;
                             break;
                         }
+                        // Enforce RFC 9113 header list size (name + value + 32B) and
+                        // field count DURING HPACK decode to defeat single-frame
+                        // END_HEADERS HPACK decompression bombs.
+                        const size_t entry_bytes =
+                            static_cast<size_t>(xhdr.name_len) +
+                            static_cast<size_t>(xhdr.val_len) + 32u;
+                        if (entry_bytes > kMaxDecodedHeaderListSize - decoded_list_bytes ||
+                            ++decoded_fields > kMaxDecodedHeaderFields) {
+                            header_limit_exceeded = true;
+                            hpack_ok = false;
+                            break;
+                        }
+                        decoded_list_bytes += entry_bytes;
                         std::string hname(lsxpack_header_get_name(&xhdr), xhdr.name_len);
                         std::string hval(lsxpack_header_get_value(&xhdr), xhdr.val_len);
                         // HTTP/2 header names are already lowercase per RFC 9113;
@@ -907,7 +982,16 @@ struct H2Connection::Impl {
                         }
                         decoded.emplace_back(std::move(hname), std::move(hval));
                     }
-                    if (!hpack_ok) break;
+                    if (!hpack_ok) {
+                        uint32_t last_sid = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            last_sid = last_peer_stream_id;
+                        }
+                        send_goaway_and_wait(last_sid,
+                                             header_limit_exceeded ? 0x0b : 0x09);
+                        break;
+                    }
                 }
 
                 std::shared_ptr<H2StreamState> target_st;
@@ -915,6 +999,8 @@ struct H2Connection::Impl {
                 bool notify_conn = false;
                 bool refuse_stream = false;
                 bool protocol_error = false;
+                bool enhance_calm_error = false;
+                uint32_t goaway_last_sid = 0;
                 uint32_t conn_wu = 0;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -926,8 +1012,15 @@ struct H2Connection::Impl {
                                 protocol_error = true;
                             } else {
                                 last_peer_stream_id = frame.stream_id;
-                                if (streams.size() >= kMaxConcurrentStreams) {
-                                    refuse_stream = true;
+                                prune_reset_accept_queue_locked();
+                                if (streams.size() >= kMaxConcurrentStreams ||
+                                    accept_queue.size() >= kMaxAcceptQueueSize) {
+                                    if (++rapid_reset_streak > kMaxRapidResetBurst * 2) {
+                                        enhance_calm_error = true;
+                                        goaway_last_sid = last_peer_stream_id;
+                                    } else {
+                                        refuse_stream = true;
+                                    }
                                 } else {
                                     auto st = std::make_shared<H2StreamState>();
                                     st->id = frame.stream_id;
@@ -981,6 +1074,10 @@ struct H2Connection::Impl {
                     }
                 }
                 if (protocol_error) break;
+                if (enhance_calm_error) {
+                    send_goaway_and_wait(goaway_last_sid, 0x0b);  // ENHANCE_YOUR_CALM
+                    break;
+                }
                 if (refuse_stream) {
                     const uint8_t kRefusedCode[4] = {0x00, 0x00, 0x00, 0x07};
                     if (!queue_control_frame(kFrameRstStream, 0, frame.stream_id, kRefusedCode, 4)) {
@@ -1073,11 +1170,26 @@ struct H2Connection::Impl {
                 std::function<void()> close_cb;
                 std::function<void()> win_cb;
                 uint32_t conn_wu = 0;
+                bool rapid_reset_flood = false;
+                uint32_t goaway_last_sid = 0;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     st = find_stream_locked(frame.stream_id);
                     if (st) {
+                        const bool unaccepted = is_server && !st->accepted;
+                        const bool unanswered = is_server && !st->sent_headers;
                         st->reset = true;
+                        if (unaccepted) {
+                            HeaderList().swap(st->headers);
+                            auto it = std::find(accept_queue.begin(), accept_queue.end(), st);
+                            if (it != accept_queue.end()) {
+                                accept_queue.erase(it);
+                            }
+                        }
+                        if (unanswered && ++rapid_reset_streak > kMaxRapidResetBurst) {
+                            rapid_reset_flood = true;
+                            goaway_last_sid = last_peer_stream_id;
+                        }
                         if (st->on_close && !st->close_notified) {
                             st->close_notified = true;
                             close_cb = std::move(st->on_close);
@@ -1093,6 +1205,10 @@ struct H2Connection::Impl {
                 if (win_cb) win_cb();
                 if (close_cb) close_cb();
                 if (conn_wu > 0 && !send_window_update_unlocked(0, conn_wu)) {
+                    break;
+                }
+                if (rapid_reset_flood) {
+                    send_goaway_and_wait(goaway_last_sid, 0x0b);  // ENHANCE_YOUR_CALM
                     break;
                 }
                 continue;
@@ -1227,12 +1343,15 @@ void H2Connection::shutdown() {
 
 std::shared_ptr<H2Stream> H2Connection::accept_stream() {
     std::unique_lock<std::mutex> lock(impl_->mutex);
-    impl_->conn_cv.wait(lock, [&]() {
-        return !impl_->accept_queue.empty() || impl_->closed;
-    });
+    for (;;) {
+        impl_->prune_reset_accept_queue_locked();
+        if (!impl_->accept_queue.empty() || impl_->closed) break;
+        impl_->conn_cv.wait(lock);
+    }
     if (impl_->accept_queue.empty()) return nullptr;
     auto st = std::move(impl_->accept_queue.front());
     impl_->accept_queue.pop_front();
+    st->accepted = true;
     return std::make_shared<H2Stream>(shared_from_this(), st->id, std::move(st));
 }
 
@@ -1370,6 +1489,7 @@ bool H2Stream::send_response_headers(int status_code, const HeaderList& extra,
                 return false;
             }
             state_->sent_headers = true;
+            conn_->impl_->rapid_reset_streak = 0;
             if (end_stream) {
                 state_->sent_eof = true;
                 erased = conn_->impl_->maybe_erase_stream_locked(stream_id_, conn_wu);
@@ -1801,8 +1921,19 @@ bool H2Stream::set_direct_data_sink(DirectDataSink sink, bool& already_eof,
 
 void H2Stream::clear_direct_data_sink() {
     if (!conn_ || !state_) return;
-    std::lock_guard<std::mutex> lock(conn_->impl_->mutex);
-    state_->direct_sink = nullptr;
+    uint32_t conn_wu = 0;
+    {
+        std::lock_guard<std::mutex> lock(conn_->impl_->mutex);
+        state_->direct_sink = nullptr;
+        if (state_->direct_unacked_bytes > 0) {
+            conn_->impl_->conn_recv_unacked += state_->direct_unacked_bytes;
+            state_->direct_unacked_bytes = 0;
+            conn_->impl_->claim_conn_wu_locked(conn_wu);
+        }
+    }
+    if (conn_wu > 0) {
+        (void)conn_->impl_->send_window_update_unlocked(0, conn_wu);
+    }
 }
 
 void H2Stream::refund_recv_window(uint32_t bytes) {
@@ -1812,10 +1943,15 @@ void H2Stream::refund_recv_window(uint32_t bytes) {
     {
         std::lock_guard<std::mutex> lock(conn_->impl_->mutex);
         if (conn_->impl_->closed) return;
-        state_->consumed_unacked += bytes;
-        conn_->impl_->conn_recv_unacked += bytes;
-        conn_->impl_->claim_conn_wu_locked(conn_wu);
-        conn_->impl_->claim_stream_wu_locked(*state_, stream_wu);
+        const uint32_t credit =
+            std::min<uint32_t>(state_->direct_unacked_bytes, bytes);
+        if (credit > 0) {
+            state_->direct_unacked_bytes -= credit;
+            state_->consumed_unacked += credit;
+            conn_->impl_->conn_recv_unacked += credit;
+            conn_->impl_->claim_conn_wu_locked(conn_wu);
+            conn_->impl_->claim_stream_wu_locked(*state_, stream_wu);
+        }
     }
     if (conn_wu > 0 || stream_wu > 0) {
         (void)conn_->impl_->send_window_updates_unlocked(conn_wu, stream_id_, stream_wu);

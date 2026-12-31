@@ -1391,24 +1391,30 @@ bool SessionEngine::complete_handshake(const ReadFn& read_exact,
     return true;
 }
 
-bool SessionEngine::fill_wire_fd(int fd, int timeout_ms, bool& timed_out) {
+bool SessionEngine::fill_wire_fd(int fd, int timeout_ms, bool& timed_out,
+                                 size_t min_cap) {
     timed_out = false;
     if (wire_head_ >= wire_tail_) {
         wire_head_ = 0;
         wire_tail_ = 0;
-    } else if (wire_head_ > 0 && client_wire_.capacity() - wire_tail_ < kMaxRecordWireLen + 8) {
+    } else if (wire_head_ > 0 &&
+               (client_wire_.capacity() <= wire_tail_ ||
+                client_wire_.capacity() - wire_tail_ < kMaxRecordWireLen + 8)) {
         const size_t avail = wire_tail_ - wire_head_;
         std::memmove(client_wire_.data(), client_wire_.data() + wire_head_, avail);
         wire_head_ = 0;
         wire_tail_ = avail;
     }
-    if (client_wire_.capacity() < 32768) {
-        client_wire_.ensure_capacity(32768, wire_tail_);
-    } else if (client_wire_.capacity() - wire_tail_ < kMaxRecordWireLen + 8) {
-        client_wire_.ensure_capacity(
-            std::max<size_t>(client_wire_.capacity() * 2, wire_tail_ + kMaxRecordWireLen + 8),
-            wire_tail_);
+    const size_t target_min = std::max<size_t>(min_cap, kMaxRecordWireLen + 8);
+    if (client_wire_.capacity() < target_min) {
+        client_wire_.ensure_capacity(target_min, wire_tail_);
     }
+    if (client_wire_.capacity() <= wire_tail_ ||
+        client_wire_.capacity() - wire_tail_ < kMaxRecordWireLen + 8) {
+        client_wire_.ensure_capacity(wire_tail_ + kMaxRecordWireLen + 8, wire_tail_);
+    }
+    const size_t room = client_wire_.capacity() - wire_tail_;
+    if (room == 0) return false;
     if (timeout_ms >= 0) {
         pollfd pfd{fd, POLLIN, 0};
         for (;;) {
@@ -1424,7 +1430,6 @@ bool SessionEngine::fill_wire_fd(int fd, int timeout_ms, bool& timed_out) {
             break;
         }
     }
-    const size_t room = client_wire_.capacity() - wire_tail_;
     for (;;) {
         ssize_t r = ::recv(fd, client_wire_.data() + wire_tail_, room, 0);
         if (r < 0) {
@@ -1448,7 +1453,13 @@ int SessionEngine::read_client_span_timeout(int fd, const uint8_t*& out_ptr,
                                             size_t& out_len, int timeout_ms) {
     out_ptr = nullptr;
     out_len = 0;
-    if (!app_reader_.ok() || peer_closed_) return 0;
+    if (!app_reader_.ok()) return 0;
+    if (plain_spill_pos_ < plain_spill_.size()) {
+        out_ptr = plain_spill_.data() + plain_spill_pos_;
+        out_len = plain_spill_.size() - plain_spill_pos_;
+        plain_spill_pos_ = plain_spill_.size();
+        return 1;
+    }
     for (;;) {
         const size_t avail = wire_tail_ - wire_head_;
         if (avail >= kRecordHeaderLen) {
@@ -1465,8 +1476,9 @@ int SessionEngine::read_client_span_timeout(int fd, const uint8_t*& out_ptr,
                 return 1;
             }
         }
+        if (peer_closed_) return 0;
         bool timed_out = false;
-        if (!fill_wire_fd(fd, timeout_ms, timed_out)) {
+        if (!fill_wire_fd(fd, timeout_ms, timed_out, 32768)) {
             return timed_out ? -1 : 0;
         }
     }
@@ -1496,13 +1508,50 @@ int SessionEngine::read_client_into_timeout(int fd, std::vector<uint8_t>& out,
 bool SessionEngine::read_client_batch(int fd, uint8_t* dst, size_t cap,
                                       size_t& out_got) {
     out_got = 0;
-    if (!app_reader_.ok() || peer_closed_) return false;
+    if (dst == nullptr || cap == 0 || !app_reader_.ok()) return false;
+    if (plain_spill_pos_ < plain_spill_.size()) {
+        const size_t take = std::min(cap, plain_spill_.size() - plain_spill_pos_);
+        std::memcpy(dst, plain_spill_.data() + plain_spill_pos_, take);
+        plain_spill_pos_ += take;
+        if (plain_spill_pos_ >= plain_spill_.size()) {
+            plain_spill_.clear();
+            plain_spill_pos_ = 0;
+        }
+        out_got = take;
+        return true;
+    }
     for (;;) {
         size_t avail = wire_tail_ - wire_head_;
         if (avail < kRecordHeaderLen) {
+            if (peer_closed_) return false;
             bool timed_out = false;
-            if (!fill_wire_fd(fd, -1, timed_out)) return false;
-            avail = wire_tail_ - wire_head_;
+            if (!fill_wire_fd(fd, -1, timed_out, 128 * 1024)) return false;
+            continue;
+        }
+        uint8_t* rec0 = client_wire_.data() + wire_head_;
+        size_t body0 = 0;
+        if (!decode_header_checked(rec0, body0)) return false;
+        const size_t total0 = kRecordHeaderLen + body0;
+        if (avail < total0) {
+            if (peer_closed_) return false;
+            bool timed_out = false;
+            if (!fill_wire_fd(fd, -1, timed_out, 128 * 1024)) return false;
+            continue;
+        }
+        const size_t plen0 = body0 - kRecordTagLen;
+        if (plen0 > cap) {
+            wire_head_ += total0;
+            size_t dec_plen = 0;
+            if (!app_reader_.open_inplace(rec0, total0, dec_plen)) return false;
+            const size_t take = std::min(cap, dec_plen);
+            std::memcpy(dst, rec0 + kRecordHeaderLen, take);
+            if (dec_plen > take) {
+                plain_spill_.assign(rec0 + kRecordHeaderLen + take,
+                                    rec0 + kRecordHeaderLen + dec_plen);
+                plain_spill_pos_ = 0;
+            }
+            out_got = take;
+            return true;
         }
         uint8_t* rec_ptrs[16];
         size_t rec_lens[16];
@@ -1521,18 +1570,12 @@ bool SessionEngine::read_client_batch(int fd, uint8_t* dst, size_t cap,
             const size_t total = kRecordHeaderLen + body_len;
             if (left < total) break;
             const size_t plen = body_len - kRecordTagLen;
-            if (batch_cnt > 0 && est_plain + plen > cap) break;
-            if (plen > cap) break;
+            if (est_plain + plen > cap) break;
             rec_ptrs[batch_cnt] = rec;
             rec_lens[batch_cnt] = total;
             est_plain += plen;
             scan += total;
             ++batch_cnt;
-        }
-        if (batch_cnt == 0) {
-            bool timed_out = false;
-            if (!fill_wire_fd(fd, -1, timed_out)) return false;
-            continue;
         }
         wire_head_ = scan;
         if (batch_cnt >= kParallelBatchMinRecords &&
@@ -1730,6 +1773,8 @@ void SessionEngine::release_direct_buffers(bool keep_xor) noexcept {
     client_wire_.release();
     wire_head_ = 0;
     wire_tail_ = 0;
+    std::vector<uint8_t>().swap(plain_spill_);
+    plain_spill_pos_ = 0;
     write_scratch_.release();
     std::vector<uint8_t>().swap(stream_rx_buf_);
     if (!keep_xor) {
@@ -2006,11 +2051,55 @@ bool ClientSessionEngine::ensure_peer_ready_stream(const ReadFn& read_exact) {
     return true;
 }
 
+bool ClientSessionEngine::fill_wire_fd(int fd, size_t min_cap) {
+    if (wire_head_ >= wire_tail_) {
+        wire_head_ = 0;
+        wire_tail_ = 0;
+    } else if (wire_head_ > 0 &&
+               (wire_.capacity() <= wire_tail_ ||
+                wire_.capacity() - wire_tail_ < kMaxRecordWireLen + 8)) {
+        const size_t left = wire_tail_ - wire_head_;
+        std::memmove(wire_.data(), wire_.data() + wire_head_, left);
+        wire_head_ = 0;
+        wire_tail_ = left;
+    }
+    const size_t target_min = std::max<size_t>(min_cap, kMaxRecordWireLen + 8);
+    if (wire_.capacity() < target_min) {
+        wire_.ensure_capacity(target_min, wire_tail_);
+    }
+    if (wire_.capacity() <= wire_tail_ ||
+        wire_.capacity() - wire_tail_ < kMaxRecordWireLen + 8) {
+        wire_.ensure_capacity(wire_tail_ + kMaxRecordWireLen + 8, wire_tail_);
+    }
+    const size_t room = wire_.capacity() - wire_tail_;
+    if (room == 0) return false;
+    for (;;) {
+        ssize_t r = ::recv(fd, wire_.data() + wire_tail_, room, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        const size_t got = static_cast<size_t>(r);
+        if (xor_filter_.rx_active()) {
+            xor_filter_.rx_xor_inplace(wire_.data() + wire_tail_, got);
+        }
+        wire_tail_ += got;
+        return true;
+    }
+}
+
 bool ClientSessionEngine::read_server_span(int fd, const uint8_t*& out_ptr,
                                            size_t& out_len) {
     out_ptr = nullptr;
     out_len = 0;
     if (!ensure_peer_ready_fd(fd) || !app_reader_.ok()) return false;
+    if (plain_spill_pos_ < plain_spill_.size()) {
+        out_ptr = plain_spill_.data() + plain_spill_pos_;
+        out_len = plain_spill_.size() - plain_spill_pos_;
+        plain_spill_pos_ = plain_spill_.size();
+        return true;
+    }
     for (;;) {
         const size_t avail = wire_tail_ - wire_head_;
         if (avail >= kRecordHeaderLen) {
@@ -2031,33 +2120,7 @@ bool ClientSessionEngine::read_server_span(int fd, const uint8_t*& out_ptr,
                 return true;
             }
         }
-        if (wire_head_ >= wire_tail_) {
-            wire_head_ = 0;
-            wire_tail_ = 0;
-        } else if (wire_head_ > 0 && wire_.capacity() - wire_tail_ < kMaxRecordWireLen + 8) {
-            const size_t left = wire_tail_ - wire_head_;
-            std::memmove(wire_.data(), wire_.data() + wire_head_, left);
-            wire_head_ = 0;
-            wire_tail_ = left;
-        }
-        if (wire_.capacity() < 32768) {
-            wire_.ensure_capacity(32768, wire_tail_);
-        } else if (wire_.capacity() - wire_tail_ < kMaxRecordWireLen + 8) {
-            wire_.ensure_capacity(
-                std::max<size_t>(wire_.capacity() * 2, wire_tail_ + kMaxRecordWireLen + 8),
-                wire_tail_);
-        }
-        ssize_t r = ::recv(fd, wire_.data() + wire_tail_, wire_.capacity() - wire_tail_, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (r == 0) return false;
-        const size_t got = static_cast<size_t>(r);
-        if (xor_filter_.rx_active()) {
-            xor_filter_.rx_xor_inplace(wire_.data() + wire_tail_, got);
-        }
-        wire_tail_ += got;
+        if (!fill_wire_fd(fd, 32768)) return false;
     }
 }
 
@@ -2072,30 +2135,52 @@ bool ClientSessionEngine::read_server_into(int fd, std::vector<uint8_t>& out) {
 bool ClientSessionEngine::read_server_batch(int fd, uint8_t* dst, size_t cap,
                                             size_t& out_got) {
     out_got = 0;
-    if (!ensure_peer_ready_fd(fd) || !app_reader_.ok()) return false;
+    if (dst == nullptr || cap == 0 || !ensure_peer_ready_fd(fd) || !app_reader_.ok()) {
+        return false;
+    }
+    if (plain_spill_pos_ < plain_spill_.size()) {
+        const size_t take = std::min(cap, plain_spill_.size() - plain_spill_pos_);
+        std::memcpy(dst, plain_spill_.data() + plain_spill_pos_, take);
+        plain_spill_pos_ += take;
+        if (plain_spill_pos_ >= plain_spill_.size()) {
+            plain_spill_.clear();
+            plain_spill_pos_ = 0;
+        }
+        out_got = take;
+        return true;
+    }
     for (;;) {
-        size_t avail = wire_tail_ - wire_head_;
+        const size_t avail = wire_tail_ - wire_head_;
         if (avail < kRecordHeaderLen) {
-            if (wire_head_ >= wire_tail_) {
-                wire_head_ = 0;
-                wire_tail_ = 0;
+            if (!fill_wire_fd(fd, 128 * 1024)) return false;
+            continue;
+        }
+        uint8_t* rec0 = wire_.data() + wire_head_;
+        size_t body0 = 0;
+        if (!decode_header_checked(rec0, body0)) {
+            if (check_0rtt_first_hdr_) invalidate_0rtt_ticket();
+            return false;
+        }
+        check_0rtt_first_hdr_ = false;
+        const size_t total0 = kRecordHeaderLen + body0;
+        if (avail < total0) {
+            if (!fill_wire_fd(fd, 128 * 1024)) return false;
+            continue;
+        }
+        const size_t plen0 = body0 - kRecordTagLen;
+        if (plen0 > cap) {
+            wire_head_ += total0;
+            size_t dec_plen = 0;
+            if (!app_reader_.open_inplace(rec0, total0, dec_plen)) return false;
+            const size_t take = std::min(cap, dec_plen);
+            std::memcpy(dst, rec0 + kRecordHeaderLen, take);
+            if (dec_plen > take) {
+                plain_spill_.assign(rec0 + kRecordHeaderLen + take,
+                                    rec0 + kRecordHeaderLen + dec_plen);
+                plain_spill_pos_ = 0;
             }
-            if (wire_.capacity() < 128 * 1024) {
-                wire_.ensure_capacity(128 * 1024, wire_tail_);
-            }
-            ssize_t r = ::recv(fd, wire_.data() + wire_tail_,
-                               wire_.capacity() - wire_tail_, 0);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                return false;
-            }
-            if (r == 0) return false;
-            const size_t got = static_cast<size_t>(r);
-            if (xor_filter_.rx_active()) {
-                xor_filter_.rx_xor_inplace(wire_.data() + wire_tail_, got);
-            }
-            wire_tail_ += got;
-            avail = wire_tail_ - wire_head_;
+            out_got = take;
+            return true;
         }
         uint8_t* rec_ptrs[16];
         size_t rec_lens[16];
@@ -2108,47 +2193,18 @@ bool ClientSessionEngine::read_server_batch(int fd, uint8_t* dst, size_t cap,
             uint8_t* rec = wire_.data() + scan;
             size_t body_len = 0;
             if (!decode_header_checked(rec, body_len)) {
-                if (batch_cnt == 0) {
-                    if (check_0rtt_first_hdr_) invalidate_0rtt_ticket();
-                    return false;
-                }
+                if (batch_cnt == 0) return false;
                 break;
             }
-            check_0rtt_first_hdr_ = false;
             const size_t total = kRecordHeaderLen + body_len;
             if (left < total) break;
             const size_t plen = body_len - kRecordTagLen;
-            if (batch_cnt > 0 && est_plain + plen > cap) break;
-            if (plen > cap) break;
+            if (est_plain + plen > cap) break;
             rec_ptrs[batch_cnt] = rec;
             rec_lens[batch_cnt] = total;
             est_plain += plen;
             scan += total;
             ++batch_cnt;
-        }
-        if (batch_cnt == 0) {
-            if (wire_head_ > 0 && wire_.capacity() - wire_tail_ < kMaxRecordWireLen + 8) {
-                const size_t left = wire_tail_ - wire_head_;
-                std::memmove(wire_.data(), wire_.data() + wire_head_, left);
-                wire_head_ = 0;
-                wire_tail_ = left;
-            }
-            if (wire_.capacity() - wire_tail_ < kMaxRecordWireLen + 8) {
-                wire_.ensure_capacity(wire_.capacity() * 2, wire_tail_);
-            }
-            ssize_t r = ::recv(fd, wire_.data() + wire_tail_,
-                               wire_.capacity() - wire_tail_, 0);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                return false;
-            }
-            if (r == 0) return false;
-            const size_t got = static_cast<size_t>(r);
-            if (xor_filter_.rx_active()) {
-                xor_filter_.rx_xor_inplace(wire_.data() + wire_tail_, got);
-            }
-            wire_tail_ += got;
-            continue;
         }
         wire_head_ = scan;
         if (batch_cnt >= kParallelBatchMinRecords &&
@@ -2310,6 +2366,8 @@ void ClientSessionEngine::release_direct_buffers(bool keep_xor) noexcept {
     wire_.release();
     wire_head_ = 0;
     wire_tail_ = 0;
+    std::vector<uint8_t>().swap(plain_spill_);
+    plain_spill_pos_ = 0;
     write_scratch_.release();
     std::vector<uint8_t>().swap(stream_rx_buf_);
     if (!keep_xor) {
