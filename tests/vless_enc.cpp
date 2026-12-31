@@ -422,6 +422,175 @@ void test_replay_and_expired_ticket() {
     ::close(sp3[1]);
 }
 
+void test_max_frame_batch_read_and_zero_room_boundary() {
+    X25519Pair xp;
+    for (const char* mode : {"native", "random"}) {
+        std::string err;
+        enc::ParsedDecryption dec;
+        enc::ParsedEncryption en;
+        assert(enc::parse_decryption(
+            std::string("mlkem768x25519plus.") + mode + ".600s.100-35-35." + xp.priv_b64(),
+            dec, err));
+        assert(enc::parse_encryption(
+            std::string("mlkem768x25519plus.") + mode + ".1rtt.100-35-35." + xp.pub_b64(),
+            en, err));
+        auto srv_st = enc::ServerState::create(dec, err);
+        auto cli_st = enc::ClientState::create(en, err);
+        assert(srv_st && cli_st);
+
+        std::unique_ptr<enc::SessionEngine> srv;
+        std::unique_ptr<enc::ClientSessionEngine> cli;
+        int sfd = -1, cfd = -1;
+        assert(run_fd_handshake(srv_st, cli_st, srv, cli, sfd, cfd));
+
+        auto send_all_raw = [](int fd, const uint8_t* data, size_t len) {
+            size_t off = 0;
+            while (off < len) {
+                ssize_t w = ::send(fd, data + off, len - off, 0);
+                assert(w > 0);
+                off += static_cast<size_t>(w);
+            }
+        };
+
+        // 1. Max-size VLESS Encryption record: plen = 16624 (wire = 16645 > 16384)
+        //    read via `read_client_batch` and `read_server_batch` with `cap = 16384`
+        //    must NOT enter a buffer-doubling OOM loop or drop trailing spill bytes.
+        static constexpr size_t kMaxPlen = enc::kMaxWireBodyLen - enc::kRecordTagLen;  // 16624
+        std::vector<uint8_t> max_up(kMaxPlen), max_down(kMaxPlen);
+        for (size_t i = 0; i < kMaxPlen; ++i) {
+            max_up[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+            max_down[i] = static_cast<uint8_t>((i * 53 + 29) & 0xFF);
+        }
+
+        // Client -> Server: 2 back-to-back 16645-byte wire frames read with cap = 16384.
+        std::thread up_writer([&]() {
+            assert(cli->app_writer() != nullptr);
+            for (int r = 0; r < 2; ++r) {
+                std::vector<uint8_t> wire(enc::kMaxRecordWireLen);
+                enc::encode_header(wire.data(), max_up.size() + enc::kRecordTagLen);
+                assert(cli->app_writer()->seal_raw(
+                    wire.data() + enc::kRecordHeaderLen, max_up.data(),
+                    max_up.size(), wire.data(), enc::kRecordHeaderLen));
+                cli->tx_xor_inplace(wire.data(), wire.size());
+                send_all_raw(cfd, wire.data(), wire.size());
+            }
+        });
+        std::vector<uint8_t> got_up;
+        got_up.reserve(kMaxPlen * 2);
+        uint8_t cap16k[16384];
+        while (got_up.size() < kMaxPlen * 2) {
+            size_t got = 0;
+            assert(srv->read_client_batch(sfd, cap16k, sizeof(cap16k), got));
+            assert(got > 0 && got <= sizeof(cap16k));
+            got_up.insert(got_up.end(), cap16k, cap16k + got);
+        }
+        up_writer.join();
+        assert(got_up.size() == kMaxPlen * 2);
+        assert(std::memcmp(got_up.data(), max_up.data(), kMaxPlen) == 0);
+        assert(std::memcmp(got_up.data() + kMaxPlen, max_up.data(), kMaxPlen) == 0);
+        assert(srv->client_wire_buf().capacity() <= 128 * 1024 + 64);
+
+        // Server -> Client: 2 back-to-back 16645-byte wire frames read with cap = 16384.
+        std::thread down_writer([&]() {
+            assert(srv->app_writer() != nullptr);
+            for (int r = 0; r < 2; ++r) {
+                std::vector<uint8_t> wire(enc::kMaxRecordWireLen);
+                enc::encode_header(wire.data(), max_down.size() + enc::kRecordTagLen);
+                assert(srv->app_writer()->seal_raw(
+                    wire.data() + enc::kRecordHeaderLen, max_down.data(),
+                    max_down.size(), wire.data(), enc::kRecordHeaderLen));
+                if (srv->xor_filter().tx_active()) {
+                    srv->xor_filter().tx_xor_inplace(wire.data(), wire.size());
+                }
+                send_all_raw(sfd, wire.data(), wire.size());
+            }
+        });
+        std::vector<uint8_t> got_down;
+        got_down.reserve(kMaxPlen * 2);
+        while (got_down.size() < kMaxPlen * 2) {
+            size_t got = 0;
+            assert(cli->read_server_batch(cfd, cap16k, sizeof(cap16k), got));
+            assert(got > 0 && got <= sizeof(cap16k));
+            got_down.insert(got_down.end(), cap16k, cap16k + got);
+        }
+        down_writer.join();
+        assert(got_down.size() == kMaxPlen * 2);
+        assert(std::memcmp(got_down.data(), max_down.data(), kMaxPlen) == 0);
+        assert(std::memcmp(got_down.data() + kMaxPlen, max_down.data(), kMaxPlen) == 0);
+        ::close(sfd);
+        ::close(cfd);
+
+        // 2. Exact 128 KiB slab tail boundary (`0 < avail < 5` with `wire_tail_ == 131072`):
+        //    guards against calling `::recv(fd, ..., len=0)` and misinterpreting 0 as EOF!
+        assert(run_fd_handshake(srv_st, cli_st, srv, cli, sfd, cfd));
+        // Warm up ensure_peer_ready_fd and reset wire_head_/wire_tail_ to 0 via one record.
+        {
+            const uint8_t warm[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            assert(srv->write_client(sfd, warm, sizeof(warm)));
+            uint8_t wdst[64];
+            size_t wgot = 0;
+            assert(cli->read_server_batch(cfd, wdst, sizeof(wdst), wgot));
+            assert(wgot == sizeof(warm) && std::memcmp(wdst, warm, 8) == 0);
+        }
+        // Now `wire_` has capacity 131072 (128 KiB) and wire_head_ == wire_tail_ == 0.
+        // Seal 7 records of wire len 16384 (plen 16363) + 1 record of wire len 16381
+        // (plen 16360) = 131069 wire bytes, plus 3 bytes of record 9 = 131072 bytes!
+        std::vector<uint8_t> flight1;
+        flight1.reserve(131072);
+        size_t expected_f1_plain = 0;
+        for (int i = 0; i < 8; ++i) {
+            const size_t plen = (i < 7) ? 16363 : 16360;
+            std::vector<uint8_t> p(plen, static_cast<uint8_t>(0x20 + i));
+            std::vector<uint8_t> w(plen + enc::kRecordOverhead);
+            assert(srv->app_writer()->seal_into(w.data(), p.data(), p.size()) == w.size());
+            if (srv->xor_filter().tx_active()) {
+                srv->xor_filter().tx_xor_inplace(w.data(), w.size());
+            }
+            flight1.insert(flight1.end(), w.begin(), w.end());
+            expected_f1_plain += plen;
+        }
+        assert(flight1.size() == 131069);
+
+        std::vector<uint8_t> rec9_plain(1024, 0xEE);
+        std::vector<uint8_t> rec9_wire(1024 + enc::kRecordOverhead);
+        assert(srv->app_writer()->seal_into(rec9_wire.data(), rec9_plain.data(),
+                                            rec9_plain.size()) == rec9_wire.size());
+        if (srv->xor_filter().tx_active()) {
+            srv->xor_filter().tx_xor_inplace(rec9_wire.data(), rec9_wire.size());
+        }
+        flight1.insert(flight1.end(), rec9_wire.begin(), rec9_wire.begin() + 3);
+        assert(flight1.size() == 131072);
+
+        std::atomic<bool> drained_f1{false};
+        std::thread boundary_sender([&]() {
+            send_all_raw(sfd, flight1.data(), flight1.size());
+            while (!drained_f1.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            send_all_raw(sfd, rec9_wire.data() + 3, rec9_wire.size() - 3);
+        });
+
+        std::vector<uint8_t> big_out(256 * 1024);
+        size_t f1_done = 0;
+        while (f1_done < expected_f1_plain) {
+            size_t got = 0;
+            assert(cli->read_server_batch(cfd, big_out.data() + f1_done,
+                                          big_out.size() - f1_done, got));
+            f1_done += got;
+        }
+        assert(f1_done == expected_f1_plain);
+        drained_f1.store(true, std::memory_order_release);
+
+        size_t rec9_got = 0;
+        assert(cli->read_server_batch(cfd, big_out.data(), big_out.size(), rec9_got));
+        assert(rec9_got == rec9_plain.size());
+        assert(std::memcmp(big_out.data(), rec9_plain.data(), rec9_plain.size()) == 0);
+        boundary_sender.join();
+        ::close(sfd);
+        ::close(cfd);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -430,6 +599,7 @@ int main() {
     test_enc_aead_and_parallel();
     test_handshakes_and_chains();
     test_replay_and_expired_ticket();
+    test_max_frame_batch_read_and_zero_room_boundary();
     std::printf("vless_enc tests ok\n");
     return 0;
 }

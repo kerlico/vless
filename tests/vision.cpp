@@ -5,10 +5,12 @@
 
 #include "vision.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 
 using namespace kerlico::vless::vision;
 
@@ -327,6 +329,164 @@ int main() {
         assert(recovered == plain_bulk);
         writer.release_buffers();
         reader.release_buffers();
+    }
+
+    // Concurrent & interleaved bidirectional TLS record parsing on a single
+    // `VisionCodec` instance: fragmented `<6B` ClientHello headers and body chunks
+    // on `push_wire` MUST NEVER corrupt fragmented `<6B` / mid-marker ServerHello
+    // reassembly on `seal_write` (or vice versa across concurrent threads).
+    {
+        std::vector<uint8_t> client_hello = {0x16, 0x03, 0x01, 0x00, 0x30, 0x01};
+        client_hello.resize(5 + 0x30, 0x11);
+
+        std::vector<uint8_t> server_hello = {0x16, 0x03, 0x03, 0x00, 0x4a, 0x02};
+        server_hello.resize(79, 0);
+        server_hello[44] = 0x13;
+        server_hello[45] = 0x01;
+        const uint8_t marker[] = {0x00, 0x2b, 0x00, 0x02, 0x03, 0x04};
+        std::memcpy(server_hello.data() + 60, marker, sizeof(marker));
+
+        std::vector<uint8_t> app_rec(5 + 64, 0x7A);
+        app_rec[0] = 0x17;
+        app_rec[1] = 0x03;
+        app_rec[2] = 0x03;
+        app_rec[3] = 0x00;
+        app_rec[4] = 64;
+
+        // 1. Deterministic worst-case interleave on server-side VisionCodec:
+        //    3B ClientHello peek on read -> 3B ServerHello peek on write ->
+        //    40B ServerHello partial body on write -> remaining ClientHello on read ->
+        //    remaining ServerHello on write -> inner TLS 1.3 ApplicationData on write.
+        {
+            VisionCodec peer_client(uuid);
+            VisionCodec server_codec(uuid);
+
+            bool sw = false;
+            auto ch_part1 = peer_client.seal_write(client_hello.data(), 3, sw);
+            auto ch_part2 = peer_client.seal_write(client_hello.data() + 3,
+                                                   client_hello.size() - 3, sw);
+
+            bool sr = false;
+            server_codec.push_wire(ch_part1.data(), ch_part1.size(), sr);
+            assert(!sr);
+
+            auto sh_w1 = server_codec.seal_write(server_hello.data(), 3, sw);
+            assert(!sw);
+            auto sh_w2 = server_codec.seal_write(server_hello.data() + 3, 40, sw);
+            assert(!sw);
+
+            // Interleave remaining ClientHello on read while ServerHello is mid-record!
+            server_codec.push_wire(ch_part2.data(), ch_part2.size(), sr);
+            assert(!sr);
+
+            auto sh_w3 = server_codec.seal_write(server_hello.data() + 43,
+                                                 server_hello.size() - 43, sw);
+            assert(!sw);
+            assert(server_codec.is_tls());
+            assert(server_codec.is_xtls_enabled());
+
+            // Next ApplicationData record on write MUST switch to kCommandDirect!
+            auto app_w = server_codec.seal_write(app_rec.data(), app_rec.size(), sw);
+            assert(sw);
+
+            // Feed server's downlink frames into `peer_client` while `peer_client`
+            // also writes its own ApplicationData record.
+            peer_client.push_wire(sh_w1.data(), sh_w1.size(), sr);
+            peer_client.push_wire(sh_w2.data(), sh_w2.size(), sr);
+            peer_client.push_wire(sh_w3.data(), sh_w3.size(), sr);
+            assert(peer_client.is_xtls_enabled());
+            peer_client.push_wire(app_w.data(), app_w.size(), sr);
+            assert(sr);
+
+            bool cli_sw = false;
+            (void)peer_client.seal_write(app_rec.data(), app_rec.size(), cli_sw);
+            assert(cli_sw);
+        }
+
+        // 2. Multi-threaded concurrent uplink `push_wire` + downlink `seal_write`
+        //    on shared `VisionCodec` instances across 64 iterations.
+        for (int iter = 0; iter < 64; ++iter) {
+            VisionCodec srv(uuid);
+            VisionCodec cli(uuid);
+
+            bool dummy_sw = false;
+            std::vector<uint8_t> ch_framed;
+            // Split ClientHello across 2..4 fragments (including <6B initial header).
+            const size_t first_ch = 2 + (iter % 5);  // 2..6B initial slice
+            {
+                auto b0 = cli.seal_write(client_hello.data(), first_ch, dummy_sw);
+                ch_framed.insert(ch_framed.end(), b0.begin(), b0.end());
+                const size_t rem = client_hello.size() - first_ch;
+                const size_t mid = rem / 2;
+                auto b1 = cli.seal_write(client_hello.data() + first_ch, mid, dummy_sw);
+                ch_framed.insert(ch_framed.end(), b1.begin(), b1.end());
+                auto b2 = cli.seal_write(client_hello.data() + first_ch + mid,
+                                         rem - mid, dummy_sw);
+                ch_framed.insert(ch_framed.end(), b2.begin(), b2.end());
+            }
+
+            std::atomic<bool> start_race{false};
+            std::vector<uint8_t> sh_framed;
+            bool srv_direct = false;
+
+            std::thread rx_thr([&]() {
+                while (!start_race.load(std::memory_order_acquire)) {}
+                for (size_t off = 0; off < ch_framed.size();) {
+                    const size_t step = std::min<size_t>(1 + (off + iter) % 13,
+                                                         ch_framed.size() - off);
+                    bool sr = false;
+                    srv.push_wire(ch_framed.data() + off, step, sr);
+                    assert(!sr);
+                    off += step;
+                }
+            });
+
+            std::thread tx_thr([&]() {
+                while (!start_race.load(std::memory_order_acquire)) {}
+                for (size_t off = 0; off < server_hello.size();) {
+                    const size_t step = std::min<size_t>(3 + (off + iter) % 11,
+                                                         server_hello.size() - off);
+                    bool sw = false;
+                    auto blk = srv.seal_write(server_hello.data() + off, step, sw);
+                    assert(!sw);
+                    sh_framed.insert(sh_framed.end(), blk.begin(), blk.end());
+                    off += step;
+                }
+                auto app_blk = srv.seal_write(app_rec.data(), app_rec.size(), srv_direct);
+                sh_framed.insert(sh_framed.end(), app_blk.begin(), app_blk.end());
+            });
+
+            start_race.store(true, std::memory_order_release);
+            rx_thr.join();
+            tx_thr.join();
+
+            assert(srv.is_xtls_enabled());
+            assert(srv_direct);
+
+            std::vector<uint8_t> got_ch;
+            uint8_t buf[256];
+            while (srv.has_plain()) {
+                size_t n = srv.pop_plain(buf, sizeof(buf));
+                got_ch.insert(got_ch.end(), buf, buf + n);
+            }
+            assert(got_ch == client_hello);
+
+            // Also race client `push_wire(sh_framed)` against client `seal_write`.
+            bool cli_read_direct = false;
+            for (size_t off = 0; off < sh_framed.size();) {
+                const size_t step = std::min<size_t>(5 + (off + iter) % 17,
+                                                     sh_framed.size() - off);
+                bool sr = false;
+                cli.push_wire(sh_framed.data() + off, step, sr);
+                cli_read_direct = cli_read_direct || sr;
+                off += step;
+            }
+            assert(cli.is_xtls_enabled());
+            assert(cli_read_direct);
+            bool cli_write_direct = false;
+            (void)cli.seal_write(app_rec.data(), app_rec.size(), cli_write_direct);
+            assert(cli_write_direct);
+        }
     }
 
     std::printf("vision protocol tests ok\n");

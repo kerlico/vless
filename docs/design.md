@@ -67,7 +67,7 @@ VLESS request (after the outer carrier is established): `[version][uuid 16B][add
 
 REALITY rides on a genuine TLS 1.3 ClientHello: the client's X25519(X25519MLKEM768) share carries the sealed auth (`session_id` = AES-256-GCM over the auth data), shortId padding rides the session id field, and the certificate is an X.509 Ed25519 whose signature bytes carry an HMAC-SHA512. The server answers with a real TLS 1.3 handshake driven by `tls13.cpp`; on auth failure it proxies the whole connection to `dest` unchanged.
 
-Vision framing (Xray `proxy/proxy.go` semantics): the first payload block is padded and UUID-stripped; after inner TLS 1.3 is detected the direction switches to `kCommandDirect` (raw passthrough), otherwise large plain blocks are sent with `kCommandEnd` padding and the codec is released immediately.
+Vision framing (Xray `proxy/proxy.go` semantics): the first payload block is padded and UUID-stripped; after inner TLS 1.3 is detected the direction switches to `kCommandDirect` (raw passthrough), otherwise large plain blocks are sent with `kCommandEnd` padding and the codec is released immediately. `VisionCodec` keeps independent `TrafficState` reassembly buffers for read and write so concurrent bidirectional TLS handshakes cannot mix split `< 6 B` headers or fragmented `ServerHello` records across directions, while sharing the monotonic `is_tls`, `is_tls12_or_above` and `enable_xtls` capability latches once detected.
 
 `VLESS Encryption` (`mlkem768x25519plus`) wraps streams in TLS-shaped records `[23, 3, 3, BE16(len + 16)][ciphertext][tag 16B]` (`21 B` overhead, no inner content-type byte, up to `16,384 B` plaintext per record). Key derivation uses raw-context BLAKE3 (`blake3_hasher_init_derive_key_raw`) with `AES-256-GCM` when hardware AES is present (client) or `ChaCha20-Poly1305` fallback (server flips on the first `18 B` encrypted length). In `random` mode (`xor_mode == 2`), `HeaderXorFilter` applies AES-256-CTR (`DeriveKey("VLESS", key)`) across 5-byte record headers.
 
@@ -154,7 +154,7 @@ flowchart LR
     SM --> SP
 ```
 
-Details and measured effects: [optimization.md §6](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) (io_uring dual backend §6.4, SOCKHASH §6.6, socket baselines §6.5) and §7.4–§7.5 for the measured baselines. On Linux 6.x, `VlessProactorUring` uses raw descriptors rather than `IORING_REGISTER_FILES` so long-lived multishot `POLL_ADD`/`RECV` operations never pin `io_rsrc_node` epochs on `ctx->rsrc_ref_list`, and `del_fd()` submits queued cancellations immediately. CommandMux/XUDP caps per-session `udp_legs` at `512` and shared `fullcone_legs` at `2048` (sweeping closed entries before rejecting new targets).
+Details and measured effects: [optimization.md §6](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) (io_uring dual backend §6.4, SOCKHASH §6.6, socket baselines §6.5) and §7.4–§7.5 for the measured baselines. On Linux 6.x, `VlessProactorUring` uses raw descriptors rather than `IORING_REGISTER_FILES` so long-lived multishot `POLL_ADD`/`RECV` operations never pin `io_rsrc_node` epochs on `ctx->rsrc_ref_list`, and `del_fd()` submits queued cancellations immediately. CommandMux/XUDP caps per-session `udp_legs` at `512` and shared `fullcone_legs` at `2048` (sweeping closed entries before rejecting new targets). Adopted CommandMux/XUDP downlink callbacks enqueue frames into a bounded per-carrier `ContiguousByteRing` flushed by a dedicated 256 KiB carrier writer thread (pausing `target_fd_` reads above `1 MiB`, resuming at `256 KiB`, dropping lossy UDP above `2 MiB`, and aborting at `8 MiB`), so a stalled Mux client never blocks a shared `VlessRelayShard` thread.
 
 ### Relay worker notifications
 
@@ -205,7 +205,7 @@ When both peers fill their send buffers, each reader must keep consuming DATA fo
 
 Each H2 connection adds one control worker to its reader, regardless of stream count. It requests a 256 KiB pthread stack and holds at most 16 KiB of pending control bytes plus 16 KiB in flight. At 1,000 connections this adds 1,000 threads, 250 MiB of requested stack space and at most 31.25 MiB of control payload, excluding allocator and thread overhead. Stack reservations do not measure resident memory.
 
-Queue overflow, failed output, peer EOF and shutdown interrupt the transport and wake waiters. A receive window violation allows up to 100 ms for the terminal `GOAWAY(FLOW_CONTROL_ERROR)` to flush before interrupting a blocked writer. The workers retain the connection state until they exit, including when a close callback releases the last stream.
+Queue overflow, failed output, peer EOF and shutdown interrupt the transport and wake waiters. A receive window violation allows up to 100 ms for the terminal `GOAWAY(FLOW_CONTROL_ERROR)` to flush before interrupting a blocked writer. `HEADERS` blocks (including single-frame `END_HEADERS`) are capped at `128 KiB` compressed and `128 KiB` decoded RFC 9113 header list size (`256` fields) during HPACK decoding; pre-accept `RST_STREAM` frames are pruned from `accept_queue` with a `256`-stream Rapid-Reset cutoff (`GOAWAY(ENHANCE_YOUR_CALM)`), and unacknowledged `DirectDataSink` bytes are tracked per stream so canceling, resetting or clearing an aborted stream replenishes `conn_recv_window` on stream `0`. In split XHTTP modes, `stream-up` registers a stream close callback and enforces `xhttp_pairing_timeout_ms` while unpaired, and `packet-up` bounds pre-auth buffered bytes (`<= 2 MiB` per session, `<= 16 MiB` global, `<= 256` unauthenticated lanes) until VLESS account lookup succeeds even if `GET` has already claimed downlink. The workers retain the connection state until they exit, including when a close callback releases the last stream.
 
 ## 7. Configuration
 
@@ -240,7 +240,7 @@ Landing `settings`:
 
 ## 8. Security notes
 
-- Auth order: AES-256-GCM unseal, time window (`kMaxTimeDiffSec`), shortId set membership, then the anti-replay filter (`RealityReplayFilter`, 16 shards × 4096 entries, FIFO ring + flat hash). Any failure routes the connection to `dest` — indistinguishable from a real TLS handshake with dest, never a reset.
+- Auth order: AES-256-GCM unseal, time window (`kMaxTimeDiffSec`), shortId set membership, then the anti-replay filter (`RealityReplayFilter`, 16 shards × 4096 entries, FIFO ring + flat hash). Any failure routes the connection to `dest` — indistinguishable from a real TLS handshake with dest, never a reset. Unauthenticated fallback relays are capped at `16` concurrent sessions with a `15 s` idle and socket-write deadline so fallback probes cannot exhaust `worker_pool_`.
 - The replay filter is checked only after all cheaper checks pass, and a replay falls back to dest (it does not count as an auth win).
 - `VLESS Encryption` rejects X25519 peer shares with the high bit set (`> 127`), stores 0-RTT tickets in 16 `alignas(64)` shards (FIFO `1024/shard`, lazy `60 s` expiry sweeps, inline 8-slot `nfsKey` replay sets spilling to a `FlatHashMap` capped at `4096`), and returns `1279..2278 B` random noise failing `DecodeHeader` on expired/unknown tickets so clients automatically invalidate their ticket and fall back to 1-RTT.
 - Landing credentials (`uuid`, `publicKey`, `shortId`, `encryption`) and inbound `decryption` keys never appear in logs, the API or error messages.
@@ -250,13 +250,13 @@ Landing `settings`:
 | Test | Covers |
 |---|---|
 | `vless` | request / response codec vs Xray-core wire format, standard and custom UUIDv5 |
-| `vless_enc` | `mlkem768x25519plus` parsers and secret hygiene, raw-context BLAKE3 KDF, `HeaderCtr` / `HeaderXorFilter` 1-byte fragmentation, `EncAead` parallel `*_at_seq`, 1-RTT/0-RTT & dual-key chains, replay rejection, expired-ticket noise recovery, X25519 high-bit rejection |
-| `vision` | pad/unpad roundtrip, UUID stripping, command semantics, TLS 1.3 detection, defragmentation |
+| `vless_enc` | `mlkem768x25519plus` parsers and secret hygiene, raw-context BLAKE3 KDF, `HeaderCtr` / `HeaderXorFilter` 1-byte fragmentation, `EncAead` parallel `*_at_seq`, 1-RTT/0-RTT & dual-key chains, replay rejection, expired-ticket noise recovery, X25519 high-bit rejection, max-size (`16,645 B` wire) batch read spill and `128 KiB` slab-tail compaction |
+| `vision` | pad/unpad roundtrip, UUID stripping, command semantics, TLS 1.3 detection, defragmentation, concurrent bidirectional TLS handshake parsing |
 | `reality` | ClientHello parsing (X25519MLKEM768 0x11ec and X25519 0x001d), key derivation, sealed session_id, shortId, X.509 Ed25519 HMAC cert |
 | `tls13` | RFC 8446 §5.3/§7.1/§7.3 key schedule, Finished, RecordCipher across 0x1301/0x1302/0x1303 |
-| `xhttp_duplex` | In-memory blocked DATA writes, FIFO credit and ACK delivery, peer EOF, queue overflow on reset, write failure, stream cancellation and the receive window limit |
+| `xhttp_duplex` | In-memory blocked DATA writes, FIFO credit and ACK delivery, peer EOF, queue overflow on reset, write failure, stream cancellation, receive window limit, single-frame `END_HEADERS` / HPACK bomb rejection, Rapid-Reset flood cutoff, and aborted `DirectDataSink` `conn_recv_window` replenishment |
 | `vless_relay_wake` | TCP uplink resumption after a batch flush, a post during the pipe drain, a subsequent independent wake, mixed task and session bursts, reentrant owner shutdown and startup retry after descriptor exhaustion |
-| `vless_e2e` | inbound ↔ landing over a real TLS 1.3 dest: Vision `kCommandDirect` splice, fallback, UDP/XUDP, custom UUID, IPv6, replay, backpressure (A1c), 4 MiB bulk (A1b), `VLESS Encryption` `native`/`xorpub`/`random` × `1rtt`/`0rtt` + `Outbound::dispatch` + `CommandMux` (D1), layered `REALITY + TCP + VLESS Encryption` (D2), and `XHTTP + REALITY/h2c + VLESS Encryption` (D3) |
+| `vless_e2e` | inbound ↔ landing over a real TLS 1.3 dest: Vision `kCommandDirect` splice, fallback, UDP/XUDP, custom UUID, IPv6, replay, backpressure (A1c), 4 MiB bulk (A1b), `VLESS Encryption` `native`/`xorpub`/`random` × `1rtt`/`0rtt` + `Outbound::dispatch` + `CommandMux` (D1), layered `REALITY + TCP + VLESS Encryption` (D2), `XHTTP + REALITY/h2c + VLESS Encryption` (D3), and review-hardening regressions (`StreamUp` reset/timeout, pre-auth `PacketUp` cap, stalled Mux shard isolation, landing `abort()`, fallback concurrency cap) |
 
 ## 10. Performance
 

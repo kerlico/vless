@@ -108,6 +108,10 @@ public:
         return writer_padding_.load(std::memory_order_acquire);
     }
 
+    // Thread-safe directional TLS detection queries.
+    bool is_tls() const noexcept;
+    bool is_xtls_enabled() const noexcept;
+
     // Seals an outbound payload buffer into one or more Vision blocks (or raw
     // bytes once Vision padding has ended in the write direction).
     // Note: ALL returned bytes MUST be sent through the outer TLS 1.3 layer;
@@ -142,7 +146,8 @@ private:
     void pump(bool& switch_outer_read_direct);
 
     mutable std::mutex filter_mutex_;
-    TrafficState state_;
+    TrafficState read_state_;   // incoming direction (uplink on server, downlink on client)
+    TrafficState write_state_;  // outgoing direction (downlink on server, uplink on client)
 
     // Reader state (accessed only by the uplink/read thread).
     std::vector<uint8_t> inbox_;

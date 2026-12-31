@@ -290,7 +290,17 @@ bool is_complete_record(const uint8_t* data, size_t length) {
 // ------------------------------------------------------------ VisionCodec ---
 
 VisionCodec::VisionCodec(const std::array<uint8_t, 16>& user_uuid)
-    : state_(user_uuid) {}
+    : read_state_(user_uuid), write_state_(user_uuid) {}
+
+bool VisionCodec::is_tls() const noexcept {
+    std::lock_guard<std::mutex> lock(filter_mutex_);
+    return read_state_.is_tls || write_state_.is_tls;
+}
+
+bool VisionCodec::is_xtls_enabled() const noexcept {
+    std::lock_guard<std::mutex> lock(filter_mutex_);
+    return read_state_.enable_xtls || write_state_.enable_xtls;
+}
 
 bool VisionCodec::has_plain() const {
     return plain_cursor_ < plain_.size();
@@ -324,10 +334,14 @@ void VisionCodec::release_buffers() noexcept {
         plain_cursor_ = 0;
     }
     std::lock_guard<std::mutex> lock(filter_mutex_);
-    state_.server_hello_buf.clear();
-    state_.server_hello_buf.shrink_to_fit();
-    state_.header_peek_buf.clear();
-    state_.header_peek_buf.shrink_to_fit();
+    read_state_.server_hello_buf.clear();
+    read_state_.server_hello_buf.shrink_to_fit();
+    read_state_.header_peek_buf.clear();
+    read_state_.header_peek_buf.shrink_to_fit();
+    write_state_.server_hello_buf.clear();
+    write_state_.server_hello_buf.shrink_to_fit();
+    write_state_.header_peek_buf.clear();
+    write_state_.header_peek_buf.shrink_to_fit();
 }
 
 void VisionCodec::push_wire(const uint8_t* data, size_t length,
@@ -368,7 +382,7 @@ void VisionCodec::pump(bool& switch_outer_read_direct) {
         if (rem_cmd_ < 0 && rem_content_ < 0 && rem_pad_ < 0) {
             // First Vision block starts with 16-byte UUID + 5-byte block header.
             if (avail() < 21) return;
-            if (std::memcmp(ptr(), state_.user_uuid.data(), 16) == 0) {
+            if (std::memcmp(ptr(), read_state_.user_uuid.data(), 16) == 0) {
                 advance(16);
                 rem_cmd_ = 5;
             } else {
@@ -400,8 +414,8 @@ void VisionCodec::pump(bool& switch_outer_read_direct) {
             size_t take = std::min(avail(), static_cast<size_t>(rem_content_));
             {
                 std::lock_guard<std::mutex> lock(filter_mutex_);
-                if (state_.packets_to_filter > 0) {
-                    filter_tls(ptr(), take, state_);
+                if (read_state_.packets_to_filter > 0) {
+                    filter_tls(ptr(), take, read_state_);
                 }
             }
             plain_.insert(plain_.end(), ptr(), ptr() + take);
@@ -467,7 +481,7 @@ void VisionCodec::seal_write_into(const uint8_t* plain, size_t length,
         bool is_tls = false;
         {
             std::lock_guard<std::mutex> lock(filter_mutex_);
-            is_tls = state_.is_tls;
+            is_tls = write_state_.is_tls || read_state_.is_tls;
         }
         bool include_uuid = !uuid_written_;
         uuid_written_ = true;
@@ -478,7 +492,7 @@ void VisionCodec::seal_write_into(const uint8_t* plain, size_t length,
         }
         out_len = prefix_len + pad_write_to(dst + prefix_len, kCommandContinue,
                                             nullptr, 0, include_uuid,
-                                            state_.user_uuid, is_tls);
+                                            write_state_.user_uuid, is_tls);
         return;
     }
 
@@ -498,27 +512,41 @@ void VisionCodec::seal_write_into(const uint8_t* plain, size_t length,
     int packets_left = 0;
     {
         // Filter chunk 0 first (matching Xray ReshapeMultiBuffer(8171) +
-        // XtlsFilterTls). If chunk 0 indicates inner TLS (or inner TLS was
-        // already detected) and a large fragmented ServerHello spans >8171B,
-        // filter remaining chunks immediately; otherwise for plain non-TLS
-        // streams, filter per chunk in the chunk loop below so bulk >64 KiB
-        // plain writes emit kCommandEnd on chunk 8 instead of padding 8 full writes!
+        // XtlsFilterTls) on `write_state_` so concurrent `push_wire()` calls
+        // on `read_state_` never corrupt fragmented ServerHello or <6B peek
+        // headers. Monotonic session TLS capabilities (`is_tls`,
+        // `is_tls12_or_above`, `enable_xtls`) combine across both directions.
         std::lock_guard<std::mutex> lock(filter_mutex_);
-        if (state_.packets_to_filter > 0) {
+        const bool was_is_tls = write_state_.is_tls || read_state_.is_tls;
+        uint8_t saved_peek[6]{};
+        size_t saved_peek_len = 0;
+        if (!was_is_tls && !write_state_.header_peek_buf.empty() &&
+            write_state_.header_peek_buf.size() <= 5) {
+            saved_peek_len = write_state_.header_peek_buf.size();
+            std::memcpy(saved_peek, write_state_.header_peek_buf.data(),
+                        saved_peek_len);
+        }
+        if (write_state_.packets_to_filter > 0) {
             const size_t take0 = std::min(kMaxChunkContent, length);
-            filter_tls(plain, take0, state_);
-            if (state_.is_tls) {
-                for (size_t idx = 1; idx < num_chunks && state_.packets_to_filter > 0; ++idx) {
+            filter_tls(plain, take0, write_state_);
+            if (write_state_.is_tls || read_state_.is_tls) {
+                for (size_t idx = 1; idx < num_chunks && write_state_.packets_to_filter > 0; ++idx) {
                     const size_t off = idx * kMaxChunkContent;
                     const size_t take = std::min(kMaxChunkContent, length - off);
-                    filter_tls(plain + off, take, state_);
+                    filter_tls(plain + off, take, write_state_);
                 }
             }
         }
-        is_tls = state_.is_tls;
-        is_tls12 = state_.is_tls12_or_above;
-        enable_xtls = state_.enable_xtls;
-        packets_left = state_.packets_to_filter;
+        is_tls = write_state_.is_tls || read_state_.is_tls;
+        is_tls12 = write_state_.is_tls12_or_above || read_state_.is_tls12_or_above;
+        enable_xtls = write_state_.enable_xtls || read_state_.enable_xtls;
+        packets_left = write_state_.packets_to_filter;
+        if (!was_is_tls && is_tls && saved_peek_len > 0 &&
+            writer_rec_hdr_len_ == 0 && writer_rec_rem_ == 0 &&
+            !writer_tls_desynced_) {
+            std::memcpy(writer_rec_hdr_, saved_peek, saved_peek_len);
+            writer_rec_hdr_len_ = saved_peek_len;
+        }
     }
 
     auto emit_range = [&](size_t seal_len, uint8_t final_cmd) {
@@ -531,7 +559,7 @@ void VisionCodec::seal_write_into(const uint8_t* plain, size_t length,
             uuid_written_ = true;
             const bool long_pad = is_tls && (cmd == kCommandContinue);
             out_len += pad_write_to(dst + out_len, cmd, plain + off, take,
-                                    include_uuid, state_.user_uuid, long_pad);
+                                    include_uuid, write_state_.user_uuid, long_pad);
         }
         if (final_cmd != kCommandContinue) {
             writer_padding_.store(false, std::memory_order_release);
@@ -646,20 +674,20 @@ void VisionCodec::seal_write_into(const uint8_t* plain, size_t length,
         const uint8_t* cdata = plain + off;
         if (idx > 0 && packets_left > 0) {
             std::lock_guard<std::mutex> lock(filter_mutex_);
-            if (state_.packets_to_filter > 0) {
-                filter_tls(cdata, take, state_);
+            if (write_state_.packets_to_filter > 0) {
+                filter_tls(cdata, take, write_state_);
             }
-            is_tls = state_.is_tls;
-            is_tls12 = state_.is_tls12_or_above;
-            enable_xtls = state_.enable_xtls;
-            packets_left = state_.packets_to_filter;
+            is_tls = write_state_.is_tls || read_state_.is_tls;
+            is_tls12 = write_state_.is_tls12_or_above || read_state_.is_tls12_or_above;
+            enable_xtls = write_state_.enable_xtls || read_state_.enable_xtls;
+            packets_left = write_state_.packets_to_filter;
         }
         const uint8_t cmd = command_for(cdata, take);
         const bool include_uuid = !uuid_written_;
         uuid_written_ = true;
         const bool long_pad = is_tls && (cmd == kCommandContinue);
         out_len += pad_write_to(dst + out_len, cmd, cdata, take,
-                                include_uuid, state_.user_uuid, long_pad);
+                                include_uuid, write_state_.user_uuid, long_pad);
 
         if (cmd != kCommandContinue) {
             writer_padding_.store(false, std::memory_order_release);
