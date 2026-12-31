@@ -2,6 +2,7 @@
 
 #include "vless.hpp"
 #include "mux_writer.hpp"
+#include "pending_bytes.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -11,6 +12,28 @@
 #include <vector>
 
 using namespace kerlico::vless;
+
+static void test_landing_datagram_reads() {
+    kerlico::vless_detail::ContiguousByteBuffer pending;
+    const uint8_t input[] = {0, 0, 0, 3, 4, 5, 6, 0, 1, 7};
+    uint8_t out[2]{};
+    for (size_t split = 0; split < 7; ++split) {
+        pending.append(input, split);
+        assert(pending.pop_datagram(out, sizeof(out)) == 0);
+        pending.append(input + split, sizeof(input) - split);
+        assert(pending.pop_datagram(out, sizeof(out)) == 2);
+        assert(out[0] == 4 && out[1] == 5);
+        // Truncating one datagram cannot consume the next length prefix.
+        assert(pending.pop_datagram(out, sizeof(out)) == 1 && out[0] == 7);
+        assert(pending.empty());
+    }
+
+    pending.append(input, sizeof(input));
+    assert(pending.pop(out, sizeof(out)) == 2);
+    pending.replace({0, 1, 8});
+    assert(pending.pop_datagram(out, sizeof(out)) == 1 && out[0] == 8);
+    assert(pending.empty());
+}
 
 static void test_mux_writer_lifetime() {
     struct Sink final : kerlico::InboundStream {
@@ -53,6 +76,7 @@ static void test_mux_writer_lifetime() {
 }
 
 int main() {
+    test_landing_datagram_reads();
     test_mux_writer_lifetime();
     // UUID parsing: dashed, plain, Xray custom string UUIDv5, and invalid forms.
     auto dashed = parse_uuid("b831381d-6324-4d53-ad4f-8cda48b30811");

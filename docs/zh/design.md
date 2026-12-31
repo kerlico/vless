@@ -55,7 +55,7 @@ flowchart TB
 | `src/inbound_state.hpp` | 工作线程共享的 `VlessInbound::Impl` 私有状态，包括账户快照、XHTTP 通道和全锥形 UDP 转发路径 |
 | `src/transport.cpp/.hpp` | 落地和 REALITY 目标共用的套接字设置、端点解析及连接函数 |
 | `src/landing.cpp` | `make_vless_landing` 和客户端 TCP、XHTTP、XUDP 流。同一落地的连续拨号共享票据状态。 |
-| `src/pending_bytes.hpp` | `ContiguousByteBuffer` 保存跨帧读取时尚未消费的字节。 |
+| `src/pending_bytes.hpp` | `ContiguousByteBuffer` 为 TCP 与 XHTTP 保存未读字节，分层流也使用该缓冲区。`pop_datagram` 保留不完整的帧、跳过空帧。即使目标缓冲区较小，也会消费整个数据报。 |
 | `src/server_stream.hpp` | TCP 和分帧入站流的工厂接口，定义接管时的所有权转移 |
 | `src/tcp_stream.cpp` | `VlessServerTcpStream` 将连接适配为 SDK 流，并按顺序把缓冲数据转交分片。 |
 | `src/tcp_relay.hpp` | `VlessTcpReactorSession` 管理套接字对、待写数据、监听事件和半关闭状态。 |
@@ -284,7 +284,7 @@ flowchart TB
 
 | 测试 | 覆盖范围 |
 |---|---|
-| `vless` | 与 Xray-core 报文格式对照请求及响应编解码，标准 UUID 和自定义 UUIDv5，复用写队列排空与线程退出 |
+| `vless` | 与 Xray-core 报文格式对照请求及响应编解码，标准 UUID 和自定义 UUIDv5，分段与合并到达的 UDP 帧、短读、复用写队列排空与线程退出 |
 | `vless_enc` | `mlkem768x25519plus` 解析和密钥保密、原始上下文 BLAKE3 KDF、`HeaderCtr` / `HeaderXorFilter` 单字节分片、`EncAead` 并行 `*_at_seq`、1-RTT/0-RTT 与双密钥链、重放拒绝、过期票据噪声恢复、X25519 最高位检查、最大报文（`16,645 B`）批量读取溢出和 `128 KiB` 缓冲区尾部整理 |
 | `vision` | 填充与去填充往返、移除 UUID、命令语义、TLS 1.3 检测、分片重组和并发双向 TLS 握手解析 |
 | `reality` | ClientHello 解析（X25519MLKEM768 0x11ec 和 X25519 0x001d）、密钥派生、加密的 session_id、shortId、X.509 Ed25519 HMAC 证书 |

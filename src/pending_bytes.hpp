@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace kerlico::vless_detail {
@@ -21,6 +22,31 @@ struct ContiguousByteBuffer {
     void clear() noexcept {
         buf.clear();
         pos = 0;
+    }
+
+    void replace(std::vector<uint8_t> bytes) noexcept {
+        buf = std::move(bytes);
+        pos = 0;
+    }
+
+    // A short read discards the rest of that datagram. Keep an incomplete
+    // frame intact and skip empty frames so zero means more input is needed.
+    size_t pop_datagram(uint8_t* dst, size_t capacity) {
+        if (capacity == 0) return 0;
+        while (size() >= 2) {
+            const auto* header = data();
+            const size_t length = (size_t(header[0]) << 8) | header[1];
+            if (size() < 2 + length) break;
+            if (length == 0) {
+                consume(2);
+                continue;
+            }
+            const size_t take = std::min(length, capacity);
+            std::memcpy(dst, header + 2, take);
+            consume(2 + length);
+            return take;
+        }
+        return 0;
     }
 
     void append(const uint8_t* src, size_t len) {

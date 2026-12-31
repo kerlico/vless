@@ -113,8 +113,8 @@ public:
                 refresh_has_pending();
                 return take;
             }
-            if (raw_pending_pos_ < raw_pending_.size()) {
-                size_t take = pop_raw_pending(buffer, capacity);
+            if (!raw_pending_.empty()) {
+                size_t take = raw_pending_.pop(buffer, capacity);
                 refresh_has_pending();
                 return take;
             }
@@ -194,7 +194,7 @@ public:
                 size_t take = std::min(capacity, payload_len);
                 std::memcpy(buffer, payload, take);
                 if (payload_len > take) {
-                    append_raw_pending(payload + take, payload_len - take);
+                    raw_pending_.append(payload + take, payload_len - take);
                 }
                 refresh_has_pending();
                 if (!response_parsed_.load(std::memory_order_relaxed)) {
@@ -206,9 +206,8 @@ public:
             bool switch_read = false;
             vision_->push_wire(payload, payload_len, switch_read);
             if (switch_read) {
-                raw_pending_ = enc_engine_ ? enc_engine_->drain_unread_wire()
-                                           : engine_->drain_unread_wire();
-                raw_pending_pos_ = 0;
+                raw_pending_.replace(enc_engine_ ? enc_engine_->drain_unread_wire()
+                                                  : engine_->drain_unread_wire());
             }
             refresh_has_pending();
             if (!response_parsed_.load(std::memory_order_relaxed)) {
@@ -370,50 +369,9 @@ private:
     }
     void refresh_has_pending() noexcept {
         const bool pending = (use_vision_ && vision_ && vision_->has_plain()) ||
-                             (raw_pending_pos_ < raw_pending_.size()) ||
+                             !raw_pending_.empty() ||
                              !resp_buf_.empty();
         has_pending_.store(pending, std::memory_order_release);
-    }
-
-    void append_raw_pending(const uint8_t* src, size_t len) {
-        if (len == 0 || src == nullptr) return;
-        if (raw_pending_pos_ >= raw_pending_.size()) {
-            raw_pending_.clear();
-            raw_pending_pos_ = 0;
-        } else if (raw_pending_pos_ >= 32768 &&
-                   raw_pending_pos_ >= (raw_pending_.size() - raw_pending_pos_)) {
-            size_t rem = raw_pending_.size() - raw_pending_pos_;
-            std::memmove(raw_pending_.data(),
-                         raw_pending_.data() + raw_pending_pos_, rem);
-            raw_pending_.resize(rem);
-            raw_pending_pos_ = 0;
-        }
-        size_t old = raw_pending_.size();
-        raw_pending_.resize(old + len);
-        std::memcpy(raw_pending_.data() + old, src, len);
-    }
-
-    size_t pop_raw_pending(uint8_t* dst, size_t capacity) {
-        size_t avail = raw_pending_.size() - raw_pending_pos_;
-        if (avail == 0 || capacity == 0) return 0;
-        size_t take = std::min(capacity, avail);
-        std::memcpy(dst, raw_pending_.data() + raw_pending_pos_, take);
-        raw_pending_pos_ += take;
-        if (raw_pending_pos_ >= raw_pending_.size()) {
-            raw_pending_.clear();
-            raw_pending_pos_ = 0;
-            if (raw_pending_.capacity() > 262144) {
-                raw_pending_.shrink_to_fit();
-            }
-        } else if (raw_pending_pos_ >= 65536 &&
-                   raw_pending_pos_ >= (raw_pending_.size() - raw_pending_pos_)) {
-            size_t rem = raw_pending_.size() - raw_pending_pos_;
-            std::memmove(raw_pending_.data(),
-                         raw_pending_.data() + raw_pending_pos_, rem);
-            raw_pending_.resize(rem);
-            raw_pending_pos_ = 0;
-        }
-        return take;
     }
 
     bool consume_response_header(const uint8_t* data, size_t len,
@@ -455,32 +413,8 @@ private:
 
     size_t read_udp_datagram(uint8_t* buffer, size_t capacity) {
         for (;;) {
-            size_t avail = raw_pending_.size() - raw_pending_pos_;
-            if (response_parsed_.load(std::memory_order_relaxed) && avail >= 2) {
-                const uint8_t* hdr = raw_pending_.data() + raw_pending_pos_;
-                size_t pkt_len = (size_t(hdr[0]) << 8) | hdr[1];
-                if (avail >= 2 + pkt_len) {
-                    if (pkt_len == 0) {
-                        raw_pending_pos_ += 2;
-                        continue;
-                    }
-                    size_t take = std::min(capacity, pkt_len);
-                    std::memcpy(buffer, hdr + 2, take);
-                    raw_pending_pos_ += 2 + pkt_len;
-                    if (raw_pending_pos_ >= raw_pending_.size()) {
-                        raw_pending_.clear();
-                        raw_pending_pos_ = 0;
-                    } else if (raw_pending_pos_ >= 65536 &&
-                               raw_pending_pos_ >=
-                                   (raw_pending_.size() - raw_pending_pos_)) {
-                        size_t rem = raw_pending_.size() - raw_pending_pos_;
-                        std::memmove(raw_pending_.data(),
-                                     raw_pending_.data() + raw_pending_pos_, rem);
-                        raw_pending_.resize(rem);
-                        raw_pending_pos_ = 0;
-                    }
-                    return take;
-                }
+            if (response_parsed_.load(std::memory_order_relaxed)) {
+                if (size_t n = raw_pending_.pop_datagram(buffer, capacity)) return n;
             }
 
             const uint8_t* span_ptr = nullptr;
@@ -501,11 +435,11 @@ private:
                     return 0;
                 }
                 if (parsed_now) {
-                    append_raw_pending(rem_ptr, rem_len);
+                    raw_pending_.append(rem_ptr, rem_len);
                     response_parsed_.store(true, std::memory_order_release);
                 }
             } else {
-                append_raw_pending(span_ptr, span_len);
+                raw_pending_.append(span_ptr, span_len);
             }
         }
     }
@@ -519,8 +453,7 @@ private:
 
     std::atomic<bool> response_parsed_{false};
     std::vector<uint8_t> resp_buf_;
-    std::vector<uint8_t> raw_pending_;
-    size_t raw_pending_pos_{0};
+    ContiguousByteBuffer raw_pending_;
     bool vision_buffers_released_{false};
     std::atomic<bool> has_pending_{false};
     std::atomic<bool> outer_read_direct_{false};
@@ -588,20 +521,7 @@ public:
                     size_t n = down_stream_->read_body(buffer, capacity, failed);
                     return failed ? 0 : n;
                 }
-                if (pending_.size() >= 2) {
-                    const uint8_t* hdr = pending_.data();
-                    size_t pkt_len = (size_t(hdr[0]) << 8) | hdr[1];
-                    if (pending_.size() >= 2 + pkt_len) {
-                        if (pkt_len == 0) {
-                            pending_.consume(2);
-                            continue;
-                        }
-                        size_t take = std::min(capacity, pkt_len);
-                        std::memcpy(buffer, hdr + 2, take);
-                        pending_.consume(2 + pkt_len);
-                        return take;
-                    }
-                }
+                if (size_t n = pending_.pop_datagram(buffer, capacity)) return n;
             }
 
             if (!headers_checked_) {
@@ -775,6 +695,268 @@ private:
     bool sent_new_{false};
 };
 
+// The layered stream owns the socket. Its pull adapter borrows the
+// descriptor and preserves any unread bytes across the handshake.
+struct LayeredCliPull {
+    std::shared_ptr<reality::ClientSessionEngine> eng;
+    int fd{-1};
+    std::vector<uint8_t> buf;
+    size_t pos{0};
+    bool read_exact(uint8_t* dst, size_t n) {
+        size_t off = 0;
+        while (off < n) {
+            if (pos < buf.size()) {
+                size_t take = std::min(n - off, buf.size() - pos);
+                std::memcpy(dst + off, buf.data() + pos, take);
+                pos += take;
+                off += take;
+                continue;
+            }
+            buf.clear();
+            pos = 0;
+            if (!eng->read_server_into(fd, buf) || buf.empty()) return false;
+        }
+        return true;
+    }
+};
+
+struct LayeredClientStream final : public InboundStream {
+    int fd{-1};
+    std::shared_ptr<LayeredCliPull> pull;
+    std::shared_ptr<enc::ClientSessionEngine> enc_eng;
+    std::unique_ptr<vision::VisionCodec> vision;
+    bool use_vision{false};
+    bool is_udp{false};
+    bool keep_xor{false};
+    bool resp_parsed{false};
+    std::vector<uint8_t> resp_buf;
+    ContiguousByteBuffer pending;
+    std::atomic<bool> direct_r{false};
+    std::atomic<bool> direct_w{false};
+    std::atomic<bool> aborted{false};
+    std::mutex w_mu;
+    std::vector<uint8_t> pending_req;
+    AlignedRawBuf w_scratch;
+    ~LayeredClientStream() override {
+        if (fd >= 0) {
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+            fd = -1;
+        }
+    }
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        if (capacity == 0 || aborted.load(std::memory_order_acquire)) return 0;
+        auto rd_ex = [this](uint8_t* d, size_t n) { return pull->read_exact(d, n); };
+        for (;;) {
+            if (use_vision && vision && vision->has_plain()) {
+                return vision->pop_plain(buffer, capacity);
+            }
+            if (!is_udp && !pending.empty()) return pending.pop(buffer, capacity);
+            if (is_udp && resp_parsed) {
+                if (size_t n = pending.pop_datagram(buffer, capacity)) return n;
+            }
+            std::vector<uint8_t> chunk;
+            if (direct_r.load(std::memory_order_acquire)) {
+                if (pull->pos < pull->buf.size()) {
+                    chunk.assign(pull->buf.data() + pull->pos,
+                                 pull->buf.data() + pull->buf.size());
+                    pull->buf.clear();
+                    pull->pos = 0;
+                } else if (!pull->eng->read_server_into(fd, chunk)) {
+                    return 0;
+                }
+                if (keep_xor && !chunk.empty()) {
+                    enc_eng->rx_xor_inplace(chunk.data(), chunk.size());
+                }
+                pending.append(chunk.data(), chunk.size());
+                continue;
+            }
+            if (!enc_eng->read_stream_into(rd_ex, chunk)) return 0;
+            const uint8_t* p = chunk.data();
+            size_t n = chunk.size();
+            if (!resp_parsed) {
+                resp_buf.insert(resp_buf.end(), p, p + n);
+                size_t used = 0;
+                auto st = vl::try_parse_response(resp_buf.data(), resp_buf.size(), used);
+                if (st == vl::ParseStatus::Invalid) return 0;
+                if (st == vl::ParseStatus::NeedMore) continue;
+                resp_parsed = true;
+                chunk.assign(resp_buf.begin() + static_cast<ptrdiff_t>(used), resp_buf.end());
+                resp_buf.clear();
+                p = chunk.data();
+                n = chunk.size();
+            }
+            if (n == 0) continue;
+            if (use_vision && vision && !vision->unpad_finished()) {
+                bool sw = false;
+                vision->push_wire(p, n, sw);
+                if (sw) direct_r.store(true, std::memory_order_release);
+                continue;
+            }
+            pending.append(p, n);
+        }
+    }
+    size_t write(const uint8_t* data, size_t len) override {
+        if (aborted.load(std::memory_order_acquire)) return 0;
+        std::lock_guard<std::mutex> lock(w_mu);
+        auto wr_all = [this](const uint8_t* d, size_t n) {
+            return pull->eng->write_server(fd, d, n);
+        };
+        if (is_udp) {
+            if (len > vl::kMaxUdpPayload) return len;
+            uint8_t hdr[2] = {static_cast<uint8_t>(len >> 8), static_cast<uint8_t>(len & 0xFF)};
+            return enc_eng->write_stream_prefix(wr_all, hdr, 2, data, len) ? len : 0;
+        }
+        if (len == 0) return 0;
+        if (direct_w.load(std::memory_order_acquire)) {
+            if (!keep_xor) return wr_all(data, len) ? len : 0;
+            w_scratch.ensure_capacity(len);
+            std::memcpy(w_scratch.data(), data, len);
+            enc_eng->tx_xor_inplace(w_scratch.data(), len);
+            return wr_all(w_scratch.data(), len) ? len : 0;
+        }
+        if (!use_vision || !vision || !vision->writer_is_padding()) {
+            if (!pending_req.empty()) {
+                std::vector<uint8_t> req = std::move(pending_req);
+                pending_req.clear();
+                return enc_eng->write_stream_prefix(wr_all, req.data(), req.size(), data, len) ? len : 0;
+            }
+            return enc_eng->write_stream(wr_all, data, len) ? len : 0;
+        }
+        bool sw = false;
+        size_t flen = 0;
+        const uint8_t* tptr = nullptr;
+        size_t tlen = 0;
+        std::vector<uint8_t> req = std::move(pending_req);
+        pending_req.clear();
+        vision->seal_write_into(data, len, w_scratch, flen, tptr, tlen, sw,
+                                req.empty() ? nullptr : req.data(), req.size());
+        if (!enc_eng->write_stream(wr_all, w_scratch.data(), flen)) return 0;
+        if (sw) {
+            direct_w.store(true, std::memory_order_release);
+            if (tlen > 0) {
+                if (!keep_xor) return wr_all(tptr, tlen) ? len : 0;
+                std::vector<uint8_t> tmp(tptr, tptr + tlen);
+                enc_eng->tx_xor_inplace(tmp.data(), tmp.size());
+                return wr_all(tmp.data(), tmp.size()) ? len : 0;
+            }
+        }
+        return len;
+    }
+    void close_write() override {
+        std::lock_guard<std::mutex> lock(w_mu);
+        if (!pending_req.empty()) {
+            auto wr_all = [this](const uint8_t* d, size_t n) {
+                return pull->eng->write_server(fd, d, n);
+            };
+            (void)enc_eng->write_stream(wr_all, pending_req.data(), pending_req.size());
+            pending_req.clear();
+        }
+        if (!is_udp && fd >= 0) ::shutdown(fd, SHUT_WR);
+    }
+    void abort() override {
+        aborted.store(true, std::memory_order_release);
+        if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
+    }
+};
+
+// Both HTTP legs must outlive stream callbacks, including cancellation.
+struct EncXhttpClient final : public InboundStream {
+    std::vector<std::shared_ptr<ClientH2Holder>> holders;
+    std::shared_ptr<xhttp::H2Stream> down;
+    std::function<bool(const uint8_t*, size_t)> raw_write;
+    std::function<void()> raw_close_up;
+    std::shared_ptr<enc::ClientSessionEngine> enc_eng;
+    bool is_udp{false};
+    std::vector<uint8_t> rx_buf;
+    size_t rx_pos{0};
+    bool resp_parsed{false};
+    std::vector<uint8_t> resp_buf;
+    ContiguousByteBuffer pending;
+    std::mutex w_mu;
+    std::vector<uint8_t> udp_scratch;
+    std::atomic<bool> aborted{false};
+    ~EncXhttpClient() override {
+        if (raw_close_up) raw_close_up();
+        if (down) down->cancel();
+    }
+    bool read_exact(uint8_t* dst, size_t n) {
+        size_t off = 0;
+        while (off < n) {
+            if (rx_pos < rx_buf.size()) {
+                size_t take = std::min(n - off, rx_buf.size() - rx_pos);
+                std::memcpy(dst + off, rx_buf.data() + rx_pos, take);
+                rx_pos += take;
+                off += take;
+                continue;
+            }
+            rx_buf.resize(32768);
+            rx_pos = 0;
+            bool failed = false;
+            size_t got = down->read_body(rx_buf.data(), rx_buf.size(), failed);
+            if (failed || got == 0) {
+                rx_buf.clear();
+                return false;
+            }
+            rx_buf.resize(got);
+        }
+        return true;
+    }
+    size_t read(uint8_t* buffer, size_t capacity) override {
+        if (capacity == 0 || aborted.load(std::memory_order_acquire)) return 0;
+        auto rd_ex = [this](uint8_t* d, size_t n) { return read_exact(d, n); };
+        for (;;) {
+            if (resp_parsed) {
+                if (!is_udp && !pending.empty()) return pending.pop(buffer, capacity);
+                if (is_udp) {
+                    if (size_t n = pending.pop_datagram(buffer, capacity)) return n;
+                }
+            }
+            std::vector<uint8_t> chunk;
+            if (!enc_eng->read_stream_into(rd_ex, chunk)) return 0;
+            if (!resp_parsed) {
+                resp_buf.insert(resp_buf.end(), chunk.begin(), chunk.end());
+                size_t used = 0;
+                auto st = vl::try_parse_response(resp_buf.data(), resp_buf.size(), used);
+                if (st == vl::ParseStatus::Invalid) return 0;
+                if (st == vl::ParseStatus::NeedMore) continue;
+                resp_parsed = true;
+                pending.append(resp_buf.data() + used, resp_buf.size() - used);
+                resp_buf.clear();
+            } else {
+                pending.append(chunk.data(), chunk.size());
+            }
+        }
+    }
+    size_t write(const uint8_t* data, size_t len) override {
+        if (aborted.load(std::memory_order_acquire)) return 0;
+        std::lock_guard<std::mutex> lock(w_mu);
+        if (is_udp) {
+            if (len > vl::kMaxUdpPayload) return len;
+            uint8_t hdr[2] = {static_cast<uint8_t>(len >> 8), static_cast<uint8_t>(len & 0xFF)};
+            return enc_eng->write_stream_prefix(raw_write, hdr, 2, data, len) ? len : 0;
+        }
+        if (len == 0) return 0;
+        return enc_eng->write_stream(raw_write, data, len) ? len : 0;
+    }
+    void close_write() override {
+        std::lock_guard<std::mutex> lock(w_mu);
+        if (raw_close_up) {
+            auto fn = std::move(raw_close_up);
+            fn();
+        }
+    }
+    void abort() override {
+        if (aborted.exchange(true, std::memory_order_acq_rel)) return;
+        if (down) down->cancel();
+        for (auto& h : holders) {
+            if (!h) continue;
+            if (h->h2) h->h2->shutdown();
+            if (h->fd >= 0) ::shutdown(h->fd, SHUT_RDWR);
+        }
+    }
+};
+
 }  // namespace
 
 LandFn make_vless_landing(VlessLandingConfig config) {
@@ -898,28 +1080,6 @@ LandFn make_vless_landing(VlessLandingConfig config) {
             // Layered REALITY + TCP + VLESS Encryption (`DirectMode::KeepOuter`).
             auto [fd, eng] = open_reality_conn({"h2", "http/1.1"});
             if (fd < 0 || !eng) return nullptr;
-            struct LayeredCliPull {
-                std::shared_ptr<reality::ClientSessionEngine> eng;
-                int fd{-1};
-                std::vector<uint8_t> buf;
-                size_t pos{0};
-                bool read_exact(uint8_t* dst, size_t n) {
-                    size_t off = 0;
-                    while (off < n) {
-                        if (pos < buf.size()) {
-                            size_t take = std::min(n - off, buf.size() - pos);
-                            std::memcpy(dst + off, buf.data() + pos, take);
-                            pos += take;
-                            off += take;
-                            continue;
-                        }
-                        buf.clear();
-                        pos = 0;
-                        if (!eng->read_server_into(fd, buf) || buf.empty()) return false;
-                    }
-                    return true;
-                }
-            };
             auto pull = std::make_shared<LayeredCliPull>();
             pull->eng = eng;
             pull->fd = fd;
@@ -934,154 +1094,6 @@ LandFn make_vless_landing(VlessLandingConfig config) {
                 ::close(fd);
                 return nullptr;
             }
-            struct LayeredClientStream final : public InboundStream {
-                int fd{-1};
-                std::shared_ptr<LayeredCliPull> pull;
-                std::shared_ptr<enc::ClientSessionEngine> enc_eng;
-                std::unique_ptr<vision::VisionCodec> vision;
-                bool use_vision{false};
-                bool is_udp{false};
-                bool keep_xor{false};
-                bool resp_parsed{false};
-                std::vector<uint8_t> resp_buf;
-                ContiguousByteBuffer pending;
-                std::atomic<bool> direct_r{false};
-                std::atomic<bool> direct_w{false};
-                std::atomic<bool> aborted{false};
-                std::mutex w_mu;
-                std::vector<uint8_t> pending_req;
-                AlignedRawBuf w_scratch;
-                ~LayeredClientStream() override {
-                    if (fd >= 0) {
-                        ::shutdown(fd, SHUT_RDWR);
-                        ::close(fd);
-                        fd = -1;
-                    }
-                }
-                size_t read(uint8_t* buffer, size_t capacity) override {
-                    if (capacity == 0 || aborted.load(std::memory_order_acquire)) return 0;
-                    auto rd_ex = [this](uint8_t* d, size_t n) { return pull->read_exact(d, n); };
-                    for (;;) {
-                        if (use_vision && vision && vision->has_plain()) {
-                            return vision->pop_plain(buffer, capacity);
-                        }
-                        if (!pending.empty() && (!is_udp || resp_parsed)) {
-                            if (!is_udp) return pending.pop(buffer, capacity);
-                            if (pending.size() >= 2) {
-                                size_t plen = (size_t(pending.data()[0]) << 8) | pending.data()[1];
-                                if (pending.size() >= 2 + plen) {
-                                    if (plen == 0) { pending.consume(2); continue; }
-                                    size_t take = std::min(capacity, plen);
-                                    std::memcpy(buffer, pending.data() + 2, take);
-                                    pending.consume(2 + plen);
-                                    return take;
-                                }
-                            }
-                        }
-                        std::vector<uint8_t> chunk;
-                        if (direct_r.load(std::memory_order_acquire)) {
-                            if (pull->pos < pull->buf.size()) {
-                                chunk.assign(pull->buf.data() + pull->pos,
-                                             pull->buf.data() + pull->buf.size());
-                                pull->buf.clear();
-                                pull->pos = 0;
-                            } else if (!pull->eng->read_server_into(fd, chunk)) {
-                                return 0;
-                            }
-                            if (keep_xor && !chunk.empty()) {
-                                enc_eng->rx_xor_inplace(chunk.data(), chunk.size());
-                            }
-                            pending.append(chunk.data(), chunk.size());
-                            continue;
-                        }
-                        if (!enc_eng->read_stream_into(rd_ex, chunk)) return 0;
-                        const uint8_t* p = chunk.data();
-                        size_t n = chunk.size();
-                        if (!resp_parsed) {
-                            resp_buf.insert(resp_buf.end(), p, p + n);
-                            size_t used = 0;
-                            auto st = vl::try_parse_response(resp_buf.data(), resp_buf.size(), used);
-                            if (st == vl::ParseStatus::Invalid) return 0;
-                            if (st == vl::ParseStatus::NeedMore) continue;
-                            resp_parsed = true;
-                            chunk.assign(resp_buf.begin() + static_cast<ptrdiff_t>(used), resp_buf.end());
-                            resp_buf.clear();
-                            p = chunk.data();
-                            n = chunk.size();
-                        }
-                        if (n == 0) continue;
-                        if (use_vision && vision && !vision->unpad_finished()) {
-                            bool sw = false;
-                            vision->push_wire(p, n, sw);
-                            if (sw) direct_r.store(true, std::memory_order_release);
-                            continue;
-                        }
-                        pending.append(p, n);
-                    }
-                }
-                size_t write(const uint8_t* data, size_t len) override {
-                    if (aborted.load(std::memory_order_acquire)) return 0;
-                    std::lock_guard<std::mutex> lock(w_mu);
-                    auto wr_all = [this](const uint8_t* d, size_t n) {
-                        return pull->eng->write_server(fd, d, n);
-                    };
-                    if (is_udp) {
-                        if (len > vl::kMaxUdpPayload) return len;
-                        uint8_t hdr[2] = {static_cast<uint8_t>(len >> 8), static_cast<uint8_t>(len & 0xFF)};
-                        return enc_eng->write_stream_prefix(wr_all, hdr, 2, data, len) ? len : 0;
-                    }
-                    if (len == 0) return 0;
-                    if (direct_w.load(std::memory_order_acquire)) {
-                        if (!keep_xor) return wr_all(data, len) ? len : 0;
-                        w_scratch.ensure_capacity(len);
-                        std::memcpy(w_scratch.data(), data, len);
-                        enc_eng->tx_xor_inplace(w_scratch.data(), len);
-                        return wr_all(w_scratch.data(), len) ? len : 0;
-                    }
-                    if (!use_vision || !vision || !vision->writer_is_padding()) {
-                        if (!pending_req.empty()) {
-                            std::vector<uint8_t> req = std::move(pending_req);
-                            pending_req.clear();
-                            return enc_eng->write_stream_prefix(wr_all, req.data(), req.size(), data, len) ? len : 0;
-                        }
-                        return enc_eng->write_stream(wr_all, data, len) ? len : 0;
-                    }
-                    bool sw = false;
-                    size_t flen = 0;
-                    const uint8_t* tptr = nullptr;
-                    size_t tlen = 0;
-                    std::vector<uint8_t> req = std::move(pending_req);
-                    pending_req.clear();
-                    vision->seal_write_into(data, len, w_scratch, flen, tptr, tlen, sw,
-                                            req.empty() ? nullptr : req.data(), req.size());
-                    if (!enc_eng->write_stream(wr_all, w_scratch.data(), flen)) return 0;
-                    if (sw) {
-                        direct_w.store(true, std::memory_order_release);
-                        if (tlen > 0) {
-                            if (!keep_xor) return wr_all(tptr, tlen) ? len : 0;
-                            std::vector<uint8_t> tmp(tptr, tptr + tlen);
-                            enc_eng->tx_xor_inplace(tmp.data(), tmp.size());
-                            return wr_all(tmp.data(), tmp.size()) ? len : 0;
-                        }
-                    }
-                    return len;
-                }
-                void close_write() override {
-                    std::lock_guard<std::mutex> lock(w_mu);
-                    if (!pending_req.empty()) {
-                        auto wr_all = [this](const uint8_t* d, size_t n) {
-                            return pull->eng->write_server(fd, d, n);
-                        };
-                        (void)enc_eng->write_stream(wr_all, pending_req.data(), pending_req.size());
-                        pending_req.clear();
-                    }
-                    if (!is_udp && fd >= 0) ::shutdown(fd, SHUT_WR);
-                }
-                void abort() override {
-                    aborted.store(true, std::memory_order_release);
-                    if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
-                }
-            };
             if (!wire_vision) {
                 if (!enc_eng->write_stream(write_all, req_wire->data(), req_wire->size())) {
                     ::close(fd);
@@ -1213,108 +1225,6 @@ LandFn make_vless_landing(VlessLandingConfig config) {
                     std::move(holders), std::move(down_stream),
                     std::move(write_fn), std::move(close_up_fn), is_udp);
             }
-            struct EncXhttpClient final : public InboundStream {
-                std::vector<std::shared_ptr<ClientH2Holder>> holders;
-                std::shared_ptr<xhttp::H2Stream> down;
-                std::function<bool(const uint8_t*, size_t)> raw_write;
-                std::function<void()> raw_close_up;
-                std::shared_ptr<enc::ClientSessionEngine> enc_eng;
-                bool is_udp{false};
-                std::vector<uint8_t> rx_buf;
-                size_t rx_pos{0};
-                bool resp_parsed{false};
-                std::vector<uint8_t> resp_buf;
-                ContiguousByteBuffer pending;
-                std::mutex w_mu;
-                std::vector<uint8_t> udp_scratch;
-                std::atomic<bool> aborted{false};
-                ~EncXhttpClient() override {
-                    if (raw_close_up) raw_close_up();
-                    if (down) down->cancel();
-                }
-                bool read_exact(uint8_t* dst, size_t n) {
-                    size_t off = 0;
-                    while (off < n) {
-                        if (rx_pos < rx_buf.size()) {
-                            size_t take = std::min(n - off, rx_buf.size() - rx_pos);
-                            std::memcpy(dst + off, rx_buf.data() + rx_pos, take);
-                            rx_pos += take;
-                            off += take;
-                            continue;
-                        }
-                        rx_buf.resize(32768);
-                        rx_pos = 0;
-                        bool failed = false;
-                        size_t got = down->read_body(rx_buf.data(), rx_buf.size(), failed);
-                        if (failed || got == 0) {
-                            rx_buf.clear();
-                            return false;
-                        }
-                        rx_buf.resize(got);
-                    }
-                    return true;
-                }
-                size_t read(uint8_t* buffer, size_t capacity) override {
-                    if (capacity == 0 || aborted.load(std::memory_order_acquire)) return 0;
-                    auto rd_ex = [this](uint8_t* d, size_t n) { return read_exact(d, n); };
-                    for (;;) {
-                        if (resp_parsed) {
-                            if (!is_udp && !pending.empty()) return pending.pop(buffer, capacity);
-                            if (is_udp && pending.size() >= 2) {
-                                size_t plen = (size_t(pending.data()[0]) << 8) | pending.data()[1];
-                                if (pending.size() >= 2 + plen) {
-                                    if (plen == 0) { pending.consume(2); continue; }
-                                    size_t take = std::min(capacity, plen);
-                                    std::memcpy(buffer, pending.data() + 2, take);
-                                    pending.consume(2 + plen);
-                                    return take;
-                                }
-                            }
-                        }
-                        std::vector<uint8_t> chunk;
-                        if (!enc_eng->read_stream_into(rd_ex, chunk)) return 0;
-                        if (!resp_parsed) {
-                            resp_buf.insert(resp_buf.end(), chunk.begin(), chunk.end());
-                            size_t used = 0;
-                            auto st = vl::try_parse_response(resp_buf.data(), resp_buf.size(), used);
-                            if (st == vl::ParseStatus::Invalid) return 0;
-                            if (st == vl::ParseStatus::NeedMore) continue;
-                            resp_parsed = true;
-                            pending.append(resp_buf.data() + used, resp_buf.size() - used);
-                            resp_buf.clear();
-                        } else {
-                            pending.append(chunk.data(), chunk.size());
-                        }
-                    }
-                }
-                size_t write(const uint8_t* data, size_t len) override {
-                    if (aborted.load(std::memory_order_acquire)) return 0;
-                    std::lock_guard<std::mutex> lock(w_mu);
-                    if (is_udp) {
-                        if (len > vl::kMaxUdpPayload) return len;
-                        uint8_t hdr[2] = {static_cast<uint8_t>(len >> 8), static_cast<uint8_t>(len & 0xFF)};
-                        return enc_eng->write_stream_prefix(raw_write, hdr, 2, data, len) ? len : 0;
-                    }
-                    if (len == 0) return 0;
-                    return enc_eng->write_stream(raw_write, data, len) ? len : 0;
-                }
-                void close_write() override {
-                    std::lock_guard<std::mutex> lock(w_mu);
-                    if (raw_close_up) {
-                        auto fn = std::move(raw_close_up);
-                        fn();
-                    }
-                }
-                void abort() override {
-                    if (aborted.exchange(true, std::memory_order_acq_rel)) return;
-                    if (down) down->cancel();
-                    for (auto& h : holders) {
-                        if (!h) continue;
-                        if (h->h2) h->h2->shutdown();
-                        if (h->fd >= 0) ::shutdown(h->fd, SHUT_RDWR);
-                    }
-                }
-            };
             auto obj = std::make_shared<EncXhttpClient>();
             obj->holders = std::move(holders);
             obj->down = std::move(down_stream);

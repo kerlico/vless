@@ -55,7 +55,7 @@ The inbound and landing share codecs. REALITY handles fallback during the outer 
 | `src/inbound_state.hpp` | Private `VlessInbound::Impl` state shared across workers, including account snapshots, XHTTP lanes and full-cone UDP legs |
 | `src/transport.cpp/.hpp` | Socket setup, endpoint resolution and connection helpers for landings and the REALITY target |
 | `src/landing.cpp` | `make_vless_landing` and client TCP, XHTTP and XUDP streams. Consecutive dials to one landing share ticket state. |
-| `src/pending_bytes.hpp` | `ContiguousByteBuffer` holds unread bytes across framed reads. |
+| `src/pending_bytes.hpp` | `ContiguousByteBuffer` holds unread bytes for TCP and XHTTP, including layered streams. `pop_datagram` retains incomplete frames, skips empty ones and consumes the entire datagram even when the destination buffer is short. |
 | `src/server_stream.hpp` | Factories for TCP and framed inbound streams, including ownership transfer on adoption |
 | `src/tcp_stream.cpp` | `VlessServerTcpStream` adapts a connection to the SDK stream interface and transfers buffered data to the shard in order. |
 | `src/tcp_relay.hpp` | `VlessTcpReactorSession` owns the socket pair, pending writes, event interests and half-close state. |
@@ -284,7 +284,7 @@ Both roles recognize `xtls-rprx-vision` and `xtls-rprx-vision-udp443` in configu
 
 | Test | Covers |
 |---|---|
-| `vless` | request / response codec vs Xray-core wire format, standard and custom UUIDv5, mux writer drain and shutdown |
+| `vless` | request / response codec vs Xray-core wire format, standard and custom UUIDv5, split and coalesced UDP frames, short reads, mux writer drain and shutdown |
 | `vless_enc` | `mlkem768x25519plus` parsers and secret hygiene, raw-context BLAKE3 KDF, `HeaderCtr` / `HeaderXorFilter` single-byte fragmentation, `EncAead` parallel `*_at_seq`, 1-RTT/0-RTT & dual-key chains, replay rejection, expired-ticket noise recovery, X25519 high-bit rejection, max-size (`16,645 B` wire) batch read spill and `128 KiB` slab-tail compaction |
 | `vision` | pad/unpad roundtrip, UUID stripping, command semantics, TLS 1.3 detection, defragmentation, concurrent bidirectional TLS handshake parsing |
 | `reality` | ClientHello parsing (X25519MLKEM768 0x11ec and X25519 0x001d), key derivation, sealed session_id, shortId, X.509 Ed25519 HMAC cert |
