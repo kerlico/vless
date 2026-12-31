@@ -576,8 +576,8 @@ void VisionCodec::seal_write_into(const uint8_t* plain, size_t length,
         }
     };
 
-    // Stateful inner TLS record boundary tracking across chunks (fixes back-to-back
-    // 16 KiB TLS 1.3 ApplicationData records split across non-aligned buffers!).
+    // A 16 KiB inner TLS record can span writes. Keep its boundary across calls
+    // so two adjacent application records remain distinguishable.
     if (is_tls && !writer_tls_desynced_) {
         const bool entered_in_app =
             writer_in_app_data_ ||

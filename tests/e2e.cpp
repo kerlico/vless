@@ -3,18 +3,18 @@
 //      local BoringSSL TLS 1.3 dest server) <-> `make_vless_landing`:
 //      - Plain HTTP inner payload (Vision kCommandEnd, outer TLS 1.3 stays on)
 //      - Real BoringSSL TLS 1.3 inner handshake + 128 KiB payload (triggers
-//        Vision kCommandDirect raw TCP splice in both directions!)
+//        Vision kCommandDirect raw TCP splice in both directions)
 //      - Unauthenticated TLS client & wrong-shortId client transparently fall
 //        back to the real TLS 1.3 dest server, while `make_vless_landing`
-//        detects unauthenticated fallback and fails over cleanly!
+//        detects unauthenticated fallback and fails over cleanly.
 //      - Standalone `CommandUdp` (`Transport::Udp`), Xray custom string UUIDv5
 //        ("我爱🍉老师1314"), hostname `dest_host` resolved via `Outbound::dns()`,
-//        and IPv6 (`[::1]`, `IPV6_V6ONLY=1`) listener!
+//        and IPv6 (`[::1]`, `IPV6_V6ONLY=1`) listener.
 //   2. `VlessInbound` (xhttp + REALITY) <-> `make_vless_landing` (xhttp):
 //      - `stream-one` (single H2 POST stream, 128 KiB bidirectional payload)
 //      - `stream-up` (split GET + streaming POST across two REALITY TCP conns)
 //      - `packet-up` (split GET + sequenced POSTs across two REALITY TCP conns)
-//      - Out-of-order `packet-up` (`seq = 2, 1, 0`) reassembly verification!
+//      - Out-of-order `packet-up` (`seq = 2, 1, 0`) reassembly verification.
 
 #include "inbound.hpp"
 #include "reality.hpp"
@@ -82,7 +82,7 @@ struct SelfSignedTlsContext {
         assert(server_ctx != nullptr);
         SSL_CTX_set_min_proto_version(server_ctx, TLS1_3_VERSION);
         SSL_CTX_set_max_proto_version(server_ctx, TLS1_3_VERSION);
-        // Enable X25519MLKEM768 + X25519 on our real TLS 1.3 server!
+        // Enable X25519MLKEM768 + X25519 on our real TLS 1.3 server.
         static const int kGroups[] = {NID_X25519MLKEM768, NID_X25519,
                                       NID_X9_62_prime256v1};
         assert(SSL_CTX_set1_groups(server_ctx, kGroups, 3) == 1);
@@ -243,7 +243,7 @@ private:
 };
 
 // Custom BIO adapter backed by an `InboundStream` so BoringSSL `SSL` can run a
-// genuine inner TLS 1.3 handshake + bulk data transfer over `make_vless_landing`!
+// genuine inner TLS 1.3 handshake + bulk data transfer over `make_vless_landing`.
 BIO_METHOD* make_stream_bio_method() {
     static BIO_METHOD* method = []() {
         BIO_METHOD* m = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "InboundStreamBio");
@@ -362,7 +362,7 @@ int main() {
         }
     });
 
-    // 3. Real BoringSSL TLS 1.3 HTTPS echo origin server (triggers Vision kCommandDirect!).
+    // 3. Real BoringSSL TLS 1.3 HTTPS echo origin server (triggers Vision kCommandDirect).
     LocalTcpServer tls13_origin_server([&](int cfd) {
         SSL* ssl = SSL_new(tls_ctx.server_ctx);
         SSL_set_fd(ssl, cfd);
@@ -387,7 +387,7 @@ int main() {
     LocalUdpEchoServer udp_origin_server;
 
     // 5. Server-first banner origin server (sends banner immediately without waiting
-    //    for client bytes, testing InboundStream::read_sniff + deferred Vision header!).
+    //    for client bytes, testing InboundStream::read_sniff + deferred Vision header).
     LocalTcpServer banner_origin_server([](int cfd) {
         const char* banner = "220 SERVER_FIRST_BANNER\r\n";
         (void)::send(cfd, banner, std::strlen(banner), 0);
@@ -401,7 +401,7 @@ int main() {
     std::string priv_b64 = reality::encode_base64url(reality_priv.data(), 32);
     std::string pub_b64 = reality::encode_base64url(reality_pub.data(), 32);
 
-    // Configure Outbound DNS with a hostname entry for `dest_host` to verify Bug #2 fix!
+    // Configure Outbound DNS with a hostname entry for `dest_host` to verify Bug #2 fix.
     DnsConfig dns_cfg;
     dns_cfg.hosts["decoy.internal.test"] = {"127.0.0.1"};
     auto resolver = std::make_shared<DnsResolver>(dns_cfg);
@@ -419,7 +419,7 @@ int main() {
         outbound.set_node_route("vless-tcp-node", sniff_route);
 
         VlessInbound inbound("vless-tcp-node", outbound, stats);
-        // Test BOTH standard UUID and Xray custom string UUIDv5!
+        // Test BOTH standard UUID and Xray custom string UUIDv5.
         assert(inbound.add_user({"alice@example.com",
                                  "b831381d-6324-4d53-ad4f-8cda48b30811",
                                  "xtls-rprx-vision"}));
@@ -449,7 +449,7 @@ int main() {
 
         std::fprintf(stderr, "vless_e2e A1 plain TCP\n");
         // A1. Plain HTTP inner payload across 12 rounds + 96 KiB bulk transfer
-        //     (Vision transitions to kCommandEnd while staying inside outer TLS 1.3!).
+        //     (Vision transitions to kCommandEnd while staying inside outer TLS 1.3).
         {
             auto stream = land(Destination{"127.0.0.1", plain_echo_server.port(),
                                            Transport::Tcp});
@@ -472,7 +472,7 @@ int main() {
             std::vector<uint8_t> echoed(bulk.size());
             read_exact_stream(*stream, echoed.data(), echoed.size());
             assert(echoed == bulk);
-            // Non-TLS kCommandEnd stays inside outer TLS 1.3; must NOT expose raw fd for splice!
+            // Non-TLS kCommandEnd stays inside outer TLS 1.3; must NOT expose raw fd for splice.
             assert(stream->splice_read_fd() == -1);
             assert(stream->splice_write_fd() == -1);
         }
@@ -481,7 +481,7 @@ int main() {
         // A1b. 4 MiB high-throughput bulk transfer over BOTH `REALITY + VLESS Vision, 普通明文`
         //      and `REALITY + VLESS 空 flow` (`flow == ""`), exercising ParallelCryptoPool
         //      multi-record batch AEAD, reactor Path C -> Path B transition, VisionCodec
-        //      retirement, and fast-producer / slow-consumer backpressure hysteresis!
+        //      retirement, and fast-producer / slow-consumer backpressure hysteresis.
         {
             static constexpr size_t kBulk4M = 4 * 1024 * 1024;
             std::vector<uint8_t> payload4m(kBulk4M);
@@ -590,7 +590,7 @@ int main() {
         }
 
         std::fprintf(stderr, "vless_e2e A2 inner TLS\n");
-        // A2. Real inner TLS 1.3 handshake + 128 KiB payload over Vision + REALITY!
+        // A2. Real inner TLS 1.3 handshake + 128 KiB payload over Vision + REALITY.
         //     Exercise the direct transition and short splice drain on each shard.
         for (int round = 0; round < 4; ++round) {
             auto stream = land(Destination{"127.0.0.1", tls13_origin_server.port(),
@@ -608,7 +608,7 @@ int main() {
             assert(SSL_connect(inner_ssl) == 1);
             assert(SSL_version(inner_ssl) == TLS1_3_VERSION);
 
-            // Transfer 128 KiB of random-patterned data across spliced raw TCP!
+            // Transfer 128 KiB of random-patterned data across spliced raw TCP.
             std::vector<uint8_t> payload(128 * 1024);
             for (size_t i = 0; i < payload.size(); ++i) {
                 payload[i] = static_cast<uint8_t>((i * 73 + 9) & 0xFF);
@@ -638,7 +638,7 @@ int main() {
         std::fprintf(stderr, "vless_e2e A2b outbound dispatch\n");
         // A2b. Full Outbound::dispatch <-> make_vless_landing <-> VlessInbound <-> TLS 1.3 origin
         //      (exercises splice_read_fd()/splice_write_fd() + coalesced drain_unread_wire()
-        //      inside Outbound's copy loop on BOTH client and server Vision TCP streams!).
+        //      inside Outbound's copy loop on BOTH client and server Vision TCP streams).
         {
             Outbound client_ob;
             Stats client_stats;
@@ -730,7 +730,7 @@ int main() {
 
         std::fprintf(stderr, "vless_e2e A3 fallback\n");
         // A3. Unauthenticated plain TLS 1.3 client connecting to VlessInbound
-        //     transparently reaches the real decoy `dest` server!
+        //     transparently reaches the real decoy `dest` server.
         {
             int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
             assert(cfd >= 0);
@@ -762,7 +762,7 @@ int main() {
         std::fprintf(stderr, "vless_e2e A4 short ID\n");
         // A4. Wrong shortId on `make_vless_landing`: VlessInbound falls back to
         //     decoy dest, `make_vless_landing` rejects unauthenticated decoy cert,
-        //     and `Outbound` multi-landing policy fails over to the good endpoint!
+        //     and `Outbound` multi-landing policy fails over to the good endpoint.
         {
             VlessLandingConfig bad_cfg = lcfg;
             bad_cfg.short_id = "deadbeef";
@@ -810,7 +810,7 @@ int main() {
         }
 
         std::fprintf(stderr, "vless_e2e A5 UDP\n");
-        // A5. Standalone `CommandUdp` (Transport::Udp) over VLESS + REALITY!
+        // A5. Standalone `CommandUdp` (Transport::Udp) over VLESS + REALITY.
         {
             auto udp_stream = land(Destination{"127.0.0.1", udp_origin_server.port(),
                                                Transport::Udp});
@@ -828,9 +828,9 @@ int main() {
         }
 
         std::fprintf(stderr, "vless_e2e A6 server first\n");
-        // A6. Server-first protocol over TCP+Vision with `sniff: true`!
+        // A6. Server-first protocol over TCP+Vision with `sniff: true`.
         //     Exercises BOTH `VlessServerTcpStream::read_sniff` AND deferred
-        //     Vision header flush on `VlessClientTcpStream::read()`!
+        //     Vision header flush on `VlessClientTcpStream::read()`.
         {
             auto s = land(Destination{"127.0.0.1", banner_origin_server.port(),
                                       Transport::Tcp});
@@ -843,7 +843,7 @@ int main() {
 
         std::fprintf(stderr, "vless_e2e A7 multiplexing\n");
         // A7. Vision + CommandMux: allow empty-flow id=0 XUDP with GlobalID,
-        //     and reject smuggled TCP over Vision + CommandMux!
+        //     and reject smuggled TCP over Vision + CommandMux.
         {
             auto dial_raw_reality = [&]()
                 -> std::pair<int, std::shared_ptr<reality::ClientSessionEngine>> {
@@ -942,7 +942,7 @@ int main() {
             // 7a-bis. XUDP `udp_legs` cleanup & re-creation regression test:
             //         When a target UDP leg finishes (e.g. idle timeout / remote close),
             //         the entry in `sess->udp_legs` is pruned and a subsequent UDP packet
-            //         to the same (host, port) on the same XUDP session spawns a fresh leg!
+            //         to the same (host, port) on the same XUDP session spawns a fresh leg.
             {
                 class OneShotUdpEchoStream : public InboundStream {
                 public:
@@ -953,7 +953,7 @@ int main() {
                                      [&] { return has_reply_ || done_; });
                         if (!has_reply_) return 0;
                         has_reply_ = false;
-                        done_ = true;  // Next read() returns 0 immediately to exit worker!
+                        done_ = true;  // Next read() returns 0 immediately to exit worker.
                         size_t n = std::min(capacity, reply_.size());
                         std::memcpy(buffer, reply_.data(), n);
                         return n;
@@ -1051,7 +1051,7 @@ int main() {
                     std::this_thread::sleep_for(std::chrono::milliseconds(40));
 
                     // Send a second packet on the SAME SessionID=9 to the SAME destination:
-                    // must cleanly spawn leg #(base + 2) instead of hitting a dead leg!
+                    // must cleanly spawn leg #(base + 2) instead of hitting a dead leg.
                     vl::MuxFrame mf2;
                     mf2.id = 9;
                     mf2.status = vl::kMuxStatusKeep;
@@ -1160,7 +1160,7 @@ int main() {
                 outbound.set_node_route("vless-tcp-node", prev_route);
             }
 
-            // 7b. Smuggled TCP over Vision + CommandMux MUST be rejected!
+            // 7b. Smuggled TCP over Vision + CommandMux must be rejected.
             {
                 auto [fd, eng] = dial_raw_reality();
                 vl::Request req;
@@ -1204,7 +1204,7 @@ int main() {
 
             // 7c. REALITY ClientHello anti-replay: sequential and concurrent replays of
             //     an authenticated ClientHello MUST never receive a REALITY certificate
-            //     a second time and MUST fall back transparently to `decoy_server`!
+            //     a second time and must fall back transparently to `decoy_server`.
             {
                 uint32_t now = static_cast<uint32_t>(
                     std::chrono::duration_cast<std::chrono::seconds>(
@@ -1240,7 +1240,7 @@ int main() {
                 }
                 for (auto& t : racers) t.join();
                 // Exactly 1 attempt wins authentication; all 5 concurrent replays
-                // fall back transparently to `decoy_server`!
+                // fall back transparently to `decoy_server`.
                 assert(auth_wins.load() == 1);
                 assert(decoy_fallbacks.load() == kConcurrentAttempts - 1);
 
@@ -1344,7 +1344,7 @@ int main() {
                                         Transport::Tcp});
             assert(xs != nullptr);
 
-            // Multi-chunk + 128 KiB payload across H2 flow-control windows!
+            // Multi-chunk + 128 KiB payload across H2 flow-control windows.
             std::vector<uint8_t> data(128 * 1024);
             for (size_t i = 0; i < data.size(); ++i) {
                 data[i] = static_cast<uint8_t>((i * 41 + 3) & 0xFF);
@@ -1356,7 +1356,7 @@ int main() {
             read_exact_stream(*xs, out.data(), out.size());
             assert(out == data);
 
-            // Also verify UDP (`CommandUdp`) over XHTTP!
+            // Also verify UDP (`CommandUdp`) over XHTTP.
             auto xudp = xland(Destination{"127.0.0.1", udp_origin_server.port(),
                                           Transport::Udp});
             assert(xudp != nullptr);
@@ -1371,7 +1371,7 @@ int main() {
 
         std::fprintf(stderr, "vless_e2e C2 packet ordering\n");
         // C2. Out-of-order `packet-up` (`seq = 2`, then `seq = 1`, then `seq = 0`)
-        //     across two separate REALITY TCP connections!
+        //     across two separate REALITY TCP connections.
         {
             auto open_raw_h2 = [&]() -> std::pair<int, std::shared_ptr<xhttp::H2Connection>> {
                 int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1413,7 +1413,7 @@ int main() {
             auto [up_fd, up_h2] = open_raw_h2();
             std::string sess = xhttp::generate_session_uuid();
 
-            // Send POST seq=2 and seq=1 BEFORE GET and BEFORE seq=0!
+            // Send POST seq=2 and seq=1 BEFORE GET and BEFORE seq=0.
             auto post_seq = [&](uint64_t seq, const uint8_t* bytes, size_t len) {
                 std::string p = "/xhttp-api/" + sess + "/" + std::to_string(seq);
                 auto s = up_h2->open_stream("POST", "https", "www.example.com", p,
@@ -1433,7 +1433,7 @@ int main() {
                 "GET", "https", "www.example.com", "/xhttp-api/" + sess, {}, true);
             assert(down_s != nullptr && down_s->wait_response_status() == 200);
 
-            // Now send seq=0 with the VLESS request header!
+            // Now send seq=0 with the VLESS request header.
             vl::Request vreq;
             vreq.user_id = vl::parse_uuid("b831381d-6324-4d53-ad4f-8cda48b30811").value();
             vreq.command = vl::CommandTcp;
@@ -1442,7 +1442,7 @@ int main() {
             auto vreq_bytes = vl::encode_request(vreq).value();
             post_seq(0, vreq_bytes.data(), vreq_bytes.size());
 
-            // Read 2-byte VLESS response [0x00, 0x00] + "FIRST_CHUNK|SECOND_CHUNK"!
+            // Read 2-byte VLESS response [0x00, 0x00] + "FIRST_CHUNK|SECOND_CHUNK".
             std::string expected = std::string(part1) + std::string(part2);
             std::vector<uint8_t> got;
             while (got.size() < 2 + expected.size()) {
@@ -1459,7 +1459,7 @@ int main() {
 
             std::fprintf(stderr, "vless_e2e C3 stream cleanup\n");
             // C3. XHTTP H2 stream erasure on close + OPTIONS CORS preflight +
-            //     413 oversized packet-up POST rejection!
+            //     413 oversized packet-up POST rejection.
             for (int i = 0; i < 8; ++i) {
                 auto opt_s = up_h2->open_stream(
                     "OPTIONS", "https", "www.example.com",
@@ -1471,10 +1471,10 @@ int main() {
                 assert(opt_s->wait_response_status() == 200);
                 assert(opt_s->header("access-control-allow-methods").has_value());
             }
-            // All completed POST + OPTIONS streams on `up_h2` must be erased!
+            // All completed POST + OPTIONS streams on `up_h2` must be erased.
             assert(up_h2->active_stream_count() == 0);
 
-            // Oversized (> 1 MiB) packet-up POST must be rejected with HTTP 413!
+            // Oversized (> 1 MiB) packet-up POST must be rejected with HTTP 413.
             {
                 std::vector<uint8_t> huge(1024 * 1024 + 1024, 0x77);
                 std::string p = "/xhttp-api/" + xhttp::generate_session_uuid() + "/0";
@@ -1490,7 +1490,7 @@ int main() {
             std::fprintf(stderr, "vless_e2e C4 unpaired GET\n");
             // C4. P0-7: Unpaired GET times out at pairing_timeout (200ms), while
             //     a PAIRED packet-up session survives > 2x pairing_timeout (450ms)
-            //     with ZERO uplink activity!
+            //     with no uplink activity.
             {
                 std::string unpaired = xhttp::generate_session_uuid();
                 auto u_get = down_h2->open_stream(
@@ -1499,7 +1499,7 @@ int main() {
                 uint8_t u_tmp[64];
                 bool u_failed = false;
                 size_t u_n = u_get->read_body(u_tmp, sizeof(u_tmp), u_failed);
-                assert(u_n == 0);  // closed cleanly after pairing timeout!
+                assert(u_n == 0);  // closed cleanly after pairing timeout.
             }
             std::fprintf(stderr, "vless_e2e C4 paired GET\n");
             {
@@ -1517,7 +1517,7 @@ int main() {
                        p0->write_body(vreq_bytes.data(), vreq_bytes.size(), true) &&
                        p0->wait_response_status() == 200);
 
-                // Stay idle on uplink for 450ms (> 2x the 200ms pairing timeout!).
+                // Stay idle on uplink for 450ms (> 2x the 200ms pairing timeout).
                 std::this_thread::sleep_for(std::chrono::milliseconds(450));
 
                 const char* msg = "SURVIVED_IDLE_UPLINK";
@@ -1544,7 +1544,7 @@ int main() {
             }
 
             std::fprintf(stderr, "vless_e2e C5 server first\n");
-            // C5. Server-first banner over XHTTP stream-one with `sniff: true`!
+            // C5. Server-first banner over XHTTP stream-one with `sniff: true`.
             {
                 VlessLandingConfig bcfg;
                 bcfg.address = "127.0.0.1";
@@ -1566,7 +1566,7 @@ int main() {
             }
 
             std::fprintf(stderr, "vless_e2e C6 multiplexing\n");
-            // C6. Mux TCP >65535B write chunking + duplicate SessionID cleanup!
+            // C6. Mux TCP >65535B write chunking + duplicate SessionID cleanup.
             {
                 auto mux_s = up_h2->open_stream(
                     "POST", "https", "www.example.com", "/xhttp-api/",
@@ -1590,7 +1590,7 @@ int main() {
                 auto mnew_wire = vl::encode_mux_frame(mnew).value();
                 assert(mux_s->write_body(mnew_wire.data(), mnew_wire.size(), false));
 
-                // Send 96 KiB (> 65535B) in chunked Mux TCP frames and verify exact echo!
+                // Send 96 KiB (> 65535B) in chunked Mux TCP frames and verify exact echo.
                 std::vector<uint8_t> big_mux(96 * 1024);
                 for (size_t i = 0; i < big_mux.size(); ++i) {
                     big_mux[i] = static_cast<uint8_t>((i * 53 + 11) & 0xFF);
@@ -1663,7 +1663,7 @@ int main() {
             // C7. H2 strict receive flow-control enforcement: a malicious peer
             //     that ignores the advertised 1.5 MiB window and blasts > 1.5 MiB
             //     of DATA frames into an unread stream receives GOAWAY with
-            //     FLOW_CONTROL_ERROR (0x03) and is disconnected immediately!
+            //     FLOW_CONTROL_ERROR (0x03) and is disconnected immediately.
             {
                 int h2_sp[2];
                 assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, h2_sp) == 0);
@@ -1696,7 +1696,7 @@ int main() {
                 };
 
                 // Queue raw H2 client preface + empty SETTINGS + HEADERS(stream 1, POST https /)
-                // BEFORE `create_server()` synchronously reads the 24-byte client preface!
+                // BEFORE `create_server()` synchronously reads the 24-byte client preface.
                 const uint8_t init_wire[] = {
                     'P',  'R',  'I',  ' ',  '*',  ' ',  'H',  'T',  'T',  'P',  '/',  '2',
                     '.',  '0',  '\r', '\n', '\r', '\n', 'S',  'M',  '\r', '\n', '\r', '\n',
@@ -2347,7 +2347,7 @@ int main() {
         }
     }
 
-    // E. Review-hardening regressions:
+    // E. Session limits, isolation and cancellation.
     //    - E1: XHTTP `StreamUp` client reset (> 128 worker pool size) & unpaired
     //          pairing timeout wake workers immediately without wedging `worker_pool_`.
     //    - E2: Pre-auth XHTTP `PacketUp` pending queue stays bounded (`<= 2 MiB`
@@ -2435,7 +2435,7 @@ int main() {
                 return {fd, std::move(h2)};
             };
 
-            // E1a. Open 160 (> 128 worker_pool_ threads!) unpaired StreamUp POSTs,
+            // E1a. Open 160 (> 128 worker_pool_ threads) unpaired StreamUp POSTs,
             //      wait for `:status 200`, and immediately `cancel()` (`RST_STREAM`).
             //      Every worker must wake immediately on `set_close_callback`.
             const auto t0 = std::chrono::steady_clock::now();
@@ -2524,7 +2524,7 @@ int main() {
                 };
                 assert(post_seq(1) == 200);  // 900 KiB <= 2 MiB
                 assert(post_seq(2) == 200);  // 1800 KiB <= 2 MiB
-                assert(post_seq(3) == 409);  // 2700 KiB > 2 MiB per-session pre-auth cap!
+                assert(post_seq(3) == 409);  // 2700 KiB > 2 MiB per-session pre-auth cap.
 
                 down_s->cancel();
                 dh2->shutdown();
@@ -2575,7 +2575,7 @@ int main() {
             assert(cstate != nullptr);
 
             // Connect a Mux client with tiny SO_RCVBUF that opens 4 TCP substreams
-            // to `blast_server` (spanning reactor shards) and NEVER calls `recv()`!
+            // to `blast_server` (spanning reactor shards) and never calls `recv()`.
             int stalled_fd = ::socket(AF_INET, SOCK_STREAM, 0);
             assert(stalled_fd >= 0);
             int tiny_rcv = 8192;
@@ -2610,7 +2610,7 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
             // Now run 8 concurrent normal VLESS TCP echo streams (hitting all 4 shards)
-            // while `stalled_fd` remains completely unread!
+            // while `stalled_fd` remains completely unread.
             VlessLandingConfig lcfg;
             lcfg.address = "127.0.0.1";
             lcfg.port = mport;
@@ -2717,7 +2717,7 @@ int main() {
             tcfg.short_id = "aabbccdd";
             auto tland = make_vless_landing(tcfg);
 
-            // Authenticated VLESS stream succeeds promptly despite the 20 probes!
+            // Authenticated VLESS stream succeeds promptly despite the 20 probes.
             {
                 auto ok_s = tland(Destination{"127.0.0.1", plain_echo_server.port(),
                                               Transport::Tcp});
@@ -2730,7 +2730,7 @@ int main() {
                 assert(got_hi == hi);
             }
 
-            // E4b. `abort()` on a blocked `VlessClientTcpStream::read()` returns 0 promptly!
+            // E4b. `abort()` on a blocked `VlessClientTcpStream::read()` returns 0 promptly.
             {
                 auto blocked_tcp = tland(Destination{"127.0.0.1", silent_hold_server.port(),
                                                      Transport::Tcp});
@@ -2751,7 +2751,7 @@ int main() {
                 assert(ab_ms < 1500);
             }
 
-            // E4c. `abort()` on a blocked `VlessClientXhttpStream::read()` returns 0 promptly!
+            // E4c. `abort()` on a blocked `VlessClientXhttpStream::read()` returns 0 promptly.
             {
                 Outbound xob2;
                 Stats xst2;
@@ -2789,7 +2789,7 @@ int main() {
                 assert(ab_ms < 1500);
             }
 
-            // All 20 unauthenticated fallback probes close within fallback_idle_timeout_ms!
+            // All 20 unauthenticated fallback probes close within fallback_idle_timeout_ms.
             for (int pfd : probe_fds) {
                 pollfd rpfd{pfd, POLLIN, 0};
                 assert(::poll(&rpfd, 1, 1500) > 0);

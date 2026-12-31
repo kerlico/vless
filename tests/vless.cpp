@@ -1,16 +1,59 @@
-// VLESS encoding tests against the official Xray-core wire format:
-// version, uuid (standard + custom UUIDv5 strings), addons protobuf,
-// command, port-then-address, request encoding, and response parsing.
+// Check VLESS wire encoding and mux writer shutdown.
 
 #include "vless.hpp"
+#include "mux_writer.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <vector>
 
 using namespace kerlico::vless;
 
+static void test_mux_writer_lifetime() {
+    struct Sink final : kerlico::InboundStream {
+        size_t read(uint8_t*, size_t) override { return 0; }
+        size_t write(const uint8_t* data, size_t length) override {
+            bytes.insert(bytes.end(), data, data + length);
+            return length;
+        }
+        void abort() override { aborted = true; }
+
+        std::vector<uint8_t> bytes;
+        bool aborted = false;
+    };
+
+    auto sink = std::make_shared<Sink>();
+    std::atomic<bool> stopping{false};
+    std::shared_ptr<kerlico::vless_detail::MuxCarrierTx> queue;
+    const uint8_t header[] = {1, 2};
+    const uint8_t length[] = {0, 1};
+    const uint8_t payload[] = {3};
+    {
+        kerlico::vless_detail::MuxWriter writer(sink, stopping);
+        queue = writer.queue();
+        assert(queue);
+        assert(queue->enqueue(header, 2, length, payload, 1, false));
+        assert(queue->enqueue(header, 2, nullptr, nullptr, 0, false));
+    }
+    // A late callback can hold the queue after the writer has drained it.
+    assert(!queue->enqueue(header, 2, nullptr, nullptr, 0, false));
+    assert(!sink->aborted);
+    const std::vector<uint8_t> expected{1, 2, 0, 1, 3, 1, 2};
+    assert(sink->bytes == expected);
+
+    {
+        kerlico::vless_detail::MuxWriter writer(sink, stopping);
+        assert(writer.queue());
+        stopping.store(true);
+    }
+    assert(sink->aborted);
+}
+
 int main() {
+    test_mux_writer_lifetime();
     // UUID parsing: dashed, plain, Xray custom string UUIDv5, and invalid forms.
     auto dashed = parse_uuid("b831381d-6324-4d53-ad4f-8cda48b30811");
     assert(dashed.has_value());
@@ -269,6 +312,6 @@ int main() {
         assert(tcp_ref_wire.has_value() && tcp_fast == *tcp_ref_wire);
     }
 
-    std::printf("vless encoding tests ok\n");
+    std::printf("vless encoding and mux writer tests ok\n");
     return 0;
 }

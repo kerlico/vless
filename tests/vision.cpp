@@ -91,7 +91,7 @@ int main() {
     assert(!is_complete_record(wrong_type, sizeof wrong_type));
 
     // VisionCodec: byte-by-byte defragmentation across record boundaries & non-TLS END
-    // (must NOT trigger outer direct splice!).
+    // (must NOT trigger outer direct splice).
     {
         VisionCodec writer(uuid);
         VisionCodec reader(uuid);
@@ -101,7 +101,7 @@ int main() {
             std::string msg = "http-chunk-" + std::to_string(i);
             auto wire = writer.seal_write(reinterpret_cast<const uint8_t*>(msg.data()),
                                           msg.size(), sw_write);
-            assert(!sw_write);  // non-TLS uses kCommandEnd, never kCommandDirect!
+            assert(!sw_write);  // non-TLS uses kCommandEnd, never kCommandDirect.
             for (uint8_t b : wire) {
                 bool s = false;
                 reader.push_wire(&b, 1, s);
@@ -117,7 +117,7 @@ int main() {
 
     // VisionCodec: large 16389-byte inner TLS 1.3 ApplicationData record splits
     // into multiple blocks with kCommandContinue and switches to kCommandDirect
-    // ONLY on the final block!
+    // ONLY on the final block.
     {
         VisionCodec writer(uuid);
         VisionCodec reader(uuid);
@@ -157,7 +157,7 @@ int main() {
     }
 
     // P1: Inner TLS 1.2 >8 KiB ApplicationData record MUST emit kCommandEnd on
-    // its final chunk (not kCommandContinue forever!) without triggering direct splice.
+    // its final chunk (not kCommandContinue forever) without triggering direct splice.
     {
         VisionCodec writer(uuid);
         VisionCodec reader(uuid);
@@ -178,7 +178,7 @@ int main() {
         big_tls12[0] = 0x17; big_tls12[1] = 0x03; big_tls12[2] = 0x03;
         big_tls12[3] = 0x30; big_tls12[4] = 0x00;
         auto w1 = writer.seal_write(big_tls12.data(), big_tls12.size(), sw_w);
-        assert(!sw_w);                   // TLS 1.2 uses kCommandEnd, NOT kCommandDirect!
+        assert(!sw_w);                   // TLS 1.2 uses kCommandEnd, NOT kCommandDirect.
         assert(!writer.writer_is_padding());
         reader.push_wire(w1.data(), w1.size(), sw_r);
         assert(!sw_r);
@@ -189,7 +189,7 @@ int main() {
     }
 
     // P1: Back-to-back 16 KiB inner TLS 1.3 ApplicationData records split across
-    // non-aligned 16384B chunks MUST trigger kCommandDirect + direct_tail!
+    // non-aligned 16384B chunks MUST trigger kCommandDirect + direct_tail.
     {
         VisionCodec writer(uuid);
         VisionCodec reader(uuid);
@@ -216,15 +216,15 @@ int main() {
             stream_app.insert(stream_app.end(), rlen, static_cast<uint8_t>(0x30 + r));
         }
 
-        // Feed in 16384B + 16384B + 44B non-aligned chunks (simulating socket recv!).
+        // Feed in 16384B + 16384B + 44B non-aligned chunks (simulating socket recv).
         std::vector<uint8_t> direct_tail;
         auto w1 = writer.seal_write(stream_app.data(), 16384, sw_w, &direct_tail);
         assert(!sw_w && writer.writer_is_padding() && direct_tail.empty());
 
         auto w2 = writer.seal_write(stream_app.data() + 16384, 16384, sw_w, &direct_tail);
-        assert(sw_w);                        // switched to kCommandDirect at Rec1 boundary!
+        assert(sw_w);                        // switched to kCommandDirect at Rec1 boundary.
         assert(!writer.writer_is_padding());
-        assert(direct_tail.size() == 16362); // Rec2 bytes ready for raw TCP send!
+        assert(direct_tail.size() == 16362); // Rec2 bytes ready for raw TCP send.
 
         bool saw_direct = false;
         reader.push_wire(w1.data(), w1.size(), sw_r);
@@ -284,7 +284,7 @@ int main() {
     // `seal_write_into` with 2-byte VLESS response prefix:
     // MUST filter per 8171B chunk (matching Xray ReshapeMultiBuffer + XtlsFilterTls)
     // and emit `kCommandEnd` on chunk 8 within that single call instead of staying
-    // stuck in Vision padding across 8 full 128 KiB writes!
+    // stuck in Vision padding across 8 full 128 KiB writes.
     {
         VisionCodec writer(uuid);
         VisionCodec reader(uuid);
@@ -303,7 +303,7 @@ int main() {
                                framed_len, tail_ptr, tail_len, sw_write,
                                vless_resp, 2);
         assert(!sw_write);
-        assert(!writer.writer_is_padding());  // transitioned to kCommandEnd on chunk 8!
+        assert(!writer.writer_is_padding());  // transitioned to kCommandEnd on chunk 8.
         assert(tail_ptr == nullptr && tail_len == 0);
         assert(framed_len > 2 + plain_bulk.size());
         assert(scratch.data()[0] == 0x00 && scratch.data()[1] == 0x00);
@@ -375,7 +375,7 @@ int main() {
             auto sh_w2 = server_codec.seal_write(server_hello.data() + 3, 40, sw);
             assert(!sw);
 
-            // Interleave remaining ClientHello on read while ServerHello is mid-record!
+            // Interleave remaining ClientHello on read while ServerHello is mid-record.
             server_codec.push_wire(ch_part2.data(), ch_part2.size(), sr);
             assert(!sr);
 
@@ -385,7 +385,7 @@ int main() {
             assert(server_codec.is_tls());
             assert(server_codec.is_xtls_enabled());
 
-            // Next ApplicationData record on write MUST switch to kCommandDirect!
+            // Next ApplicationData record on write MUST switch to kCommandDirect.
             auto app_w = server_codec.seal_write(app_rec.data(), app_rec.size(), sw);
             assert(sw);
 

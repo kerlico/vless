@@ -1,20 +1,7 @@
 #pragma once
 
-/// VLESS inbound (`vless + tcp + XTLS-Vision + REALITY`,
-/// `vless + xhttp + REALITY`, and `VLESS Encryption` `mlkem768x25519plus` over
-/// raw TCP, `h2c` XHTTP, or layered inside REALITY) and VLESS landing client
-/// dialer (`make_vless_landing`), aligned byte-for-byte with Xray-core v25/v26:
-///   - REALITY TLS 1.3 transport (X25519MLKEM768 + X25519, HMAC-SHA512 Ed25519
-///     cert authentication, transparent fallback to real `dest` on failure).
-///   - VLESS post-quantum encryption (`mlkem768x25519plus`, `native`/`xorpub`/
-///     `random`, 1-RTT & 0-RTT ticket resumption, multi-key relay chains).
-///   - VLESS wire framing (UUID + UUIDv5 custom strings, addons protobuf,
-///     TCP & length-prefixed UDP commands, coalesced 2-byte response header).
-///   - XTLS-Vision (outer TLS 1.3 ApplicationData records until `kCommandDirect`
-///     triggers raw TCP splicing / SOCKHASH or header-only XOR passthrough;
-///     `kCommandEnd` keeps outer encryption active).
-///   - XHTTP over HTTP/2 + HPACK (`stream-one`, `stream-up`, `packet-up` with
-///     cross-connection `session_uuid` pairing and `seq` packet reordering).
+// The VLESS inbound and landing share codecs. Supported transports, flow
+// restrictions and per-role defaults are documented in docs/design.md.
 
 #include "kerlico/core/domain.hpp"
 #include "kerlico/outbound/outbound.hpp"
@@ -37,7 +24,7 @@ namespace kerlico {
 struct VlessAccount {
     std::string email;
     std::string id;         // UUID text (dashed/hex UUID or 1..30B custom string)
-    std::string flow;       // "" or "xtls-rprx-vision"
+    std::string flow;       // Empty or a Vision flow, including the UDP/443 variant.
 };
 
 struct VlessListenOptions {
@@ -88,8 +75,8 @@ struct VlessLandingConfig {
     std::string address;
     uint16_t port{};
     std::string uuid;                      // user id
-    std::string flow;                      // "xtls-rprx-vision" (for tcp) or "" (for xhttp)
-    std::string network{"tcp"};            // "tcp" or "xhttp"
+    std::string flow;                      // Optional Vision flow on TCP. XHTTP requires an empty flow.
+    std::string network{"tcp"};            // "tcp", "raw", "xhttp" or "splithttp"
     std::string security;                  // "", "reality", or "none"
     std::string encryption;                // "", "none", or "mlkem768x25519plus..."
     std::string xhttp_path{"/"};

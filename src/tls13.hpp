@@ -133,9 +133,8 @@ public:
     size_t seal_inplace(uint8_t* __restrict rec, uint8_t content_type,
                         size_t payload_len, size_t zero_padding = 0) noexcept;
 
-    // Zero-copy direct seal from `payload` into raw output buffer `rec` (must
-    // have at least `5 + payload_len + 1 + zero_padding + 16` writable bytes).
-    // Uses `EVP_AEAD_CTX_seal_scatter` so `payload` is NEVER copied to scratch!
+    // Seal directly from payload into rec with EVP_AEAD_CTX_seal_scatter.
+    // Reserve at least 5 + payload_len + 1 + zero_padding + 16 writable bytes.
     size_t seal_into(uint8_t* __restrict rec, uint8_t content_type,
                      const uint8_t* __restrict payload, size_t payload_len,
                      size_t zero_padding = 0) noexcept;

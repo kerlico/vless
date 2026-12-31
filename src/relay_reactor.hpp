@@ -1,23 +1,8 @@
 #pragma once
 
-/// Event-driven, threadless 4-shard I/O reactor for Kerlico VLESS data plane
-/// (TCP/Vision + REALITY, XHTTP H2 + REALITY, and CommandMux TCP/UDP substreams):
-///   - macOS / BSD: `kqueue` event dispatch with 256 KiB per-shard reusable
-///     `AlignedRawBuf` scratch + 64 KiB 4-slot TLS 1.3 `readv` slab.
-///   - Linux: Zero-dependency native `<linux/io_uring.h>` **True Proactor**
-///     engine (`SINGLE_ISSUER | DEFER_TASKRUN` initialized inside each shard
-///     thread):
-///       * `IORING_REGISTER_FILES` (Fixed Files / Direct Descriptors, zero
-///         per-I/O atomic `fget`/`fput`)
-///       * `IORING_REGISTER_PBUF_RING` + `IORING_OP_RECV | IORING_RECV_MULTISHOT`
-///         with 64B headroom + 16384B payload + 64B tailroom for 100% in-place
-///         TLS 1.3 sealing & zero `::recv()` syscalls
-///       * Asynchronous `IORING_OP_SEND` directly out of owned PBUF_RING slots
-///         (zero `::send()`, zero `memcpy`, auto-recycled on CQE completion)
-///       * `IOSQE_IO_LINK` chained `IORING_OP_SPLICE` pairs for Vision
-///         `kCommandDirect` zero-copy forwarding inside the kernel
-///     with 100% seamless automatic fallback to `POLL_ADD_MULTI` / `epoll` on
-///     `KERLICO_NO_URING=1`, older kernels (`< 6.0`), or container `seccomp`.
+// VLESS assigns TCP, XHTTP and Mux sessions to 4–16 relay shards. Each
+// shard owns a worker and its poller. Linux uses io_uring when available
+// and falls back to epoll. BSD and macOS use kqueue.
 
 #include "kerlico/core/fast_containers.hpp"
 #include "kerlico/core/parallel_crypto.hpp"
@@ -101,9 +86,8 @@ inline bool set_nonblocking_fd(int fd) noexcept {
 
 class VlessRelayShard;
 
-// Base class for any session hosted on a `VlessRelayShard` (TCP/Vision pair,
-// XHTTP H2 connection, Mux carrier, etc.). All callbacks execute strictly on
-// the owning shard thread — zero cross-thread locks needed on the data path!
+// Only the owning shard calls these hooks. Cross-thread producers must
+// post work or synchronize separately with their session.
 struct ReactorSession : public std::enable_shared_from_this<ReactorSession> {
     virtual ~ReactorSession() = default;
     virtual void on_attach(VlessRelayShard& shard, int64_t now_ms) noexcept = 0;
@@ -134,14 +118,10 @@ inline void flush_tcp_tick(Session& session, Shard& shard) noexcept {
 using FdEventFn = void (*)(void* ctx, int fd, uint32_t events, int64_t now_ms,
                            VlessRelayShard& shard) noexcept;
 
-// Proactor multishot-recv callback:
-//   - `buf_data` points to `pbuf[bid] + kPbufHeadroom` (64B headroom before,
-//     64B tailroom after `buf_data + 16384`).
-//   - `res > 0`: received bytes; `res == 0`: EOF; `res < 0`: `-errno`.
-//   - Return `true` to immediately recycle `bid` back to PBUF_RING;
-//     return `false` if ownership of `bid` was retained/transferred (session
-//     MUST either pass `bid` to `submit_proactor_send_pbuf` or call
-//     `recycle_pbuf(bid)` on teardown).
+// A positive result lends a receive slot with 64 B of headroom and tailroom
+// around 16,384 B. Zero means EOF and a negative result is -errno. Return
+// true to recycle the slot immediately. Returning false transfers ownership
+// to the session until a send completes or teardown calls recycle_pbuf.
 using ProactorRecvFn = bool (*)(void* ctx, int fd, uint8_t* buf_data,
                                 int32_t res, uint16_t bid, int64_t now_ms,
                                 VlessRelayShard& shard) noexcept;
@@ -151,23 +131,16 @@ using ProactorRecvFn = bool (*)(void* ctx, int fd, uint8_t* buf_data,
 using ProactorSendFn = void (*)(void* ctx, int fd, int32_t res, int64_t now_ms,
                                 VlessRelayShard& shard) noexcept;
 
-// Proactor linked-splice completion callback:
-//   - `pulled`: bytes spliced from `src_fd` into the pipe (0 on EOF or EAGAIN).
-//   - `pipe_rem`: residual bytes still in `pipe_rd` if `dst_fd` returned EAGAIN
-//     or partial write (session MUST drain `pipe_rem` from `pipe_rd` inside
-//     this callback before returning so the pipe is returned empty to the pool!).
+// A partial splice leaves pipe_rem bytes in pipe_rd. A user of this callback
+// must drain them before returning the shared pipe.
 using ProactorSpliceFn = void (*)(void* ctx, int src_fd, int dst_fd,
                                   int32_t pulled, int pipe_rd, uint32_t pipe_rem,
                                   bool eof, bool err, int64_t now_ms,
                                   VlessRelayShard& shard) noexcept;
 
 #if defined(__linux__) && KERLICO_VLESS_HAS_URING
-// Zero-dependency Linux 6.x True Proactor io_uring engine:
-//   - SINGLE_ISSUER | DEFER_TASKRUN (init() MUST run on the shard thread!)
-//   - Sparse Fixed File table (IORING_REGISTER_FILES + FILES_UPDATE)
-//   - Provided Buffer Ring (IORING_REGISTER_PBUF_RING) for zero-syscall
-//     multishot IORING_OP_RECV + in-place TLS 1.3 sealing + async IORING_OP_SEND
-//   - Linked IORING_OP_SPLICE pairs for Vision kCommandDirect zero-copy relay
+// Initialize on the issuer thread. Long-lived receive and poll requests
+// use raw descriptors to avoid pinning fixed-file resource generations.
 class VlessProactorUring {
 public:
     static constexpr uint32_t kSetupCoopTaskrun = (1u << 8);
@@ -207,9 +180,8 @@ public:
     static constexpr uint8_t kOpRecv = 27u;
 
     static constexpr uint32_t kMaxFixedFiles = 1024u;
-    // Single 1 MiB provided buffer ring per shard:
-    // 64 × 16512B = 1032 KiB (exact 16384B TLS 1.3 plaintext record, 0 split
-    // records, supports 16-slot 256 KiB parallel-AEAD waves!).
+    // Each shard reserves 64 slots of 16,512 bytes (1,032 KiB). Headroom and
+    // tailroom let the record codec seal a full 16 KiB payload in place.
     static constexpr uint16_t kBufGroupMain = 0u;
     static constexpr uint32_t kPbufCount = 64u;
     static constexpr uint32_t kPbufMask = kPbufCount - 1u;
@@ -432,7 +404,7 @@ public:
     void recycle_pbuf(uint16_t bid) noexcept {
         if (!pbuf_ready_ || bid >= kPbufCount) return;
         UringBuf& b = pbuf_ring_->bufs[pbuf_tail_ & kPbufMask];
-        // NEVER overwrite `b.resv` because `bufs[0].resv` overlays `ring->tail`!
+        // Leave b.resv untouched. The first slot overlaps the ring tail.
         b.addr = reinterpret_cast<uint64_t>(pbuf_data(bid));
         b.len = kPbufDataLen;
         b.bid = bid;
@@ -633,10 +605,8 @@ public:
                 }
             }
             cq_head_->store(c_head, std::memory_order_release);
-            // Submit any newly queued SQEs (crucially `IORING_OP_ASYNC_CANCEL`
-            // from backpressure `mod_fd(fd, 0)`) BEFORE publishing recycled
-            // PBUF_RING slots so non-DEFER_TASKRUN kernels cannot immediately
-            // refill paused multishot RECVs in softirq and trap the loop to OOM!
+            // Submit queued cancellations before returning slots. Otherwise a
+            // paused multishot receive could refill the ring under backpressure.
             if (pending_sqes_ > 0) {
                 submit_now();
             }
@@ -875,8 +845,7 @@ public:
     int splice_pipe_write() const noexcept { return splice_pipe_[1]; }
 #endif
 
-    // True when Linux 6.x Proactor io_uring (PBUF_RING + multishot RECV + async
-    // SEND/SPLICE) is active on this shard.
+    // Asynchronous receives require a registered provided-buffer ring.
     bool has_proactor() const noexcept {
 #if defined(__linux__) && KERLICO_VLESS_HAS_URING
         return use_uring_ && uring_.pbuf_ready();
@@ -1021,10 +990,8 @@ public:
         apply_fd_mask(*slot, /*is_new=*/false);
     }
 
-    // Submits a wave-coalesced scatter `IORING_OP_SENDMSG` directly out of
-    // 1..16 owned PBUF_RING slots (1 `tcp_sendmsg` for up to 256 KiB, zero
-    // `::send()`, zero `memcpy`!). All `bids[0..count)` are auto-recycled on
-    // completion or cancellation.
+    // A successful submission transfers up to 16 slots to the shard. They
+    // are recycled on completion or cancellation.
     static constexpr size_t kMaxSendOpIovs = 16u;
 
     bool submit_proactor_send_pbuf_batch(int fd, const struct iovec* iovs,
@@ -1430,11 +1397,8 @@ private:
             const bool want_w = (slot.desired_mask & kEvWrite) != 0;
             if (want_w && !slot.uring_write_armed) {
                 slot.write_gen = alloc_gen();
-                // NEVER use `IORING_POLL_ADD_MULTI` for `POLLOUT` on TCP sockets:
-                // Linux `tcp_write_space()` only wakes `sk_wq` when `SOCK_NOSPACE`
-                // is set by `tcp_poll()`; one-shot `POLLOUT` guarantees `tcp_poll()`
-                // runs on re-arm after `EAGAIN`, whereas multishot skips `tcp_poll()`
-                // and permanently deadlocks under `::splice()` / non-blocking TX!
+                // Use one-shot POLLOUT so rearming after EAGAIN calls tcp_poll()
+                // again. TCP needs SOCK_NOSPACE set for a later write wakeup.
                 if (uring_.prep_poll_add(
                         slot.fd, slot.fixed_idx, POLLOUT,
                         make_ud(kTagPollWrite, slot.write_gen, slot.fd),
@@ -1524,8 +1488,7 @@ private:
 
     void run_loop() {
 #if defined(__linux__) && KERLICO_VLESS_HAS_URING
-        // Rule #1 (docs/optimization.md §6.4): SINGLE_ISSUER | DEFER_TASKRUN
-        // MUST be initialized on the exact shard worker thread!
+        // SINGLE_ISSUER binds the ring to the thread that initializes it.
         use_uring_ = uring_.init(512);
         if (use_uring_) {
             send_free_top_ = kMaxSendOps;
@@ -1637,8 +1600,7 @@ private:
                                     apply_fd_mask(*live, /*is_new=*/false);
                                 } else if (!live->proactor_recv_mode &&
                                            live->fn != nullptr) {
-                                    // Notify session that async RECV cancel finished
-                                    // (e.g. unlocks immediate SOCKHASH handoff!).
+                                    // A direct handoff must wait for cancellation to complete.
                                     live->fn(live->ctx, id, 0u, now_ms, *this);
                                 }
                             }

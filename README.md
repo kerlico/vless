@@ -1,38 +1,43 @@
 # kerlico/vless
 
-VLESS server inbound and landing dialer for [Kerlico](https://github.com/kerlico/kerlico), written in C++20 and byte-level compatible with Xray-core v25/v26:
+[English](README.md) · [简体中文](README.zh-CN.md)
 
-- **REALITY TLS 1.3**: X25519MLKEM768 (post-quantum hybrid) and X25519 key exchange, HMAC-SHA512 Ed25519 certificate auth, an anti-replay filter, and transparent fallback to the camouflage `dest` on any auth failure.
-- **VLESS Encryption (`mlkem768x25519plus`)**: Xray-core v25/v26 compatible post-quantum handshake (`native` / `xorpub` / `random`, `1rtt` / `0rtt` ticket resumption, multi-key relay chains) over raw TCP (`security: "none"`), `h2c` XHTTP, or layered inside REALITY.
-- **XTLS-Vision**: inline zero-copy AEAD with lock-free multi-core parallel sealing (`seal_inplace_at_seq`), 3-mode `kCommandDirect` (`RawSocket` passthrough, `XorHeadersOnly` for `random`, `KeepOuter` when nested in REALITY).
-- **XHTTP over HTTP/2**: `stream-one` / `stream-up` / `packet-up` / `auto` modes, 16375 B aligned fragmentation, strict receive flow control.
-- **CommandMux / XUDP**: zero-copy mux frames plus native UDP fd takeover.
-- **Linux data-plane acceleration**: eBPF `SOCKHASH` kernel passthrough (zero libbpf dependency) and an `io_uring` Proactor relay, both with automatic fallback (`KERLICO_NO_SOCKMAP=1` / `KERLICO_NO_URING=1`).
+This C++20 module provides the `vless` inbound and landing dialer for [Kerlico](https://github.com/kerlico/kerlico). It implements the Xray-core v25/v26 wire format.
 
-Server inbound aliases: `vless`. Landing role: yes (`vless` landing endpoints).
+- REALITY TLS 1.3 supports hybrid X25519MLKEM768 and X25519 key exchange, HMAC-SHA512 authentication of Ed25519 certificates, replay checks and fallback to `dest` on REALITY authentication failure.
+- VLESS Encryption (`mlkem768x25519plus`) supports `native`, `xorpub` and `random`, `1rtt` and `0rtt` ticket resumption, and multi-key relay chains over raw TCP (`security: "none"`), `h2c` XHTTP or inside REALITY.
+- XTLS-Vision supports in-place AEAD, lock-free parallel sealing (`seal_inplace_at_seq`) and three `kCommandDirect` modes. `RawSocket` passes bytes through, `XorHeadersOnly` preserves `random` header processing and `KeepOuter` retains the outer REALITY layer.
+- XHTTP over HTTP/2 supports `stream-one`, `stream-up`, `packet-up` and `auto` with 16,375 B aligned fragmentation and receive flow control. All XHTTP modes require an empty `flow`.
+- CommandMux and XUDP support zero-copy mux frames and native UDP descriptor adoption.
+- Linux can use eBPF `SOCKHASH` without libbpf and an `io_uring` proactor relay. Both fall back automatically. Set `KERLICO_NO_SOCKMAP=1` or `KERLICO_NO_URING=1` to disable the respective backend.
 
 ## Build and test
 
+Use CMake 3.22 or later and a C++20 compiler. Run these commands from the repository root with Kerlico checked out at `../kerlico`. To fetch the SDK, use a fresh build directory and omit `-DKERLICO_SDK_DIR`. Select a branch or tag with `-DKERLICO_SDK_REF` (default `main`).
+
 ```bash
-cmake -S . -B build -DKERLICO_SDK_DIR=<path to a kerlico checkout>   # omit to fetch kerlico/kerlico
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_DIR="$PWD/../kerlico"
 cmake --build build -j8
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure --no-tests=error
+./build/kerlico-vless-server --version
 ```
 
-This builds the protocol library and the single-protocol server `kerlico-vless-server`, which reads the same config format as `kerlico-server`:
+## Check the configuration and run
+
+The build produces the protocol library and a single-protocol server that reads the same configuration format as `kerlico-server`. Edit the [example configuration](examples/config.json) first.
+
+Replace the example keys and UUIDs before starting the server. Generate a REALITY key pair with `xray x25519`. Put `privateKey` in the inbound settings and `publicKey` in client or landing settings. For VLESS Encryption, run `xray vlessenc` and use `decryption` on the inbound and `encryption` on the client or landing.
 
 ```bash
-./build/kerlico-vless-server -t -c examples/config.json   # check a config
+./build/kerlico-vless-server -t -c examples/config.json
 ./build/kerlico-vless-server -c examples/config.json
 ```
 
-Generate a REALITY key pair with `xray x25519` (put `privateKey` in the node settings and `publicKey` in client / landing configs). Generate `VLESS Encryption` keys with `xray vlessenc` (put `decryption` in the inbound node settings and `encryption` in client / landing configs).
-
 ## Documentation
 
-- [docs/design.md](docs/design.md): wire format, handshake, data plane, configuration.
-- [kerlico/kerlico docs/architecture.md](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md): overall design.
-- [kerlico/kerlico docs/optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) §6.4, §6.6, §7.4, §7.5: io_uring and SOCKHASH techniques and the measured baselines vs official Xray.
+- The [protocol design](docs/design.md) covers the wire format, handshake, session lifecycle, data plane and configuration.
+- The [Kerlico architecture](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md) explains how modules work together.
+- The [optimization guide](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) covers `io_uring`, `SOCKHASH` and measured comparisons with official Xray in §§6.4, 6.6, 7.4 and 7.5.
 
 ## License
 

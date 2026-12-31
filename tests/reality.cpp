@@ -217,7 +217,7 @@ void verify_bad_finished_alert(const std::array<uint8_t, 32>& server_priv,
     auto ks = kerlico::vless::tls13::KeySchedule::build(
         kerlico::vless::tls13::Hash::Sha256, tls_ss->data(), tls_ss->size(), th_sh, th_sh);
 
-    // Open server handshake record (seq 0) so `srv_hs_reader` advances to seq 1!
+    // Open server handshake record (seq 0) so `srv_hs_reader` advances to seq 1.
     kerlico::vless::tls13::RecordCipher srv_hs_reader(
         kerlico::vless::tls13::CipherSuite::Aes128GcmSha256, ks.server_handshake_traffic);
     uint8_t hs_ctype = 0;
@@ -248,7 +248,7 @@ void verify_bad_finished_alert(const std::array<uint8_t, 32>& server_priv,
         assert(write_all_fd_test(cli_sp[1], sealed_bad_fin->data(), sealed_bad_fin->size()));
     }
 
-    // Server MUST emit a 24-byte encrypted TLS 1.3 Fatal Alert before closing!
+    // Server MUST emit a 24-byte encrypted TLS 1.3 Fatal Alert before closing.
     uint8_t alert_wire[24];
     assert(read_exact_fd(cli_sp[1], alert_wire, sizeof(alert_wire)));
     assert(alert_wire[0] == 0x17 && alert_wire[1] == 0x03 && alert_wire[2] == 0x03 &&
@@ -354,7 +354,7 @@ int main() {
                                          parsed_offer->session_id, parsed_offer->raw);
     assert(srv_decoded.has_value() && srv_decoded->short_id == auth.short_id);
 
-    // REALITY X.509 v3 Ed25519 HMAC-SHA512 certificate validation (and BoringSSL d2i_X509 parse!).
+    // REALITY X.509 v3 Ed25519 HMAC-SHA512 certificate validation (and BoringSSL d2i_X509 parse).
     std::array<uint8_t, 32> ed_pub{};
     std::array<uint8_t, 64> ed_priv{};
     ED25519_keypair(ed_pub.data(), ed_priv.data());

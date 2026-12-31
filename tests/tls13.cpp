@@ -142,7 +142,7 @@ int main() {
         assert(kr.key_len > 0 && kr.suite == suite && kr.seq == 4);
 
         // Multi-core parallel batch seal_inplace_at_seq + open_inplace_at_seq +
-        // rollback_read_sequences verification across 16 consecutive TLS 1.3 records!
+        // rollback_read_sequences verification across 16 consecutive TLS 1.3 records.
         static constexpr size_t kBatchRecs = 16;
         static constexpr size_t kSlotStride = 5 + 16384 + 1 + 16;
         std::vector<uint8_t> batch_wire(kBatchRecs * kSlotStride);

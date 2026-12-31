@@ -150,7 +150,7 @@ int main() {
         wire.push_back(static_cast<uint8_t>((flen >> 8) & 0xFF));
         wire.push_back(static_cast<uint8_t>(flen & 0xFF));
         wire.push_back(1);     // HEADERS
-        wire.push_back(0x05);  // END_STREAM | END_HEADERS (single frame!)
+        wire.push_back(0x05);  // END_STREAM | END_HEADERS (single frame)
         wire.insert(wire.end(), {0, 0, 0, 1});  // stream 1
         wire.insert(wire.end(), hblock.begin(), hblock.end());
 
@@ -393,7 +393,7 @@ int main() {
                     seen.fetch_add(len);
                     std::lock_guard lock(mu);
                     cv.notify_all();
-                    return 0;  // 0 bytes acknowledged before abort!
+                    return 0;  // 0 bytes acknowledged before abort.
                 },
                 eof, rst, pre));
 

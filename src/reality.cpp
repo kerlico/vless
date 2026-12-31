@@ -175,7 +175,7 @@ bool walk_hello_body(const uint8_t* body, size_t body_length, ClientHello& out) 
                     static_cast<uint16_t>((uint16_t(ext[inner + 2]) << 8) | ext[inner + 3]);
                 inner += 4;
                 if (inner + key_len > ext_length) return false;
-                // RFC 8446 §4.2.8: clients MUST NOT offer multiple KeyShareEntry
+                // RFC 8446 §4.2.8: clients must not offer multiple KeyShareEntry
                 // values for the same group.
                 if (std::find(seen_groups.begin(), seen_groups.end(), group) !=
                     seen_groups.end()) {

@@ -43,8 +43,7 @@ constexpr int64_t kDefaultH2Window = 65535;
 constexpr uint32_t kAdvertiseWindow = 1536 * 1024;       // 1.5 MiB (stays <= 2 MiB pow2 ring slab while sustaining 1+ Gbps)
 constexpr uint32_t kWindowUpdateThreshold = 256 * 1024;  // 256 KiB
 constexpr size_t kDefaultMaxFrameSize = 16384;
-// 16375B H2 payload + 9B H2 frame header == 16384B == exact max TLS 1.3 record
-// (eliminates the 9-byte runt TLS record on every 16 KiB H2 DATA frame!).
+// Reserve 9 bytes for the frame header so DATA fits one TLS 1.3 record.
 constexpr size_t kAlignedH2DataChunk = 16384 - 9;
 constexpr size_t kMaxAcceptFrameSize = 1024 * 1024;
 constexpr size_t kMaxHeaderBlockSize = 128 * 1024;
@@ -291,12 +290,12 @@ struct H2Connection::Impl {
     size_t span_len{0};
     std::vector<uint8_t> chunk_scratch_;
 
-    // Residual byte buffer used ONLY when an H2 frame straddles TLS record boundaries.
+    // Residual byte buffer used only when an H2 frame straddles TLS record boundaries.
     AlignedRawBuf raw_in;
     size_t raw_head{0};
     size_t raw_tail{0};
 
-    // Frame assembly buffer used ONLY when a frame payload straddles span boundaries.
+    // Frame assembly buffer used only when a frame payload straddles span boundaries.
     AlignedRawBuf frame_scratch_;
     AlignedRawBuf write_frame_scratch_;
     CompactThread reader_thread;
@@ -459,11 +458,9 @@ struct H2Connection::Impl {
         return true;
     }
 
-    // Zero-copy H2 frame reader: when the entire next frame lies inside the
-    // current decrypted TLS 1.3 span, returns a direct pointer into `span_ptr`
-    // with ZERO copy and ZERO memset!
+    // The returned view borrows the current span or frame_scratch_. Consume it
+    // before the next read can refill the span or reuse the scratch storage.
     bool read_frame_view(FrameView& f) {
-        // Fast path: no residual in `raw_in`, check `span_ptr` directly!
         if (raw_head == raw_tail) {
             if (span_pos == span_len) {
                 if (!refill_span()) return false;
@@ -505,7 +502,6 @@ struct H2Connection::Impl {
             f.payload = nullptr;
             return true;
         }
-        // Check if the entire payload sits contiguously in `span_ptr`!
         if (raw_head == raw_tail && (span_len - span_pos) >= len) {
             f.payload = span_ptr + span_pos;
             span_pos += len;
@@ -644,7 +640,7 @@ struct H2Connection::Impl {
         return true;
     }
 
-    // Coalesces connection + stream WINDOW_UPDATE frames into ONE TLS record!
+    // Connection and stream WINDOW_UPDATE frames can share a record.
     bool send_window_updates_unlocked(uint32_t conn_inc, uint32_t sid,
                                       uint32_t stream_inc) {
         if (conn_inc == 0 && stream_inc == 0) return true;
@@ -747,7 +743,7 @@ struct H2Connection::Impl {
                         if (st) {
                             st->recv_window -= static_cast<int64_t>(raw_data_len);
                             if (st->direct_sink) {
-                                // Zero-copy direct uplink fast path: run sink outside lock!
+                                // Keep the sink alive until it runs outside the state lock.
                                 direct_sink = st->direct_sink;
                                 st->direct_unacked_bytes += static_cast<uint32_t>(data_len);
                                 st->consumed_unacked += pad_overhead;
@@ -760,7 +756,7 @@ struct H2Connection::Impl {
                                 size_t copied_to_parked = 0;
                                 if (data_len > 0 && st->parked_dst != nullptr &&
                                     st->recv_buf.empty()) {
-                                    // Parked-Reader Direct Copy: write straight into consumer buffer!
+                                    // A waiting reader lends its buffer until signaled.
                                     copied_to_parked = std::min(st->parked_cap, data_len);
                                     std::memcpy(st->parked_dst, data_ptr, copied_to_parked);
                                     st->parked_got = copied_to_parked;
@@ -1536,7 +1532,6 @@ int64_t H2Stream::read_body_timeout(uint8_t* buffer, size_t capacity,
     {
         std::unique_lock<std::mutex> lock(conn_->impl_->mutex);
         if (st->recv_buf.empty() && !st->recv_eof && !st->reset && !conn_->impl_->closed) {
-            // Register parked-reader zero-copy destination!
             st->parked_dst = buffer;
             st->parked_cap = capacity;
             st->parked_got = 0;
@@ -1555,7 +1550,7 @@ int64_t H2Stream::read_body_timeout(uint8_t* buffer, size_t capacity,
             if (st->parked_got > 0) {
                 taken = st->parked_got;
                 st->parked_got = 0;
-                // Window accounting already updated by reader_loop on parked direct copy!
+                // The reader loop already credited the direct copy.
                 return static_cast<int64_t>(taken);
             }
             if (!ok) return -1;
@@ -1799,7 +1794,7 @@ bool H2Stream::write_body(const uint8_t* data, size_t length, bool end_stream) {
             }
             size_t credit = static_cast<size_t>(
                 std::min(conn_->impl_->conn_send_window, st->send_window));
-            // Batch up to 4 × 16375B = 65500B into ONE coalesced send syscall!
+            // Four aligned DATA payloads fit in one 65,500-byte batch.
             constexpr size_t kMaxBatch = kAlignedH2DataChunk * 4;
             batch = std::min({kMaxBatch, credit, length - sent});
             conn_->impl_->conn_send_window -= static_cast<int64_t>(batch);

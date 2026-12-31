@@ -1,73 +1,86 @@
 # VLESS Design
 
-- Repository: `kerlico/vless` (module `vless`, config alias `vless`)
-- Role: server inbound (`vless + tcp + XTLS-Vision + REALITY`, `vless + xhttp + REALITY`, `VLESS Encryption` `mlkem768x25519plus` over raw TCP / `h2c` XHTTP / layered REALITY) and landing dialer
-- Interoperability: byte-level wire compatibility with Xray-core v25/v26
-- Upstream design: [kerlico/kerlico docs/architecture.md](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md)
+[English](design.md) · [简体中文](zh/design.md)
+
+The `vless` module in `kerlico/vless` provides an inbound and a landing dialer. See the [Kerlico architecture](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md) for routing and landing selection.
 
 ## 1. Scope
 
-**Supported inbound combinations**
+The `vless` alias selects both roles. The inbound accepts the combinations below, and `make_vless_landing` uses the same combinations as a VLESS client.
 
 | Combination | Carrier | Notes |
 |---|---|---|
 | `vless + tcp + XTLS-Vision + REALITY` | TLS 1.3 (in-house record engine) | `flow: xtls-rprx-vision`, CommandMux, XUDP |
 | `vless + xhttp + REALITY` | HTTP/2 (ls-hpack from the SDK) | modes `stream-one`, `stream-up`, `packet-up`, `auto` |
-| `vless + mlkem768x25519plus` (`VLESS Encryption`) | raw TCP (`security: "none"`), `h2c` XHTTP, or layered inside `REALITY` | `native`/`xorpub`/`random`, `1rtt`/`0rtt`, multi-key relay chains, optional `xtls-rprx-vision` |
+| `vless + mlkem768x25519plus` (`VLESS Encryption`) | raw TCP (`security: "none"`), `h2c` XHTTP, or layered inside `REALITY` | `native`/`xorpub`/`random`, `1rtt`/`0rtt`, multi-key relay chains, optional `xtls-rprx-vision` on TCP only |
 
-**Supported landing combinations**: the same three, dialed as a VLESS client (`make_vless_landing`).
-
-**Not supported**: unencrypted raw VLESS (`security: "none"` without `decryption`/`encryption`), TLS certificate carrier (`security: "tls"`), WebSocket / gRPC carriers, and `xtls-rprx-vision` with `packet-up`/`stream-up` XHTTP modes.
+All XHTTP modes require an empty `flow`. Unsupported combinations include unencrypted raw VLESS (`security: "none"` without `decryption`/`encryption`), a certificate-based TLS carrier (`security: "tls"`), WebSocket and gRPC.
 
 ## 2. Interoperability
 
-The reference is Xray-core v25/v26. Verified in `tests/` against the official sources: the VLESS request/response encoding (`tests/vless.cpp`), the `mlkem768x25519plus` wire protocol (`tests/vless_enc.cpp`), the Vision pad/unpad semantics from `proxy/proxy.go` (`tests/vision.cpp`), the REALITY auth core (`tests/reality.cpp`), and the full TLS 1.3 key schedule per RFC 8446 (`tests/tls13.cpp`). End-to-end, `tests/e2e.cpp` runs a real BoringSSL TLS 1.3 dest server and the landing dialer against the inbound across REALITY, `VLESS Encryption`, layered REALITY+Enc, and XHTTP. Bidirectional 2-hop wire interoperability (`Xray client -> Kerlico inbound -> Kerlico landing -> Xray server -> origin`, routing `198.51.100.1` via Xray `freedom` `redirect: 127.0.0.1:0` with `firewall: allow`) is verified directly against official `Xray 26.12.22` (`13/13` cases: `X25519`, `ML-KEM-768`, 2-key chain, `native`/`xorpub`/`random`, `1rtt`/`0rtt`, empty flow, Vision plain and real TLS 1.3, UDP/XUDP, `XHTTP + REALITY + VLESS Encryption`, and `XHTTP + h2c + VLESS Encryption` landing into Xray's `h2c` server).
+The reference is Xray-core v25/v26. The tests check the VLESS request/response encoding (`tests/vless.cpp`), the `mlkem768x25519plus` wire protocol (`tests/vless_enc.cpp`), the Vision pad/unpad semantics from `proxy/proxy.go` (`tests/vision.cpp`), the REALITY auth core (`tests/reality.cpp`), and the full TLS 1.3 key schedule per RFC 8446 (`tests/tls13.cpp`). End-to-end, `tests/e2e.cpp` runs a real BoringSSL TLS 1.3 dest server and the landing dialer against the inbound across REALITY, `VLESS Encryption`, layered REALITY+Enc, and XHTTP.
+
+Bidirectional two-hop wire interoperability (`Xray client -> Kerlico inbound -> Kerlico landing -> Xray server -> origin`, routing `198.51.100.1` via Xray `freedom` `redirect: 127.0.0.1:0` with `firewall: allow`) is verified directly against official `Xray 26.12.22` (`13/13` cases covering `X25519`, `ML-KEM-768`, two-key chain, `native`/`xorpub`/`random`, `1rtt`/`0rtt`, empty flow, Vision plain and real TLS 1.3, UDP/XUDP, `XHTTP + REALITY + VLESS Encryption`, and `XHTTP + h2c + VLESS Encryption` landing into Xray's `h2c` server).
 
 ## 3. Architecture
 
 ```mermaid
 flowchart TB
-    CLI["external VLESS client"]
-    subgraph IN["src/inbound.cpp · VlessInbound"]
-        HS["REALITY handshake<br/>reality.cpp + reality_engine.cpp + tls13.cpp"]
-        ENC["VLESS Encryption<br/>vless_enc.cpp"]
-        VS["Vision codec<br/>vision.cpp"]
-        XH["XHTTP / HTTP2<br/>xhttp_h2.cpp"]
-        RR["relay: reactor / splice / SOCKHASH"]
-    end
-    CORE["vless.cpp<br/>request/response codec"]
-    DEST["dest (camouflage / fallback)"]
-    OUT["kerlico-outbound (SDK)"]
-    LAND["make_vless_landing<br/>(landing half of inbound.cpp)"]
-    RMT["remote VLESS server"]
-    CLI --> HS --> CORE
-    CLI --> ENC --> CORE
-    CORE -- "auth ok" --> OUT
-    CORE -->|"auth fails / replay"| DEST
-    OUT --> LAND --> RMT
+    MOD["module.cpp"] --> IN["VlessInbound<br/>inbound.cpp"]
+    MOD --> LAND["Landing dialer<br/>landing.cpp"]
+    IN --> OUT["kerlico-outbound"] --> LAND
+    IN & LAND --> CODEC["Shared codecs"]
+    CODEC --> CORE["VLESS / Vision<br/>CommandMux / XUDP"]
+    CODEC --> CARRIER["REALITY / XHTTP<br/>VLESS Encryption"]
+    CARRIER --> TLS["TLS 1.3"]
+    IN --> TCP["tcp_stream.cpp"] & MUX["mux.cpp"] & H2["xhttp_inbound.cpp"]
+    H2 --> XH["xhttp_relay.cpp"]
+    MUX & TCP & XH --> RR["Relay reactor"]
 ```
+
+The inbound and landing share codecs. REALITY handles fallback during the outer handshake. A failed VLESS account check terminates the request.
 
 | File | Role |
 |---|---|
 | `src/vless.cpp/.hpp` | VLESS request / response codec (UUID, addons, port-then-address) |
-| `src/vless_enc.cpp/.hpp` | `VLESS Encryption` (`mlkem768x25519plus`): relay chain, 1-RTT/0-RTT, ticket cache, `HeaderCtr` / `HeaderXorFilter`, `EncAead` |
-| `src/reality.cpp/.hpp` | REALITY auth: X25519MLKEM768 / X25519, shortId, X.509 Ed25519 HMAC-SHA512, anti-replay filter |
+| `src/vless_enc.cpp/.hpp` | `VLESS Encryption` (`mlkem768x25519plus`) relay chain, 1-RTT/0-RTT, ticket cache, `HeaderCtr` / `HeaderXorFilter`, `EncAead` |
+| `src/reality.cpp/.hpp` | REALITY authentication with X25519MLKEM768 / X25519, shortId, X.509 Ed25519 HMAC-SHA512, anti-replay filter |
 | `src/reality_engine.cpp/.hpp` | TLS 1.3 record read/write engine used for the REALITY carrier |
 | `src/tls13.cpp/.hpp` | RFC 8446 key schedule and record cipher (both server and client roles) |
 | `src/vision.cpp/.hpp` | XTLS-Vision padding codec, `kCommandEnd/Direct` handling |
-| `src/xhttp_h2.cpp/.hpp` | XHTTP over HTTP/2 with ls-hpack: framing, flow control, packet-up reassembly |
-| `src/relay_reactor.hpp` | io_uring Proactor relay (`VlessRelayReactor`), with epoll / kqueue fallback |
+| `src/xhttp_h2.cpp/.hpp` | XHTTP over HTTP/2 with ls-hpack, framing and flow control |
+| `src/relay_reactor.hpp` | `io_uring` proactor relay (`VlessRelayReactor`) with `epoll` / `kqueue` fallback |
 | `src/sockmap.hpp` | zero-dependency eBPF `SOCKHASH` kernel splice path |
-| `src/inbound.cpp/.hpp` | `VlessInbound` assembly and `make_vless_landing` |
-| `src/module.cpp` | `kerlico::modules::vless()`: JSON → inbound / landing |
+| `src/inbound.cpp/.hpp` | `VlessInbound` listener, connection and worker lifetime, REALITY fallback and transport selection |
+| `src/inbound_state.hpp` | Private `VlessInbound::Impl` state shared across workers, including account snapshots, XHTTP lanes and full-cone UDP legs |
+| `src/transport.cpp/.hpp` | Socket setup, endpoint resolution and connection helpers for landings and the REALITY target |
+| `src/landing.cpp` | `make_vless_landing` and client TCP, XHTTP and XUDP streams. Consecutive dials to one landing share ticket state. |
+| `src/pending_bytes.hpp` | `ContiguousByteBuffer` holds unread bytes across framed reads. |
+| `src/server_stream.hpp` | Factories for TCP and framed inbound streams, including ownership transfer on adoption |
+| `src/tcp_stream.cpp` | `VlessServerTcpStream` adapts a connection to the SDK stream interface and transfers buffered data to the shard in order. |
+| `src/tcp_relay.hpp` | `VlessTcpReactorSession` owns the socket pair, pending writes, event interests and half-close state. |
+| `src/tcp_pump.cpp` | Readiness-driven uplink and downlink, including the record encoder shared with the proactor |
+| `src/tcp_proactor.cpp` | Completion-driven I/O, provided-buffer ownership and batched sends |
+| `src/mux.cpp` | CommandMux and XUDP substreams, per-target adoption and full-cone cleanup |
+| `src/mux_writer.hpp` | `MuxWriter` owns the carrier writer thread. Relay callbacks share only the `MuxCarrierTx` queue. |
+| `src/xhttp_inbound.cpp` | HTTP/2 request classification, session lookup, VLESS account validation and dispatch |
+| `src/xhttp_lane.hpp` | `XhttpSessionLane` pairs split requests and orders packet-up fragments under the pre-authentication budget. |
+| `src/xhttp_relay.cpp` | Framed streams for UDP and XHTTP, direct uplink delivery and flow-controlled downlink |
+| `src/module.cpp` | `kerlico::modules::vless()` parses JSON for inbounds and landings |
 
 ## 4. Wire format
 
-VLESS request (after the outer carrier is established): `[version][uuid 16B][addonsLen][addons protobuf][command][port BE u16][address]`. Response: `[version][addonsLen][addons]`. Command `0x01` TCP, `0x02` UDP, `0x03` Mux. The UUID accepts standard form and Xray custom UUIDv5 strings.
+| Message | Fields in wire order |
+|---|---|
+| VLESS request after carrier setup | `[version][uuid 16B][addonsLen][addons protobuf][command]` |
+| TCP (`0x01`) or UDP (`0x02`) destination | `[port BE u16][address]` follows the command. Mux (`0x03`) puts destinations in substream frames instead. |
+| VLESS response | `[version][addonsLen][addons]` |
 
-REALITY rides on a genuine TLS 1.3 ClientHello: the client's X25519(X25519MLKEM768) share carries the sealed auth (`session_id` = AES-256-GCM over the auth data), shortId padding rides the session id field, and the certificate is an X.509 Ed25519 whose signature bytes carry an HMAC-SHA512. The server answers with a real TLS 1.3 handshake driven by `tls13.cpp`; on auth failure it proxies the whole connection to `dest` unchanged.
+The UUID accepts standard form and Xray custom UUIDv5 strings.
 
-Vision framing (Xray `proxy/proxy.go` semantics): the first payload block is padded and UUID-stripped; after inner TLS 1.3 is detected the direction switches to `kCommandDirect` (raw passthrough), otherwise large plain blocks are sent with `kCommandEnd` padding and the codec is released immediately. `VisionCodec` keeps independent `TrafficState` reassembly buffers for read and write so concurrent bidirectional TLS handshakes cannot mix split `< 6 B` headers or fragmented `ServerHello` records across directions, while sharing the monotonic `is_tls`, `is_tls12_or_above` and `enable_xtls` capability latches once detected.
+The REALITY TLS 1.3 ClientHello carries the sealed authentication data in `session_id`. The X25519 key share (standalone or part of X25519MLKEM768) contributes to authentication key derivation. AES-256-GCM protects the data, including the padded `shortId`. The X.509 Ed25519 certificate carries an HMAC-SHA512 in its signature. The server uses `tls13.cpp` for TLS 1.3 and can forward the original bytes to `dest` on REALITY authentication failure.
+
+Vision follows Xray `proxy/proxy.go`. The sender pads the first block and the receiver strips the UUID. Inner TLS 1.3 detection switches that direction to `kCommandDirect`. Large plaintext blocks use `kCommandEnd` to finish padding and release the codec. `VisionCodec` keeps independent `TrafficState` reassembly buffers for read and write so concurrent bidirectional TLS handshakes cannot mix split `< 6 B` headers or fragmented `ServerHello` records across directions, while sharing the monotonic `is_tls`, `is_tls12_or_above` and `enable_xtls` capability latches once detected.
 
 `VLESS Encryption` (`mlkem768x25519plus`) wraps streams in TLS-shaped records `[23, 3, 3, BE16(len + 16)][ciphertext][tag 16B]` (`21 B` overhead, no inner content-type byte, up to `16,384 B` plaintext per record). Key derivation uses raw-context BLAKE3 (`blake3_hasher_init_derive_key_raw`) with `AES-256-GCM` when hardware AES is present (client) or `ChaCha20-Poly1305` fallback (server flips on the first `18 B` encrypted length). In `random` mode (`xor_mode == 2`), `HeaderXorFilter` applies AES-256-CTR (`DeriveKey("VLESS", key)`) across 5-byte record headers.
 
@@ -81,7 +94,7 @@ sequenceDiagram
         S-->>C: serverRandom(16B, skip=16) + encrypted response
     else 0-RTT ticket expired or missing
         S-->>C: 1279..2278B random noise failing DecodeHeader
-        Note over C: invalidates cached ticket; next dial uses 1-RTT
+        Note over C: invalidate cached ticket on rejection, use 1-RTT on next dial
     else 1-RTT
         C->>S: encLen + enc(ephem ML-KEM-768 ek + X25519 pub) + padded chunks
         S-->>C: enc(srv ct + X25519 pub) + encTicket(32B) + padded chunks
@@ -89,7 +102,9 @@ sequenceDiagram
     end
 ```
 
-When Vision detects inner TLS 1.3 (`kCommandDirect`) on a `VLESS Encryption` session, the reactor chooses one of three direct modes:
+A rejected 0-RTT ticket is invalidated so the next dial uses 1-RTT.
+
+When Vision detects inner TLS 1.3 (`kCommandDirect`) on a `VLESS Encryption` session, the reactor chooses one of three direct modes.
 
 ```mermaid
 flowchart LR
@@ -97,6 +112,8 @@ flowchart LR
     D -->|"raw TCP, random mode"| XO["DirectMode::XorHeadersOnly<br/>drop AEAD, keep HeaderXorFilter"]
     D -->|"raw TCP, native / xorpub"| RS["DirectMode::RawSocket<br/>eBPF SOCKHASH / splice()"]
 ```
+
+Only `RawSocket` permits direct kernel forwarding. The other modes retain header processing or outer TLS.
 
 ## 5. Handshake and session lifecycle
 
@@ -106,22 +123,22 @@ sequenceDiagram
     participant I as VlessInbound
     participant D as dest (real TLS)
     participant O as Outbound
-    C->>I: TLS ClientHello (REALITY auth sealed in key share)
-    alt auth ok (after AES-GCM + time window + shortId + anti-replay)
-        I->>I: tls13 server handshake
-        I->>C: VLESS response
+    C->>I: TLS ClientHello with sealed session_id
+    I->>D: Forward original ClientHello
+    alt REALITY authentication succeeds
+        I->>I: TLS 1.3 server handshake
         C->>I: VLESS request (uuid, command, target)
+        I->>I: Validate account and flow
         I->>O: Handoff(tag, user, target, stream)
-        O-->>I: connected stream
-        I->>I: Vision / XHTTP codec per direction
-        I-->>C: relay both directions
-    else auth fails or replayed hello
-        I->>D: proxy untouched bytes
-        D-->>C: real TLS handshake with dest
+        O-->>I: Connected stream or native adoption
+        I-->>C: VLESS response and relayed data
+    else REALITY authentication fails or hello is replayed
+        I->>D: Forward remaining original bytes
+        D-->>C: Real TLS handshake through inbound
     end
 ```
 
-State per connection (Vision path):
+On this REALITY TCP path, the VLESS request follows the TLS handshake. The Vision state below applies to an accepted account.
 
 ```mermaid
 stateDiagram-v2
@@ -131,18 +148,23 @@ stateDiagram-v2
     AuthOk --> VisionPadded : first block pad/unpad
     VisionPadded --> Direct : inner TLS 1.3 detected
     VisionPadded --> End : plain payload, kCommandEnd
-    Direct --> Relay : zero-copy passthrough
+    Direct --> Relay : selected direct mode
     End --> Relay
     Relay --> [*] : either side closes
     Fallback --> [*] : proxied to dest
 ```
 
+`kCommandEnd` ends padding. `kCommandDirect` can also change which record layers remain active.
+
 ## 6. Data plane
 
-Three backends, chosen at runtime per connection, all falling back automatically:
+The relay selects the event backend at runtime. Raw TCP pairs can also use kernel forwarding.
 
 ```mermaid
 flowchart LR
+    OS["Relay platform"] -->|"Linux"| UR
+    OS -->|"macOS / BSD"| KQ
+    RAW["Linux raw TCP pair"] --> SM
     subgraph LINUX["Linux"]
         UR["io_uring reactor<br/>relay_reactor.hpp<br/>KERLICO_NO_URING=1 disables"]
         SM["eBPF SOCKHASH<br/>sockmap.hpp<br/>KERLICO_NO_SOCKMAP=1 disables"]
@@ -154,7 +176,13 @@ flowchart LR
     SM --> SP
 ```
 
-Details and measured effects: [optimization.md §6](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) (io_uring dual backend §6.4, SOCKHASH §6.6, socket baselines §6.5) and §7.4–§7.5 for the measured baselines. On Linux 6.x, `VlessProactorUring` uses raw descriptors rather than `IORING_REGISTER_FILES` so long-lived multishot `POLL_ADD`/`RECV` operations never pin `io_rsrc_node` epochs on `ctx->rsrc_ref_list`, and `del_fd()` submits queued cancellations immediately. CommandMux/XUDP caps per-session `udp_legs` at `512` and shared `fullcone_legs` at `2048` (sweeping closed entries before rejecting new targets). Adopted CommandMux/XUDP downlink callbacks enqueue frames into a bounded per-carrier `ContiguousByteRing` flushed by a dedicated 256 KiB carrier writer thread (pausing `target_fd_` reads above `1 MiB`, resuming at `256 KiB`, dropping lossy UDP above `2 MiB`, and aborting at `8 MiB`), so a stalled Mux client never blocks a shared `VlessRelayShard` thread.
+Linux falls back from `io_uring` to `epoll` and from `SOCKHASH` to `splice`. See [optimization.md §6](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) (`io_uring` dual backend §6.4, `SOCKHASH` §6.6, socket baselines §6.5) and §7.4–§7.5 for the measured baselines.
+
+On Linux 6.x, `VlessProactorUring` uses raw descriptors rather than `IORING_REGISTER_FILES` so long-lived multishot `POLL_ADD`/`RECV` operations never pin `io_rsrc_node` epochs on `ctx->rsrc_ref_list`, and `del_fd()` submits queued cancellations immediately. CommandMux/XUDP caps per-session `udp_legs` at `512` and shared `fullcone_legs` at `2048` (sweeping closed entries before rejecting new targets).
+
+CommandMux/XUDP callbacks on a `VlessRelayShard` enqueue frames in a bounded `ContiguousByteRing` for each carrier. A dedicated thread with a 256 KiB stack writes the frames. At `1 MiB` of queued data, the shard pauses reads from `target_fd_`. Reads resume at or below `256 KiB`. The queue drops lossy UDP frames that would exceed `2 MiB` and aborts the carrier if any other frame would exceed `8 MiB`.
+
+On normal exit the handler allows up to `250 ms` for the writer to drain before aborting the carrier. Inbound shutdown skips this wait. The queue rejects further writes and runs pending callbacks outside its mutex.
 
 ### Relay worker notifications
 
@@ -170,7 +198,7 @@ sequenceDiagram
     R->>R: Attach sessions and run tasks outside the lock
 ```
 
-A post while the pipe drains joins the current batch. The first post after the swap writes a fresh byte. Clearing a separate wake flag before the drain allowed a new byte to be consumed while the flag stayed set. Later posts then skipped the wake, which could leave inbound shutdown waiting forever for its owner-close task.
+A post while the pipe drains joins the current batch. The first post after the swap writes a fresh byte. With a separate wake flag, a drain can consume a new byte while the flag remains set. Later posts can then skip a required wake and leave shutdown waiting indefinitely for its owner-close task.
 
 A shard accepts work only after registering its nonblocking pipe and starting its worker. If setup fails, the shard releases its descriptors and the inbound declines socket adoption before moving any buffered data. The outbound can use its normal relay path.
 
@@ -179,7 +207,7 @@ Shard shutdown waits for synchronous owner cleanup to finish. The worker signals
 ### Resuming a TCP uplink after backpressure
 
 ```mermaid
-flowchart LR
+flowchart TB
     Pause["Target write leaves pending bytes"] --> Wait["Wait for target POLLOUT"]
     Wait --> Event["POLLOUT drains the queue"]
     Wait --> Tick["End-of-batch flush drains the queue first"]
@@ -193,76 +221,83 @@ A batch flush can remove target write interest before the writable callback runs
 ### XHTTP full-duplex writes
 
 ```mermaid
-flowchart LR
+flowchart TB
     Reader["H2 reader"] -->|"WINDOW_UPDATE, ACK, RST_STREAM, GOAWAY"| Queue["16 KiB control FIFO"]
     Queue --> Control["Control worker"]
     Queue -->|"before each DATA batch"| Data["DATA sender"]
     Control & Data & Headers["HEADERS sender"] --> Wire["One wire lock"]
-    Wire --> TLS["REALITY transport"]
+    Wire --> TLS["REALITY or h2c transport"]
 ```
 
 When both peers fill their send buffers, each reader must keep consuming DATA for the other writer to make progress. The reader copies control replies into the FIFO under the connection state lock. The control worker waits for that queue to become nonempty and takes the wire lock before swapping out a batch. A DATA sender also drains pending replies before each batch so a busy connection cannot starve control output. Neither holds the state lock during transport I/O. Credit counts toward the 1.5 MiB receive window when the wire writer takes the batch. After a reset, a pending sender returns unused credit without sending DATA on the canceled stream.
 
 Each H2 connection adds one control worker to its reader, regardless of stream count. It requests a 256 KiB pthread stack and holds at most 16 KiB of pending control bytes plus 16 KiB in flight. At 1,000 connections this adds 1,000 threads, 250 MiB of requested stack space and at most 31.25 MiB of control payload, excluding allocator and thread overhead. Stack reservations do not measure resident memory.
 
-Queue overflow, failed output, peer EOF and shutdown interrupt the transport and wake waiters. A receive window violation allows up to 100 ms for the terminal `GOAWAY(FLOW_CONTROL_ERROR)` to flush before interrupting a blocked writer. `HEADERS` blocks (including single-frame `END_HEADERS`) are capped at `128 KiB` compressed and `128 KiB` decoded RFC 9113 header list size (`256` fields) during HPACK decoding; pre-accept `RST_STREAM` frames are pruned from `accept_queue` with a `256`-stream Rapid-Reset cutoff (`GOAWAY(ENHANCE_YOUR_CALM)`), and unacknowledged `DirectDataSink` bytes are tracked per stream so canceling, resetting or clearing an aborted stream replenishes `conn_recv_window` on stream `0`. In split XHTTP modes, `stream-up` registers a stream close callback and enforces `xhttp_pairing_timeout_ms` while unpaired, and `packet-up` bounds pre-auth buffered bytes (`<= 2 MiB` per session, `<= 16 MiB` global, `<= 256` unauthenticated lanes) until VLESS account lookup succeeds even if `GET` has already claimed downlink. The workers retain the connection state until they exit, including when a close callback releases the last stream.
+Queue overflow, failed output, peer EOF and shutdown interrupt the transport and wake waiters. A receive window violation allows up to 100 ms for the terminal `GOAWAY(FLOW_CONTROL_ERROR)` to flush before interrupting a blocked writer. `HEADERS` blocks (including single-frame `END_HEADERS`) are capped at `128 KiB` compressed and `128 KiB` decoded RFC 9113 header list size (`256` fields) during HPACK decoding. Pre-accept `RST_STREAM` frames are pruned from `accept_queue` with a `256`-stream Rapid-Reset cutoff (`GOAWAY(ENHANCE_YOUR_CALM)`), and unacknowledged `DirectDataSink` bytes are tracked per stream so canceling, resetting or clearing an aborted stream replenishes `conn_recv_window` on stream `0`.
+
+In split XHTTP modes, `stream-up` registers a stream close callback and enforces `xhttp_pairing_timeout_ms` while unpaired, and `packet-up` bounds pre-auth buffered bytes (`<= 2 MiB` per session, `<= 16 MiB` global, `<= 256` unauthenticated lanes) until VLESS account lookup succeeds even if `GET` has already claimed downlink. The workers retain the connection state until they exit, including when a close callback releases the last stream.
 
 ## 7. Configuration
 
-Inbound `settings` (`src/module.cpp`):
+[The module entry point](../src/module.cpp) reads inbound and landing `settings`. Use an empty `flow` for XHTTP and for TCP without Vision.
 
-| Key | Type | Default | Alias | Notes |
-|---|---|---|---|---|
-| `security` | string | `"reality"` if `privateKey` set | — | `"reality"` or `"none"` (requires `decryption` when `"none"`) |
-| `decryption` | string | `""` | — | `mlkem768x25519plus.<native\|xorpub\|random>.<ttl_s>.[<padding>.]<keys...>` |
-| `privateKey` | string | required for `reality` | — | REALITY X25519 private key, base64url |
-| `target` | string | required for `reality` | `dest` | `host:port` of the fallback / camouflaged dest |
-| `serverNames` | string[] | required for `reality` | `serverName` | SNI allow-list |
-| `shortIds` | string[] | `[""]` | `shortId` | hex, 0–16 bytes, padded to 8 |
-| `network` | string | `"tcp"` | `transport` | `tcp` / `raw` or `xhttp` / `splithttp` |
-| `path` | string | `"/"` | `xhttpPath` | XHTTP only |
-| `mode` | string | `"auto"` | `xhttpMode` | `stream-one` / `stream-up` / `packet-up` / `auto` |
-| `flow` | string | `"xtls-rprx-vision"` on pure REALITY tcp; `""` when `decryption` set | — | node-level default flow; users override |
+| Inbound key | Type | Default | Alias and behavior |
+|---|---|---|---|
+| `security` | string | `"reality"` with `privateKey`, otherwise `"none"` | `none` requires enabled `decryption`. |
+| `decryption` | string | `""` | `mlkem768x25519plus.<native\|xorpub\|random>.<ttl_s>.[<padding>.]<keys...>`. The duration accepts seconds or a range with an optional `s` suffix. `"none"` disables this layer. |
+| `privateKey` | string | required for REALITY | Base64url X25519 private key. |
+| `target` | string | required for REALITY | `dest`. REALITY target and fallback in `host:port` form. |
+| `serverNames` | string array or comma-separated string | required for REALITY | `serverName`. Nonempty SNI allowlist. |
+| `shortIds` | string array or comma-separated string | `[""]` | `shortId`. Each value has 0–16 hex digits in pairs, right-padded with zeros to 8 bytes. |
+| `network` | string | `"tcp"` | `transport`. Accepts `tcp` / `raw` and `xhttp` / `splithttp`. |
+| `path` | string | `"/"` | `xhttpPath`. XHTTP only. |
+| `mode` | string | `"auto"` | `xhttpMode`. Accepts `stream-one`, `stream-up`, `packet-up` and `auto`. |
+| `flow` | string | `"xtls-rprx-vision"` on TCP with REALITY alone, otherwise `""` | User settings override this default. |
+| `users` | object array | `[]` | `clients` or `peers`. Node-level `users` takes precedence over all three. |
+| Account `email` | string | required | Nonempty account identifier. |
+| Account `id` | string | required | `uuid`. Standard UUID or Xray custom ID. |
+| Account `flow` | string | node `flow` | An explicit empty string disables Vision. |
 
-Per-user fields: `email`, `id` (UUID, alias `uuid`), `flow`.
+| Landing key | Type | Default | Alias and behavior |
+|---|---|---|---|
+| `id` | string | required | `uuid`. Remote account ID. |
+| `security` | string | `"reality"` with `publicKey`, otherwise `"none"` | `none` requires enabled `encryption`. |
+| `encryption` | string | `""` | `mlkem768x25519plus.<native\|xorpub\|random>.<1rtt\|0rtt>.[<padding>.]<keys...>`. `"none"` disables this layer. |
+| `publicKey` | string | required for REALITY | Base64url REALITY public key. |
+| `shortId` | string | `""` | Same hex format as the inbound. |
+| `serverName` | string | `""` | `sni`. An empty value uses the landing address without brackets. |
+| `network` | string | `"tcp"` | `transport`. Same networks as the inbound. |
+| `path` | string | `"/"` | `xhttpPath`. XHTTP only. |
+| `mode` | string | `"stream-one"` | `xhttpMode`. Same choices as the inbound. `auto` selects `stream-one`. |
+| `flow` | string | `"xtls-rprx-vision"` on TCP with REALITY alone, otherwise `""` | With Vision the landing uses XUDP over `CommandMux`. UDP port 443 requires `xtls-rprx-vision-udp443`. |
 
-Landing `settings`:
-
-| Key | Type | Default | Alias | Notes |
-|---|---|---|---|---|
-| `id` | string | required | `uuid` | user UUID on the remote server |
-| `security` | string | `"reality"` if `publicKey` set | — | `"reality"` or `"none"` (requires `encryption` when `"none"`) |
-| `encryption` | string | `""` | — | `mlkem768x25519plus.<native\|xorpub\|random>.<1rtt\|0rtt>.[<padding>.]<keys...>` |
-| `publicKey` | string | required for `reality` | — | REALITY public key, base64url |
-| `shortId` | string | `""` | — | hex |
-| `serverName` | string | `""` | `sni` | SNI |
-| `network` / `path` / `mode` / `flow` | as inbound | as inbound | | landing `flow` defaults to `xtls-rprx-vision` on pure REALITY tcp, `""` when `encryption` set |
+Both roles recognize `xtls-rprx-vision` and `xtls-rprx-vision-udp443` in configuration. Both use `xtls-rprx-vision` on the wire for Vision. On TCP, Vision accounts accept empty-flow standalone UDP and XUDP with or without Vision framing. They reject TCP substreams over Mux.
 
 ## 8. Security notes
 
-- Auth order: AES-256-GCM unseal, time window (`kMaxTimeDiffSec`), shortId set membership, then the anti-replay filter (`RealityReplayFilter`, 16 shards × 4096 entries, FIFO ring + flat hash). Any failure routes the connection to `dest` — indistinguishable from a real TLS handshake with dest, never a reset. Unauthenticated fallback relays are capped at `16` concurrent sessions with a `15 s` idle and socket-write deadline so fallback probes cannot exhaust `worker_pool_`.
-- The replay filter is checked only after all cheaper checks pass, and a replay falls back to dest (it does not count as an auth win).
+- REALITY checks SNI and the ClientHello fields, opens `session_id` with AES-256-GCM, checks the timestamp (`kMaxTimeDiffSec`, 3,600 s) and `shortId`, then consults `RealityReplayFilter` (16 shards × 4,096 entries, FIFO ring and flat hash).
+- REALITY authentication failure or replay triggers fallback to `dest`. It does not authenticate the user. The default cap is 16 concurrent fallback relays with a 15 s idle and socket-write deadline. A failed destination connection or a full fallback pool can close the connection.
 - `VLESS Encryption` rejects X25519 peer shares with the high bit set (`> 127`), stores 0-RTT tickets in 16 `alignas(64)` shards (FIFO `1024/shard`, lazy `60 s` expiry sweeps, inline 8-slot `nfsKey` replay sets spilling to a `FlatHashMap` capped at `4096`), and returns `1279..2278 B` random noise failing `DecodeHeader` on expired/unknown tickets so clients automatically invalidate their ticket and fall back to 1-RTT.
-- Landing credentials (`uuid`, `publicKey`, `shortId`, `encryption`) and inbound `decryption` keys never appear in logs, the API or error messages.
+- Landing credentials (`uuid`, `publicKey`, `shortId`, `encryption`) and inbound `decryption` keys must never appear in logs, the API or error messages.
 
 ## 9. Testing
 
 | Test | Covers |
 |---|---|
-| `vless` | request / response codec vs Xray-core wire format, standard and custom UUIDv5 |
-| `vless_enc` | `mlkem768x25519plus` parsers and secret hygiene, raw-context BLAKE3 KDF, `HeaderCtr` / `HeaderXorFilter` 1-byte fragmentation, `EncAead` parallel `*_at_seq`, 1-RTT/0-RTT & dual-key chains, replay rejection, expired-ticket noise recovery, X25519 high-bit rejection, max-size (`16,645 B` wire) batch read spill and `128 KiB` slab-tail compaction |
+| `vless` | request / response codec vs Xray-core wire format, standard and custom UUIDv5, mux writer drain and shutdown |
+| `vless_enc` | `mlkem768x25519plus` parsers and secret hygiene, raw-context BLAKE3 KDF, `HeaderCtr` / `HeaderXorFilter` single-byte fragmentation, `EncAead` parallel `*_at_seq`, 1-RTT/0-RTT & dual-key chains, replay rejection, expired-ticket noise recovery, X25519 high-bit rejection, max-size (`16,645 B` wire) batch read spill and `128 KiB` slab-tail compaction |
 | `vision` | pad/unpad roundtrip, UUID stripping, command semantics, TLS 1.3 detection, defragmentation, concurrent bidirectional TLS handshake parsing |
 | `reality` | ClientHello parsing (X25519MLKEM768 0x11ec and X25519 0x001d), key derivation, sealed session_id, shortId, X.509 Ed25519 HMAC cert |
 | `tls13` | RFC 8446 §5.3/§7.1/§7.3 key schedule, Finished, RecordCipher across 0x1301/0x1302/0x1303 |
 | `xhttp_duplex` | In-memory blocked DATA writes, FIFO credit and ACK delivery, peer EOF, queue overflow on reset, write failure, stream cancellation, receive window limit, single-frame `END_HEADERS` / HPACK bomb rejection, Rapid-Reset flood cutoff, and aborted `DirectDataSink` `conn_recv_window` replenishment |
 | `vless_relay_wake` | TCP uplink resumption after a batch flush, a post during the pipe drain, a subsequent independent wake, mixed task and session bursts, reentrant owner shutdown and startup retry after descriptor exhaustion |
-| `vless_e2e` | inbound ↔ landing over a real TLS 1.3 dest: Vision `kCommandDirect` splice, fallback, UDP/XUDP, custom UUID, IPv6, replay, backpressure (A1c), 4 MiB bulk (A1b), `VLESS Encryption` `native`/`xorpub`/`random` × `1rtt`/`0rtt` + `Outbound::dispatch` + `CommandMux` (D1), layered `REALITY + TCP + VLESS Encryption` (D2), `XHTTP + REALITY/h2c + VLESS Encryption` (D3), and review-hardening regressions (`StreamUp` reset/timeout, pre-auth `PacketUp` cap, stalled Mux shard isolation, landing `abort()`, fallback concurrency cap) |
+| `vless_e2e` | inbound ↔ landing over a real TLS 1.3 dest, Vision `kCommandDirect` splice, fallback, UDP/XUDP, custom UUID, IPv6, replay, backpressure, 4 MiB bulk, `VLESS Encryption` `native`/`xorpub`/`random` × `1rtt`/`0rtt` + `Outbound::dispatch` + `CommandMux`, layered `REALITY + TCP + VLESS Encryption`, `XHTTP + REALITY/h2c + VLESS Encryption`, and regressions (`StreamUp` reset/timeout, pre-auth `PacketUp` cap, stalled Mux shard isolation, landing `abort()`, fallback concurrency cap) |
 
 ## 10. Performance
 
-Measured baselines (Tokyo three-host real public-network 1 Gbps, MTU 1500, 4 streams, vs official Xray 26.12.22) are in [optimization.md §7.5](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md); per-technique analysis in §7.4. Highlights: with SOCKHASH, inner-TLS downlink proxy CPU 0.00–0.8% of official Xray at equal bandwidth; Vision rawTCP and XHTTP paths show 50–70% and 27–32% proxy CPU respectively, with RSS 18–30% of official.
+Measured baselines (Tokyo three-host real public-network 1 Gbps, MTU 1500, 4 streams, vs official Xray 26.12.22) are in [optimization.md §7.5](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md). Section 7.4 analyzes each technique. With SOCKHASH, inner-TLS downlink proxy CPU was 0.00–0.8% of official Xray at equal bandwidth. Vision rawTCP and XHTTP paths show 50–70% and 27–32% proxy CPU respectively, with RSS 18–30% of official.
 
-For `VLESS Encryption` (`mlkem768x25519plus`), an isolated `nice -n 15` `2x ABBA` loopback benchmark on macOS arm64 (`1,000 Mbit/s`, 4 streams, `0.2 s` warmup + `3.0 s` window, both servers driven by official `Xray 26.12.22` client) measured `1.65x–3.14x` lower total CPU (`user` CPU up to `9.8x` lower on Vision `innerTLS`), `2.8x–4.7x` fewer Unix syscalls/MiB, and `3.81x–5.10x` lower physical memory (`3.08–3.87 MiB` vs `14.66–15.71 MiB`):
+For `VLESS Encryption` (`mlkem768x25519plus`), an isolated `nice -n 15` `2x ABBA` loopback benchmark on macOS arm64 (`1,000 Mbit/s`, 4 streams, `0.2 s` warmup + `3.0 s` window, both servers driven by official `Xray 26.12.22` client) measured `1.65x–3.14x` lower total CPU (`user` CPU up to `9.8x` lower on Vision `innerTLS`), `2.8x–4.7x` fewer Unix syscalls/MiB, and `3.81x–5.10x` lower physical memory (`3.08–3.87 MiB` vs `14.66–15.71 MiB`).
 
 | Workload (`1,000 Mbit/s`, 4 streams, ML-KEM-768 `0rtt`) | Official `Xray 26.12.22` (`ns/B` / `MiB`) | `kerlico-vless-server` (`ns/B` / `MiB`) | CPU / Memory ratio |
 |---|---:|---:|---:|
