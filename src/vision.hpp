@@ -1,16 +1,9 @@
 #pragma once
 
-/// XTLS Vision protocol, following Xray-core's proxy/proxy.go:
-///
-/// Padding block: [uuid (first block only, 16)] [command(1)] [content_len(2 BE)]
-///                [padding_len(2 BE)] [content] [padding]
-/// Commands:
-///   0 = continue (next Vision block header follows inside outer TLS 1.3)
-///   1 = end      (Vision framing stops; subsequent bytes still stay inside
-///                 outer TLS 1.3 ApplicationData records!)
-///   2 = direct   (inner TLS 1.3 ApplicationData detected; after this block's
-///                 outer TLS 1.3 record drains, bypass outer TLS 1.3 framing
-///                 and splice raw TCP records directly!)
+// Xray Vision blocks contain a UUID (first block only), a command, two
+// big-endian 16-bit lengths, then content and padding. Continue expects
+// another block. End removes padding only. Direct changes the transport
+// after this block drains, subject to the configured outer layers.
 
 #include "kerlico/core/fast_containers.hpp"
 
@@ -112,15 +105,10 @@ public:
     bool is_tls() const noexcept;
     bool is_xtls_enabled() const noexcept;
 
-    // Seals an outbound payload buffer into one or more Vision blocks (or raw
-    // bytes once Vision padding has ended in the write direction).
-    // Note: ALL returned bytes MUST be sent through the outer TLS 1.3 layer;
-    // when `switch_outer_write_direct` is set to true, subsequent writes
-    // AFTER this buffer bypass outer TLS 1.3 record framing!
-    // If `direct_tail` is non-null and `kCommandDirect` triggers at an interior
-    // inner-TLS-record boundary, the remaining raw bytes after that boundary are
-    // placed in `*direct_tail` so the caller sends them directly over raw TCP
-    // right after switching `outer_write_direct`.
+    // Send the returned blocks through the current record layer before acting
+    // on switch_outer_write_direct. When the transition splits the input at
+    // an inner TLS record boundary, direct_tail receives the remaining bytes
+    // for the newly selected direct mode.
     std::vector<uint8_t> seal_write(const uint8_t* plain, size_t length,
                                     bool& switch_outer_write_direct,
                                     std::vector<uint8_t>* direct_tail = nullptr);

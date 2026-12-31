@@ -468,7 +468,7 @@ struct ParsedServerHello {
 };
 
 // Validates a TLS 1.3 ServerHello handshake message (`hs[0] == 0x02`) and
-// locates its single KeyShareEntry (`KeyShareServerHello` has NO list length!).
+// locates its single KeyShareEntry (`KeyShareServerHello` has no list length).
 std::optional<ParsedServerHello> parse_server_hello(
     const std::vector<uint8_t>& hs,
     const std::vector<uint8_t>& expected_session_id) {
@@ -477,7 +477,7 @@ std::optional<ParsedServerHello> parse_server_hello(
     size_t body_len = (size_t(hs[1]) << 16) | (size_t(hs[2]) << 8) | hs[3];
     if (4 + body_len != hs.size()) return std::nullopt;
     if (hs[4] != 0x03 || hs[5] != 0x03) return std::nullopt;
-    // Reject HelloRetryRequest!
+    // Reject HelloRetryRequest.
     if (std::memcmp(hs.data() + 6, kHelloRetryRequestRandom, 32) == 0) {
         return std::nullopt;
     }
@@ -1154,7 +1154,7 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
             }
 
             // In xtls/reality: if the first encrypted handshake record is > 512B,
-            // the target coalesced EE+Cert+CertVerify+Finished into one record!
+            // the target coalesced EE+Cert+CertVerify+Finished into one record.
             if (!server_hello.empty() && enc_hs_lengths.empty() &&
                 rest[0] == kRecordApplicationData && pending_rec_len > 512) {
                 enc_hs_lengths.push_back(pending_rec_len);
@@ -1162,7 +1162,7 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
                 break;
             }
             // If 4 separate handshake records were already captured and a 5th
-            // record header (NewSessionTicket) arrived in the same flight, record its length!
+            // record header (NewSessionTicket) arrived in the same flight, record its length.
             if (!server_hello.empty() && enc_hs_lengths.size() == 4 && pending_rec_len > 0) {
                 ticket_length = pending_rec_len;
                 shape_ready = true;
@@ -1379,7 +1379,7 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
         return HandshakeOutcome::Failed;
     }
 
-    // 7. Read client's Finished (encrypted with `client_handshake_traffic`!),
+    // 7. Read client's Finished (encrypted with `client_handshake_traffic`),
     //    skipping up to 32 compatibility ChangeCipherSpec records.
     //    On decryption/verification/framing errors, emit a 24-byte encrypted
     //    TLS 1.3 Fatal Alert using `server_handshake_traffic` before closing
@@ -1604,7 +1604,7 @@ bool SessionEngine::read_client_span(int client_fd, const uint8_t*& out_ptr,
         }
     }
 
-    // Ultra-fast 1-syscall steady-state path: SO_RCVTIMEO=5s, ZERO ::poll()!
+    // SO_RCVTIMEO lets blocking reads recheck bidirectional idle time.
     for (;;) {
         RawRecordSpan raw_rec;
         RecvStatus rst = impl_->next_raw_record_ex(client_fd, kSteadyPollSliceMs, raw_rec,
@@ -2133,7 +2133,7 @@ bool ClientSessionEngine::handshake(int fd) {
     }
     transcript.update(msg_ee->data(), msg_ee->size());
 
-    // 3b. Certificate -> verify REALITY Ed25519 HMAC-SHA512 signature!
+    // 3b. Certificate -> verify REALITY Ed25519 HMAC-SHA512 signature.
     auto msg_cert = pull_hs_msg(kHsCertificate);
     if (!msg_cert.has_value() || msg_cert->size() < 4 + 1 + 3 + 3 + 2) return false;
     if ((*msg_cert)[4] != 0x00) return false;
@@ -2147,7 +2147,7 @@ bool ClientSessionEngine::handshake(int fd) {
     auto server_ed_pub = verify_reality_ed25519_cert(msg_cert->data() + 11, first_der_len,
                                                      impl_->offer.auth_key);
     if (!server_ed_pub.has_value()) {
-        // Unauthenticated server (fell back to decoy dest)! Fail cleanly!
+        // The fallback target can present a valid TLS certificate without REALITY authentication.
         return false;
     }
     transcript.update(msg_cert->data(), msg_cert->size());

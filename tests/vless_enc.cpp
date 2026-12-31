@@ -402,7 +402,7 @@ void test_replay_and_expired_ticket() {
     ::close(sp[0]);
     ::close(sp[1]);
 
-    // Next attempt against fresh_srv must cleanly use 1-RTT!
+    // Next attempt against fresh_srv must cleanly use 1-RTT.
     std::unique_ptr<enc::SessionEngine> s_rec;
     std::unique_ptr<enc::ClientSessionEngine> c_rec;
     assert(run_fd_handshake(fresh_srv, cli_st, s_rec, c_rec, sf, cf));
@@ -521,7 +521,7 @@ void test_max_frame_batch_read_and_zero_room_boundary() {
         ::close(cfd);
 
         // 2. Exact 128 KiB slab tail boundary (`0 < avail < 5` with `wire_tail_ == 131072`):
-        //    guards against calling `::recv(fd, ..., len=0)` and misinterpreting 0 as EOF!
+        //    guards against calling `::recv(fd, ..., len=0)` and misinterpreting 0 as EOF.
         assert(run_fd_handshake(srv_st, cli_st, srv, cli, sfd, cfd));
         // Warm up ensure_peer_ready_fd and reset wire_head_/wire_tail_ to 0 via one record.
         {
@@ -534,7 +534,7 @@ void test_max_frame_batch_read_and_zero_room_boundary() {
         }
         // Now `wire_` has capacity 131072 (128 KiB) and wire_head_ == wire_tail_ == 0.
         // Seal 7 records of wire len 16384 (plen 16363) + 1 record of wire len 16381
-        // (plen 16360) = 131069 wire bytes, plus 3 bytes of record 9 = 131072 bytes!
+        // (plen 16360) = 131069 wire bytes, plus 3 bytes of record 9 = 131072 bytes.
         std::vector<uint8_t> flight1;
         flight1.reserve(131072);
         size_t expected_f1_plain = 0;

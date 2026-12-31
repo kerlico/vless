@@ -130,7 +130,7 @@ ParseStatus try_decode_mux_frame_view(const uint8_t* data, size_t length,
                                       MuxFrameView& out, size_t& consumed) noexcept;
 
 // Formats a `MuxFrameView` address (`addr_type`/`addr_ptr`/`addr_len`) into a
-// host string (called only on first sight of a new destination/session!).
+// host string (called only on first sight of a new destination/session).
 bool format_mux_addr(uint8_t addr_type, const uint8_t* addr_ptr, size_t addr_len,
                      std::string& host_out);
 

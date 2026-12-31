@@ -101,9 +101,8 @@ public:
 
     const std::string& negotiated_alpn() const;
 
-    // Application phase: decrypts one non-empty ApplicationData record from
-    // `client_fd` (leaving any bytes after that record buffered for Vision
-    // `kCommandDirect` transition!). Returns nullopt on EOF/close_notify/error.
+    // Return one nonempty ApplicationData record or nullopt on EOF,
+    // close_notify or error. Retain trailing wire bytes for a Vision switch.
     std::optional<std::vector<uint8_t>> read_client(int client_fd);
     bool read_client_into(int client_fd, std::vector<uint8_t>& out);
     // Zero-copy in-place read: decrypts inside `client_wire_` and returns a
@@ -168,9 +167,8 @@ public:
     explicit ClientSessionEngine(ClientHelloOffer offer);
     ~ClientSessionEngine();
 
-    // Sends ClientHello, verifies server REALITY TLS 1.3 flight + HMAC-SHA512
-    // Ed25519 certificate + CertificateVerify + Finished, and sends client
-    // CCS + Finished. Returns false cleanly if server fell back to decoy!
+    // Verify the REALITY certificate, CertificateVerify and Finished before
+    // sending CCS and Finished. A connection to the fallback target fails authentication.
     bool handshake(int fd);
 
     const std::string& negotiated_alpn() const;

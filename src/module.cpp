@@ -1,7 +1,4 @@
-// VLESS module entry point: `vless + tcp + XTLS-Vision + REALITY`,
-// `vless + xhttp + REALITY`, and `VLESS Encryption` (`mlkem768x25519plus`) over
-// raw TCP, `h2c` XHTTP, or layered inside REALITY, plus the VLESS landing.
-// See docs/design.md and docs/architecture.md.
+// Only this entry point translates node and landing JSON into protocol options.
 
 #include "kerlico/module/module.hpp"
 #include "inbound.hpp"
