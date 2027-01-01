@@ -604,27 +604,19 @@ void append_dummy_post_hs_record(tls13::RecordCipher& app_writer,
 struct ProbeBioState {
     int fd{-1};
     std::chrono::steady_clock::time_point deadline;
-    bool saw_server_hello{false};
     bool client_sent_finished{false};
     bool saw_ccs{false};
+    std::vector<size_t> pending_outer_app_lens;
     std::vector<size_t> post_hs_lens;
 
     uint8_t rec_hdr[5]{};
     size_t rec_hdr_pos{0};
     size_t rec_body_rem{0};
-    uint8_t cur_rec_type{0};
-    bool need_first_body_byte{false};
 
     void feed_server_bytes(const uint8_t* data, size_t len) {
         size_t i = 0;
         while (i < len) {
             if (rec_body_rem > 0) {
-                if (need_first_body_byte) {
-                    if (cur_rec_type == kRecordHandshake && data[i] == kHsServerHello) {
-                        saw_server_hello = true;
-                    }
-                    need_first_body_byte = false;
-                }
                 size_t take = std::min(rec_body_rem, len - i);
                 rec_body_rem -= take;
                 i += take;
@@ -633,18 +625,17 @@ struct ProbeBioState {
             rec_hdr[rec_hdr_pos++] = data[i++];
             if (rec_hdr_pos == 5) {
                 rec_hdr_pos = 0;
-                cur_rec_type = rec_hdr[0];
+                uint8_t cur_rec_type = rec_hdr[0];
                 size_t rlen = (size_t(rec_hdr[3]) << 8) | rec_hdr[4];
                 rec_body_rem = rlen;
-                need_first_body_byte = (rlen > 0);
                 if (cur_rec_type == kRecordChangeCipherSpec) {
                     saw_ccs = true;
                 } else if (client_sent_finished &&
                            cur_rec_type == kRecordApplicationData &&
-                           post_hs_lens.size() < 4) {
+                           pending_outer_app_lens.size() < 8) {
                     size_t wire_len = 5 + rlen;
                     if (wire_len >= 22 && wire_len <= 16645) {
-                        post_hs_lens.push_back(wire_len);
+                        pending_outer_app_lens.push_back(wire_len);
                     }
                 }
             }
@@ -687,9 +678,6 @@ BIO_METHOD* probe_bio_method() {
             if (in == nullptr || inl <= 0) return 0;
             auto* st = static_cast<ProbeBioState*>(BIO_get_data(bio));
             BIO_clear_retry_flags(bio);
-            if (st->saw_server_hello) {
-                st->client_sent_finished = true;
-            }
             auto now = std::chrono::steady_clock::now();
             if (now >= st->deadline) return -1;
             int rem_ms = static_cast<int>(
@@ -725,17 +713,51 @@ TargetPostHsProfile probe_target_post_hs(int dest_fd, const std::string& server_
     SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
     SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+    // Enable client session caching so BoringSSL advertises psk_key_exchange_modes
+    // (0x002d); RFC 8446 §4.2.9 forbids servers from sending NewSessionTicket without it.
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
+    static const uint8_t kProbeAlpn[] = "\x02h2\x08http/1.1";
+    (void)SSL_CTX_set_alpn_protos(ctx, kProbeAlpn, sizeof(kProbeAlpn) - 1);
+
+    ProbeBioState state;
+    state.fd = dest_fd;
+    state.deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+    SSL_CTX_set_msg_callback(
+        ctx, [](int write_p, int /*version*/, int content_type, const void* buf,
+                size_t len, SSL* ssl_obj, void* /*arg*/) {
+            auto* st = static_cast<ProbeBioState*>(SSL_get_app_data(ssl_obj));
+            if (st == nullptr || content_type != SSL3_RT_HANDSHAKE || len < 4) return;
+            const auto* bytes = static_cast<const uint8_t*>(buf);
+            if (write_p != 0) {
+                if (bytes[0] == kHsFinished) {
+                    st->client_sent_finished = true;
+                }
+                return;
+            }
+            if (bytes[0] == kHsNewSessionTicket && st->post_hs_lens.size() < 4) {
+                const size_t min_wire = 22 + len;
+                size_t wire_len = min_wire;
+                if (!st->pending_outer_app_lens.empty()) {
+                    const size_t outer = st->pending_outer_app_lens.front();
+                    st->pending_outer_app_lens.erase(st->pending_outer_app_lens.begin());
+                    if (outer >= min_wire && outer <= min_wire + 256) {
+                        wire_len = outer;
+                    }
+                }
+                if (wire_len >= 22 && wire_len <= 16645) {
+                    st->post_hs_lens.push_back(wire_len);
+                }
+            }
+        });
 
     SSL* ssl = SSL_new(ctx);
     if (ssl == nullptr) {
         SSL_CTX_free(ctx);
         return profile;
     }
-
-    ProbeBioState state;
-    state.fd = dest_fd;
-    state.deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    SSL_set_app_data(ssl, &state);
 
     BIO* bio = BIO_new(probe_bio_method());
     if (bio == nullptr) {
@@ -751,14 +773,31 @@ TargetPostHsProfile probe_target_post_hs(int dest_fd, const std::string& server_
 
     if (SSL_connect(ssl) == 1) {
         profile.probed = true;
-        // Wait briefly for post-handshake NewSessionTicket records emitted
-        // immediately after client Finished.
+        // BoringSSL and Go TLS 1.3 servers defer flushing post-handshake
+        // NewSessionTicket records over TCP until the server's first write
+        // (HTTP/2 server SETTINGS preface or HTTP/1.1 response).
+        const uint8_t* alpn_ptr = nullptr;
+        unsigned alpn_len = 0;
+        SSL_get0_alpn_selected(ssl, &alpn_ptr, &alpn_len);
+        if (alpn_len == 2 && alpn_ptr != nullptr &&
+            alpn_ptr[0] == 'h' && alpn_ptr[1] == '2') {
+            static const uint8_t kH2PrefaceAndSettings[] =
+                "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                "\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+            (void)SSL_write(ssl, kH2PrefaceAndSettings,
+                            sizeof(kH2PrefaceAndSettings) - 1);
+        } else {
+            const std::string host = server_name.empty() ? "localhost" : server_name;
+            const std::string req =
+                "HEAD / HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
+            (void)SSL_write(ssl, req.data(), static_cast<int>(req.size()));
+        }
         auto post_deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
         if (post_deadline < state.deadline) {
             state.deadline = post_deadline;
         }
-        uint8_t dummy[64];
+        uint8_t dummy[256];
         (void)SSL_read(ssl, dummy, sizeof(dummy));
         profile.saw_ccs = state.saw_ccs;
         profile.post_hs_record_lens = std::move(state.post_hs_lens);
@@ -928,6 +967,7 @@ struct SessionEngine::Impl {
     size_t wire_head_{0};
     size_t wire_tail_{0};
     bool peer_closed{false};
+    bool close_notify_sent{false};
     size_t useless_records{0};
     bool steady_rcvtimeo_armed{false};
     bool steady_rcvtimeo_checked{false};
@@ -1366,12 +1406,6 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
 
     if (ticket_length >= 22 && ticket_length <= 16645) {
         append_dummy_post_hs_record(*impl_->app_writer, ticket_length, flight);
-    } else if (!impl_->target_post_hs.post_hs_record_lens.empty()) {
-        size_t count = 0;
-        for (size_t post_len : impl_->target_post_hs.post_hs_record_lens) {
-            if (++count > 4) break;
-            append_dummy_post_hs_record(*impl_->app_writer, post_len, flight);
-        }
     }
 
     if (!fd_write_all_timeout(client_fd, flight.data(), flight.size(),
@@ -1473,6 +1507,24 @@ HandshakeOutcome SessionEngine::run_ex(int client_fd, int dest_fd,
                 }
                 break;
             }
+        }
+    }
+
+    // RFC 8446 §4.6.1 & §4.2.9: emit post-handshake NewSessionTicket stand-in
+    // record(s) only after verifying ClientFinished and only when the client
+    // advertised psk_dhe_ke (0x01) in psk_key_exchange_modes (0x002d).
+    if (ticket_length == 0 && impl_->hello.offers_psk_dhe_ke &&
+        !impl_->target_post_hs.post_hs_record_lens.empty()) {
+        std::vector<uint8_t> post_hs_flight;
+        size_t count = 0;
+        for (size_t post_len : impl_->target_post_hs.post_hs_record_lens) {
+            if (++count > 4) break;
+            append_dummy_post_hs_record(*impl_->app_writer, post_len, post_hs_flight);
+        }
+        if (!post_hs_flight.empty() &&
+            !fd_write_all_timeout(client_fd, post_hs_flight.data(),
+                                  post_hs_flight.size(), kHandshakeTimeoutMs)) {
+            return HandshakeOutcome::Failed;
         }
     }
 
@@ -1901,6 +1953,19 @@ bool SessionEngine::write_client_h2_data(int client_fd, uint32_t stream_id,
     return ok;
 }
 
+bool SessionEngine::send_close_notify(int client_fd, int timeout_ms) {
+    if (client_fd < 0 || !impl_->app_writer) return false;
+    std::lock_guard<std::mutex> lock(impl_->write_mutex);
+    if (!impl_->app_writer || impl_->close_notify_sent) return true;
+    impl_->close_notify_sent = true;
+    const uint8_t alert[2] = {0x01, 0x00};  // warning(1), close_notify(0)
+    uint8_t rec[24];
+    std::memcpy(rec + 5, alert, 2);
+    const size_t w = impl_->app_writer->seal_inplace(rec, kRecordAlert, 2, 0);
+    if (w == 0) return false;
+    return fd_write_all_timeout(client_fd, rec, w, std::max(1, timeout_ms));
+}
+
 // ====================================================== ClientSessionEngine ==
 
 struct ClientSessionEngine::Impl {
@@ -1916,6 +1981,7 @@ struct ClientSessionEngine::Impl {
     size_t wire_head_{0};
     size_t wire_tail_{0};
     bool peer_closed{false};
+    bool close_notify_sent{false};
     size_t useless_records{0};
 
     Impl() : server_wire_(kInitialWireBufCap) {}
@@ -2486,6 +2552,19 @@ bool ClientSessionEngine::write_server_h2_data(int fd, uint32_t stream_id,
         impl_->write_scratch_.shrink_to(65664);
     }
     return ok;
+}
+
+bool ClientSessionEngine::send_close_notify(int fd, int timeout_ms) {
+    if (fd < 0 || !impl_->app_writer) return false;
+    std::lock_guard<std::mutex> lock(impl_->write_mutex);
+    if (!impl_->app_writer || impl_->close_notify_sent) return true;
+    impl_->close_notify_sent = true;
+    const uint8_t alert[2] = {0x01, 0x00};  // warning(1), close_notify(0)
+    uint8_t rec[24];
+    std::memcpy(rec + 5, alert, 2);
+    const size_t w = impl_->app_writer->seal_inplace(rec, kRecordAlert, 2, 0);
+    if (w == 0) return false;
+    return fd_write_all_timeout(fd, rec, w, std::max(1, timeout_ms));
 }
 
 }  // namespace kerlico::vless::reality

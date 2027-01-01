@@ -46,6 +46,7 @@ struct ClientHello {
     std::vector<uint8_t> standalone_x25519_share;   // 32-byte 0x001d share
     std::vector<uint16_t> cipher_suites;
     std::vector<std::string> alpn_protocols;
+    bool offers_psk_dhe_ke{false};                  // RFC 8446 §4.2.9 psk_dhe_ke (0x01)
     size_t wire_consumed{0};                        // total TLS record bytes consumed from wire
 };
 

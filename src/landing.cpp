@@ -325,6 +325,10 @@ public:
         }
         header_cv_.notify_all();
         if (!is_udp_ && fd_ >= 0) {
+            if (engine_ && !enc_engine_ &&
+                !outer_write_direct_.load(std::memory_order_relaxed)) {
+                (void)engine_->send_close_notify(fd_);
+            }
             ::shutdown(fd_, SHUT_WR);
         }
     }

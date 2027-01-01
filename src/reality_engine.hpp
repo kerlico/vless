@@ -135,6 +135,10 @@ public:
                               uint8_t final_flags, const uint8_t* payload,
                               size_t length, size_t max_frame_payload);
 
+    // Emits a single encrypted TLS 1.3 warning close_notify alert (24 wire bytes)
+    // when outer TLS record framing is active. Idempotent across calls.
+    bool send_close_notify(int client_fd, int timeout_ms = 2000);
+
     // Extracts and clears any raw unread wire bytes buffered after the last
     // decrypted TLS record (called when uplink switches to Vision `kCommandDirect`).
     std::vector<uint8_t> drain_unread_wire();
@@ -187,6 +191,10 @@ public:
     bool write_server_h2_data(int fd, uint32_t stream_id, uint8_t final_flags,
                               const uint8_t* payload, size_t length,
                               size_t max_frame_payload);
+
+    // Emits a single encrypted TLS 1.3 warning close_notify alert (24 wire bytes)
+    // when outer TLS record framing is active. Idempotent across calls.
+    bool send_close_notify(int fd, int timeout_ms = 2000);
 
     // Drains unread wire bytes when downlink switches to Vision `kCommandDirect`.
     std::vector<uint8_t> drain_unread_wire();

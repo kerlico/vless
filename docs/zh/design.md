@@ -78,7 +78,7 @@ flowchart TB
 
 UUID 支持标准格式及 Xray 自定义 UUIDv5 字符串。
 
-REALITY 的 TLS 1.3 ClientHello 在 `session_id` 中携带加密的认证数据。X25519 密钥份额（独立或作为 X25519MLKEM768 的一部分）参与认证密钥派生。AES-256-GCM 保护包括补齐后的 `shortId` 在内的数据。X.509 Ed25519 证书在签名字段携带 HMAC-SHA512。服务端通过 `tls13.cpp` 处理 TLS 1.3，REALITY 认证失败时可将原始字节转发至 `dest`。
+REALITY 的 TLS 1.3 ClientHello 在 `session_id` 中携带加密的认证数据，并在首尾 GREASE 扩展之间随机化非 GREASE 扩展顺序，包含 Brotli `compress_certificate`（`0x001b`）、HTTP/2 `application_settings`（`0x44cd`）、GREASE `encrypted_client_hello`（`0xfe0d`）与 `psk_key_exchange_modes`（`0x002d`）。X25519 密钥份额（独立或作为 X25519MLKEM768 的一部分）参与认证密钥派生。AES-256-GCM 保护包括补齐后的 `shortId` 在内的数据。X.509 Ed25519 证书在签名字段携带 HMAC-SHA512。启动探测（`probe_target_post_hs`）启用客户端会话缓存（`0x002d`）并触发目标首次应用层写入以采集握手后 `NewSessionTicket` 记录长度；`SessionEngine` 仅在客户端声明 `psk_dhe_ke` 且服务端校验通过 `ClientFinished` 后才发送对应长度的 `NewSessionTicket` 记录，外层 TLS 正常半关闭写方向时在 `SHUT_WR` 前发送 24 字节加密 `close_notify` 告警。服务端通过 `tls13.cpp` 处理 TLS 1.3，REALITY 认证失败时可将原始字节转发至 `dest`。
 
 Vision 遵循 Xray 的 `proxy/proxy.go`。发送端填充首块，接收端去掉 UUID。检测到内层 TLS 1.3 后，该方向切换到 `kCommandDirect`。大块明文通过 `kCommandEnd` 结束填充并释放编解码器。`VisionCodec` 为读写分别维护独立的 `TrafficState` 重组缓冲区，避免并发双向 TLS 握手中拆分头部（`< 6 B`）或分片的 `ServerHello` 记录互相混入。`is_tls`、`is_tls12_or_above`、`enable_xtls` 一旦置位即由两个方向共享且不再清除。
 
@@ -287,7 +287,7 @@ flowchart TB
 | `vless` | 与 Xray-core 报文格式对照请求及响应编解码，标准 UUID 和自定义 UUIDv5，分段与合并到达的 UDP 帧、短读、复用写队列排空与线程退出 |
 | `vless_enc` | `mlkem768x25519plus` 解析和密钥保密、原始上下文 BLAKE3 KDF、`HeaderCtr` / `HeaderXorFilter` 单字节分片、`EncAead` 并行 `*_at_seq`、1-RTT/0-RTT 与双密钥链、重放拒绝、过期票据噪声恢复、X25519 最高位检查、最大报文（`16,645 B`）批量读取溢出和 `128 KiB` 缓冲区尾部整理 |
 | `vision` | 填充与去填充往返、移除 UUID、命令语义、TLS 1.3 检测、分片重组和并发双向 TLS 握手解析 |
-| `reality` | ClientHello 解析（X25519MLKEM768 0x11ec 和 X25519 0x001d）、密钥派生、加密的 session_id、shortId、X.509 Ed25519 HMAC 证书 |
+| `reality` | ClientHello 解析（X25519MLKEM768 0x11ec 和 X25519 0x001d）、Chrome 扩展集合与随机排序（`0x001b`、`0x44cd`、`0xfe0d`、`0x002d`）、密钥派生、加密的 session_id、shortId、X.509 Ed25519 HMAC 证书、`probe_target_post_hs` 票据探测、`ClientFinished` 之后的 `NewSessionTicket` 时序与 `close_notify` |
 | `tls13` | RFC 8446 §5.3/§7.1/§7.3 密钥调度、Finished、0x1301/0x1302/0x1303 的 RecordCipher |
 | `xhttp_duplex` | 内存中阻塞 DATA 写入、FIFO 额度和 ACK 交付、对端 EOF、重置时队列溢出、写失败、流取消、接收窗口限制、单帧 `END_HEADERS` / HPACK 解压膨胀拒绝、Rapid Reset 洪峰限制、中止 `DirectDataSink` 后补回 `conn_recv_window` |
 | `vless_relay_wake` | 批次写出后恢复 TCP 上行、排空管道期间提交、后续独立唤醒、混合任务与会话突发、可重入的所有者关闭和描述符耗尽后重试启动 |

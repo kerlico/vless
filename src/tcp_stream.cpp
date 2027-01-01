@@ -375,6 +375,11 @@ public:
         if (write_closed_) return;
         write_closed_ = true;
         if (fd_ >= 0) {
+            if (engine_ && !enc_engine_ &&
+                !outer_write_direct_.load(std::memory_order_relaxed) &&
+                !response_pending_.load(std::memory_order_relaxed)) {
+                (void)engine_->send_close_notify(fd_);
+            }
             ::shutdown(fd_, SHUT_WR);
         }
     }

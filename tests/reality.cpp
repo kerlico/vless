@@ -8,6 +8,9 @@
 #include "tls13.hpp"
 
 #include <openssl/curve25519.h>
+#include <openssl/ec.h>
+#include <openssl/evp.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 
 #include <cassert>
@@ -474,6 +477,248 @@ int main() {
         assert(!rf.check_and_record(recent.data(), 2000));
         // Advance past window -> entire shard drains and shrinks cleanly.
         assert(rf.check_and_record(recent.data(), 2200));
+    }
+
+    // Chrome ClientHello extension parity: compress_certificate (0x001b Brotli),
+    // ALPS (0x44cd when "h2" offered), GREASE ECH (0xfe0d), psk_dhe_ke (0x002d),
+    // and non-GREASE extension shuffling between leading/trailing GREASE anchors.
+    {
+        auto extract_ext_types = [](const std::vector<uint8_t>& hs,
+                                    std::vector<uint16_t>& types,
+                                    std::vector<uint8_t>& cert_comp,
+                                    size_t& ech_len) {
+            types.clear();
+            cert_comp.clear();
+            ech_len = 0;
+            size_t pos = 4 + 2 + 32;
+            uint8_t sid_len = hs[pos];
+            pos += 1 + sid_len;
+            uint16_t cs_len = static_cast<uint16_t>((uint16_t(hs[pos]) << 8) | hs[pos + 1]);
+            pos += 2 + cs_len;
+            uint8_t cm_len = hs[pos];
+            pos += 1 + cm_len;
+            uint16_t ext_len = static_cast<uint16_t>((uint16_t(hs[pos]) << 8) | hs[pos + 1]);
+            pos += 2;
+            const size_t end = pos + ext_len;
+            while (pos + 4 <= end) {
+                uint16_t et = static_cast<uint16_t>((uint16_t(hs[pos]) << 8) | hs[pos + 1]);
+                uint16_t el = static_cast<uint16_t>((uint16_t(hs[pos + 2]) << 8) | hs[pos + 3]);
+                pos += 4;
+                types.push_back(et);
+                if (et == 0x001b) {
+                    cert_comp.assign(hs.begin() + static_cast<ptrdiff_t>(pos),
+                                     hs.begin() + static_cast<ptrdiff_t>(pos + el));
+                } else if (et == 0xfe0d) {
+                    ech_len = el;
+                }
+                pos += el;
+            }
+            assert(pos == end);
+        };
+
+        std::set<std::vector<uint16_t>> distinct_orders;
+        for (int i = 0; i < 12; ++i) {
+            auto o = build_client_offer(server_pub, auth.short_id, "www.cloudflare.com",
+                                        {"h2", "http/1.1"}, now);
+            assert(o.has_value());
+            auto po = parse_client_hello(o->record.data(), o->record.size());
+            assert(po.has_value() && po->offers_psk_dhe_ke);
+
+            std::vector<uint16_t> types;
+            std::vector<uint8_t> cert_comp;
+            size_t ech_len = 0;
+            extract_ext_types(o->handshake, types, cert_comp, ech_len);
+            assert(types.size() == 18);
+            // Leading and trailing GREASE anchors.
+            assert((types.front() & 0x0f0fu) == 0x0a0au);
+            assert((types.back() & 0x0f0fu) == 0x0a0au);
+            assert(types.front() != types.back());
+            assert((cert_comp == std::vector<uint8_t>{0x02, 0x00, 0x02}));
+            assert(ech_len == 186 || ech_len == 218 || ech_len == 250 || ech_len == 282);
+            assert(std::find(types.begin(), types.end(), 0x44cd) != types.end());
+            std::vector<uint16_t> mid(types.begin() + 1, types.end() - 1);
+            distinct_orders.insert(std::move(mid));
+        }
+        assert(distinct_orders.size() > 1);
+
+        // HTTP/1.1-only offer omits HTTP/2 ALPS (0x44cd).
+        auto h1_only = build_client_offer(server_pub, auth.short_id, "www.cloudflare.com",
+                                          {"http/1.1"}, now);
+        assert(h1_only.has_value());
+        std::vector<uint16_t> h1_types;
+        std::vector<uint8_t> h1_cc;
+        size_t h1_ech = 0;
+        extract_ext_types(h1_only->handshake, h1_types, h1_cc, h1_ech);
+        assert(std::find(h1_types.begin(), h1_types.end(), 0x44cd) == h1_types.end());
+    }
+
+    // Post-handshake NewSessionTicket probing (SSL_SESS_CACHE_CLIENT -> 0x002d),
+    // RFC 8446 §4.6.1 post-ClientFinished emission order, and 24B close_notify.
+    {
+        // Build an in-memory BoringSSL TLS 1.3 server with an ephemeral ECDSA P-256 cert.
+        EVP_PKEY* pkey = EVP_PKEY_new();
+        assert(pkey != nullptr);
+        EC_KEY* ec = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+        assert(ec != nullptr && EC_KEY_generate_key(ec) == 1);
+        assert(EVP_PKEY_assign_EC_KEY(pkey, ec) == 1);
+
+        X509* cert = X509_new();
+        assert(cert != nullptr);
+        X509_set_version(cert, 2);
+        ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
+        X509_gmtime_adj(X509_get_notBefore(cert), -60);
+        X509_gmtime_adj(X509_get_notAfter(cert), 3600);
+        X509_set_pubkey(cert, pkey);
+        X509_NAME* name = X509_get_subject_name(cert);
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>("www.example.com"),
+                                   -1, -1, 0);
+        X509_set_issuer_name(cert, name);
+        assert(X509_sign(cert, pkey, EVP_sha256()) > 0);
+
+        SSL_CTX* srv_ctx = SSL_CTX_new(TLS_server_method());
+        assert(srv_ctx != nullptr);
+        SSL_CTX_set_min_proto_version(srv_ctx, TLS1_3_VERSION);
+        SSL_CTX_set_max_proto_version(srv_ctx, TLS1_3_VERSION);
+        assert(SSL_CTX_use_certificate(srv_ctx, cert) == 1);
+        assert(SSL_CTX_use_PrivateKey(srv_ctx, pkey) == 1);
+
+        int probe_sp[2];
+        assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, probe_sp) == 0);
+        std::thread probe_srv([srv_ctx, fd = probe_sp[1]]() {
+            SSL* s = SSL_new(srv_ctx);
+            SSL_set_fd(s, fd);
+            if (SSL_accept(s) == 1) {
+                char req_buf[128];
+                (void)SSL_read(s, req_buf, sizeof(req_buf));
+                static const char kResp[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                (void)SSL_write(s, kResp, sizeof(kResp) - 1);
+            }
+            SSL_free(s);
+            ::close(fd);
+        });
+        TargetPostHsProfile prof = probe_target_post_hs(probe_sp[0], "www.example.com", 2000);
+        ::close(probe_sp[0]);
+        probe_srv.join();
+        SSL_CTX_free(srv_ctx);
+        X509_free(cert);
+        EVP_PKEY_free(pkey);
+
+        assert(prof.probed);
+        assert(prof.saw_ccs);
+        assert(!prof.post_hs_record_lens.empty());
+
+        // Verify SessionEngine sends Flight 1 WITHOUT post-handshake NST, and
+        // emits NST only AFTER receiving ClientFinished, followed by 24B close_notify.
+        auto cli_offer = build_client_offer(server_pub, auth.short_id, "www.example.com",
+                                            {"h2"}, now);
+        assert(cli_offer.has_value());
+        auto parsed_ch = parse_client_hello(cli_offer->record.data(), cli_offer->record.size());
+        assert(parsed_ch.has_value() && parsed_ch->offers_psk_dhe_ke);
+
+        int cli_sp[2], dst_sp[2];
+        assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, cli_sp) == 0);
+        assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, dst_sp) == 0);
+
+        auto mock_flight = build_mock_dest_flight(parsed_ch->session_id);
+        assert(write_all_fd_test(dst_sp[1], mock_flight.data(), mock_flight.size()));
+
+        SessionEngine srv_eng(server_priv, *parsed_ch, cli_offer->auth_key);
+        srv_eng.set_alpn({"h2"}, false);
+        srv_eng.set_target_post_hs(prof);
+
+        std::atomic<bool> srv_hs_ok{false};
+        std::thread srv_thr([&]() {
+            std::vector<uint8_t> cap;
+            srv_hs_ok.store(srv_eng.run_ex(cli_sp[1], dst_sp[0], cap) == HandshakeOutcome::Ok);
+        });
+
+        // Establish a proxy tap between ClientSessionEngine and cli_sp[0] to inspect
+        // exact Flight 1 vs Flight 2 record counts on the wire.
+        int tap_sp[2];
+        assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, tap_sp) == 0);
+        std::vector<size_t> pre_cf_srv_recs;
+        std::vector<size_t> post_cf_srv_recs;
+        std::thread tap_thr([&]() {
+            // 1) Drain ClientHello from tap_sp[1] (discard; srv_eng already has parsed_ch).
+            uint8_t hdr[5];
+            assert(read_exact_fd(tap_sp[1], hdr, 5));
+            size_t ch_len = (size_t(hdr[3]) << 8) | hdr[4];
+            std::vector<uint8_t> ch_body(ch_len);
+            assert(read_exact_fd(tap_sp[1], ch_body.data(), ch_len));
+
+            // 2) Forward Server Flight 1 (SH + CCS + coalesced EncHS = 3 records) to client,
+            //    and verify NO 4th NST record is sitting on cli_sp[0] before ClientFinished!
+            for (int r = 0; r < 3; ++r) {
+                assert(read_exact_fd(cli_sp[0], hdr, 5));
+                size_t rl = (size_t(hdr[3]) << 8) | hdr[4];
+                std::vector<uint8_t> rec(5 + rl);
+                std::memcpy(rec.data(), hdr, 5);
+                assert(read_exact_fd(cli_sp[0], rec.data() + 5, rl));
+                pre_cf_srv_recs.push_back(rec.size());
+                assert(write_all_fd_test(tap_sp[1], rec.data(), rec.size()));
+            }
+            uint8_t peek_b = 0;
+            ssize_t pk = ::recv(cli_sp[0], &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
+            assert(pk < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+            // 3) Forward Client CCS + ClientFinished (2 records) from tap_sp[1] -> cli_sp[0].
+            for (int r = 0; r < 2; ++r) {
+                assert(read_exact_fd(tap_sp[1], hdr, 5));
+                size_t rl = (size_t(hdr[3]) << 8) | hdr[4];
+                std::vector<uint8_t> rec(5 + rl);
+                std::memcpy(rec.data(), hdr, 5);
+                assert(read_exact_fd(tap_sp[1], rec.data() + 5, rl));
+                assert(write_all_fd_test(cli_sp[0], rec.data(), rec.size()));
+            }
+
+            // 4) Now read post-handshake NST record(s) + app record + 24B close_notify from srv!
+            const size_t expected_post = std::min<size_t>(4, prof.post_hs_record_lens.size());
+            for (size_t r = 0; r < expected_post + 2; ++r) {
+                assert(read_exact_fd(cli_sp[0], hdr, 5));
+                size_t rl = (size_t(hdr[3]) << 8) | hdr[4];
+                std::vector<uint8_t> rec(5 + rl);
+                std::memcpy(rec.data(), hdr, 5);
+                assert(read_exact_fd(cli_sp[0], rec.data() + 5, rl));
+                post_cf_srv_recs.push_back(rec.size());
+                assert(write_all_fd_test(tap_sp[1], rec.data(), rec.size()));
+            }
+            ::shutdown(tap_sp[1], SHUT_WR);
+        });
+
+        ClientSessionEngine cli_eng(std::move(*cli_offer));
+        assert(cli_eng.handshake(tap_sp[0]));
+        srv_thr.join();
+        assert(srv_hs_ok.load());
+
+        const char* kMsg = "hello-post-hs";
+        assert(srv_eng.write_client(cli_sp[1], reinterpret_cast<const uint8_t*>(kMsg),
+                                    std::strlen(kMsg)));
+        assert(srv_eng.send_close_notify(cli_sp[1]));
+        ::shutdown(cli_sp[1], SHUT_WR);
+
+        auto got = cli_eng.read_server(tap_sp[0]);
+        assert(got.has_value() && got->size() == std::strlen(kMsg) &&
+               std::memcmp(got->data(), kMsg, std::strlen(kMsg)) == 0);
+        // Next read sees close_notify and returns clean EOF (nullopt).
+        assert(!cli_eng.read_server(tap_sp[0]).has_value());
+
+        tap_thr.join();
+        assert(pre_cf_srv_recs.size() == 3);
+        const size_t expected_post = std::min<size_t>(4, prof.post_hs_record_lens.size());
+        assert(post_cf_srv_recs.size() == expected_post + 2);
+        for (size_t i = 0; i < expected_post; ++i) {
+            assert(post_cf_srv_recs[i] == prof.post_hs_record_lens[i]);
+        }
+        // Final record is the 24-byte (5B header + 19B body) encrypted close_notify alert.
+        assert(post_cf_srv_recs.back() == 24);
+
+        ::close(tap_sp[0]);
+        ::close(tap_sp[1]);
+        ::close(cli_sp[0]);
+        ::close(cli_sp[1]);
+        ::close(dst_sp[0]);
+        ::close(dst_sp[1]);
     }
 
     std::printf("reality auth core tests ok\n");
