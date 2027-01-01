@@ -46,7 +46,8 @@ std::unique_ptr<InboundNode> make_inbound(const InboundSpec& spec, Outbound& out
 
     vless::enc::ParsedDecryption parsed_dec;
     if (has_decryption &&
-        !vless::enc::parse_decryption(decryption, parsed_dec, error)) {
+        (!vless::enc::parse_decryption(decryption, parsed_dec, error) ||
+         !vless::enc::ServerState::create(parsed_dec, error))) {
         return nullptr;
     }
 
@@ -58,6 +59,10 @@ std::unique_ptr<InboundNode> make_inbound(const InboundSpec& spec, Outbound& out
     if (has_reality) {
         if (private_key.empty() || target.empty()) {
             error = "privateKey and target are required";
+            return nullptr;
+        }
+        if (!vless::reality::parse_private_key(private_key).has_value()) {
+            error = "invalid privateKey";
             return nullptr;
         }
         for (auto& name : str_list(s, "serverNames", "serverName")) {
@@ -83,25 +88,48 @@ std::unique_ptr<InboundNode> make_inbound(const InboundSpec& spec, Outbound& out
     }
 
     VlessListenOptions opts;
-    opts.network = str(s, "network", "transport");
+    opts.network = lower_ascii(str(s, "network", "transport"));
     if (opts.network.empty()) opts.network = "tcp";
+    const bool is_tcp = opts.network == "tcp" || opts.network == "raw";
+    const bool is_xhttp = opts.network == "xhttp" || opts.network == "splithttp";
+    if (!is_tcp && !is_xhttp) {
+        error = "unsupported VLESS network";
+        return nullptr;
+    }
     opts.security = has_reality ? "reality" : "none";
     opts.decryption = has_decryption ? decryption : "";
     opts.xhttp_path = str(s, "path", "xhttpPath");
     if (opts.xhttp_path.empty()) opts.xhttp_path = "/";
-    opts.xhttp_mode = str(s, "mode", "xhttpMode");
+    opts.xhttp_mode = lower_ascii(str(s, "mode", "xhttpMode"));
     if (opts.xhttp_mode.empty()) opts.xhttp_mode = "auto";
+    if (is_xhttp && opts.xhttp_mode != "auto" && opts.xhttp_mode != "stream-one" &&
+        opts.xhttp_mode != "stream-up" && opts.xhttp_mode != "packet-up") {
+        error = "unsupported VLESS XHTTP mode";
+        return nullptr;
+    }
 
-    const bool is_xhttp = opts.network == "xhttp" || opts.network == "splithttp";
     std::string node_flow = str(s, "flow");
     if (!has_str(s, "flow") && !is_xhttp && has_reality && !has_decryption) {
         node_flow = "xtls-rprx-vision";
+    }
+    if (!node_flow.empty() && node_flow != "xtls-rprx-vision" &&
+        node_flow != "xtls-rprx-vision-udp443") {
+        error = "unsupported VLESS flow";
+        return nullptr;
+    }
+    if (is_xhttp && !node_flow.empty()) {
+        error = "VLESS XHTTP requires an empty flow";
+        return nullptr;
     }
 
     auto inbound = std::make_unique<VlessInbound>(spec.tag, outbound, stats);
     for (const auto& account : spec.accounts) {
         std::string flow =
             has_str(account.fields, "flow") ? str(account.fields, "flow") : node_flow;
+        if (is_xhttp && !flow.empty()) {
+            error = "VLESS XHTTP requires an empty flow";
+            return nullptr;
+        }
         if (!inbound->add_user({account.email, str(account.fields, "id", "uuid"), flow})) {
             error = "invalid user id";
             return nullptr;
@@ -114,8 +142,9 @@ std::unique_ptr<InboundNode> make_inbound(const InboundSpec& spec, Outbound& out
     }
     VlessInbound* ptr = inbound.get();
     UserOps ops;
-    ops.add = [ptr, node_flow](const std::string& email, const Settings& us) {
+    ops.add = [ptr, node_flow, is_xhttp](const std::string& email, const Settings& us) {
         std::string flow = us.count("flow") != 0 ? setting(us, "flow") : node_flow;
+        if (is_xhttp && !flow.empty()) return false;
         return ptr->add_user({email, setting(us, "id", "uuid"), flow});
     };
     ops.remove = [ptr](const std::string& email) { return ptr->remove_user(email); };
@@ -128,14 +157,25 @@ LandFn make_landing(const LandingSpec& spec, std::string& error) {
     cfg.address = spec.address;
     cfg.port = spec.port;
     cfg.uuid = str(s, "id", "uuid");
-    cfg.network = str(s, "network", "transport");
+    cfg.network = lower_ascii(str(s, "network", "transport"));
     if (cfg.network.empty()) cfg.network = "tcp";
+    const bool is_tcp = (cfg.network == "tcp" || cfg.network == "raw");
+    const bool is_xhttp = (cfg.network == "xhttp" || cfg.network == "splithttp");
+    if (!is_tcp && !is_xhttp) {
+        error = "unsupported VLESS network";
+        return {};
+    }
     cfg.security = lower_ascii(str(s, "security"));
     cfg.encryption = str(s, "encryption");
     cfg.xhttp_path = str(s, "path", "xhttpPath");
     if (cfg.xhttp_path.empty()) cfg.xhttp_path = "/";
-    cfg.xhttp_mode = str(s, "mode", "xhttpMode");
+    cfg.xhttp_mode = lower_ascii(str(s, "mode", "xhttpMode"));
     if (cfg.xhttp_mode.empty()) cfg.xhttp_mode = "stream-one";
+    if (is_xhttp && cfg.xhttp_mode != "auto" && cfg.xhttp_mode != "stream-one" &&
+        cfg.xhttp_mode != "stream-up" && cfg.xhttp_mode != "packet-up") {
+        error = "unsupported VLESS XHTTP mode";
+        return {};
+    }
     cfg.server_name = str(s, "serverName", "sni");
     cfg.public_key = str(s, "publicKey");
     cfg.short_id = str(s, "shortId");
@@ -156,22 +196,45 @@ LandFn make_landing(const LandingSpec& spec, std::string& error) {
         error = "id is required";
         return {};
     }
-    if (has_reality && cfg.public_key.empty()) {
-        error = "publicKey is required for REALITY";
+    if (!vless::parse_uuid(cfg.uuid).has_value()) {
+        error = "invalid user id";
         return {};
+    }
+    if (has_reality) {
+        if (cfg.public_key.empty()) {
+            error = "publicKey is required for REALITY";
+            return {};
+        }
+        if (!vless::reality::parse_private_key(cfg.public_key).has_value()) {
+            error = "invalid publicKey";
+            return {};
+        }
+        if (!vless::reality::parse_short_id(cfg.short_id).has_value()) {
+            error = "invalid shortId";
+            return {};
+        }
     }
     vless::enc::ParsedEncryption parsed_enc;
     if (has_encryption &&
-        !vless::enc::parse_encryption(cfg.encryption, parsed_enc, error)) {
+        (!vless::enc::parse_encryption(cfg.encryption, parsed_enc, error) ||
+         !vless::enc::ClientState::create(parsed_enc, error))) {
         return {};
     }
     cfg.security = has_reality ? "reality" : "none";
     cfg.encryption = has_encryption ? cfg.encryption : "";
 
     cfg.flow = str(s, "flow");
-    const bool is_tcp = (cfg.network == "tcp" || cfg.network == "raw");
     if (!has_str(s, "flow") && is_tcp && has_reality && !has_encryption) {
         cfg.flow = "xtls-rprx-vision";
+    }
+    if (!cfg.flow.empty() && cfg.flow != "xtls-rprx-vision" &&
+        cfg.flow != "xtls-rprx-vision-udp443") {
+        error = "unsupported VLESS flow";
+        return {};
+    }
+    if (is_xhttp && !cfg.flow.empty()) {
+        error = "VLESS XHTTP requires an empty flow";
+        return {};
     }
     return make_vless_landing(std::move(cfg));
 }

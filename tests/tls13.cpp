@@ -7,6 +7,7 @@
 #include "tls13.hpp"
 #include "kerlico/core/parallel_crypto.hpp"
 
+#include <openssl/aead.h>
 #include <openssl/digest.h>
 #include <openssl/hkdf.h>
 #include <openssl/sha.h>
@@ -14,6 +15,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 using namespace kerlico::vless::tls13;
 
@@ -197,6 +199,106 @@ int main() {
         }
         assert(sw.export_write_material().seq == 4 + kBatchRecs);
         assert(sr.export_read_material().seq == 4 + kBatchRecs);
+
+        // RFC 8446 §5.2 & §5.4 framing bounds:
+        //   - Max plaintext (16384B) + max padding (239B) = 16640B ciphertext body
+        //     (16645B wire) succeeds; 16385B plaintext or SIZE_MAX overflow fails.
+        assert(!sw.seal(23, expected_plain.data(), 16385).has_value());
+        assert(!sw.seal_padded(23, expected_plain.data(), 16384, 240).has_value());
+        assert(!sw.seal_padded(23, expected_plain.data(), 16,
+                               std::numeric_limits<size_t>::max() - 8)
+                    .has_value());
+        assert(sw.seal_two_into(two_buf.data(), 23, h2_hdr, 10,
+                                expected_plain.data(), 16375) == 0);
+        assert(sw.seal_two_into(two_buf.data(), 23, h2_hdr, 9,
+                                expected_plain.data(),
+                                std::numeric_limits<size_t>::max() - 4) == 0);
+
+        auto max_padded = sw.seal_padded(23, expected_plain.data(), 16384, 239);
+        assert(max_padded.has_value() && max_padded->size() == 5 + 16640);
+        auto max_opened = sr.open(max_padded->data(), max_padded->size(), ct);
+        assert(max_opened.has_value() && ct == 23 &&
+               *max_opened == expected_plain);
+
+        // Craft raw valid-AEAD records at the next sequence number to verify
+        // rejection of (a) all-zero inner plaintext (missing content_type) and
+        // (b) > 16384B inner plaintext (record_overflow).
+        const auto mat = sr.export_read_material();
+        const EVP_AEAD* raw_aead =
+            suite == CipherSuite::Aes128GcmSha256
+                ? EVP_aead_aes_128_gcm()
+                : (suite == CipherSuite::Aes256GcmSha384
+                       ? EVP_aead_aes_256_gcm()
+                       : EVP_aead_chacha20_poly1305());
+        EVP_AEAD_CTX raw_ctx;
+        assert(EVP_AEAD_CTX_init(&raw_ctx, raw_aead, mat.key.data(),
+                                 mat.key_len, 16, nullptr) == 1);
+        auto make_raw_record = [&](uint64_t seq, const std::vector<uint8_t>& inner) {
+            std::array<uint8_t, 12> nonce = mat.iv;
+            for (int i = 0; i < 8; ++i) {
+                nonce[4 + i] ^= static_cast<uint8_t>(seq >> (56 - i * 8));
+            }
+            const size_t body_len = inner.size() + 16;
+            std::vector<uint8_t> wire(5 + body_len);
+            wire[0] = 23;
+            wire[1] = 0x03;
+            wire[2] = 0x03;
+            wire[3] = static_cast<uint8_t>(body_len >> 8);
+            wire[4] = static_cast<uint8_t>(body_len & 0xFF);
+            size_t out_len = 0;
+            assert(EVP_AEAD_CTX_seal(&raw_ctx, wire.data() + 5, &out_len,
+                                     body_len, nonce.data(), nonce.size(),
+                                     inner.data(), inner.size(),
+                                     wire.data(), 5) == 1);
+            return wire;
+        };
+
+        // (a) All-zero inner plaintext (content_type == 0): rejected without advancing seq.
+        auto all_zero_wire = make_raw_record(mat.seq, std::vector<uint8_t>(32, 0));
+        assert(!sr.open(all_zero_wire.data(), all_zero_wire.size(), ct).has_value());
+        auto all_zero_copy = all_zero_wire;
+        assert(!sr.open_inplace(all_zero_copy.data(), all_zero_copy.size(), in_ct, plain_len));
+        assert(sr.read_sequence() == mat.seq);
+
+        // (b) 16385B plaintext + 1B content_type (23): rejected as record_overflow.
+        std::vector<uint8_t> over_inner(16385, 0x41);
+        over_inner.push_back(23);
+        auto overflow_wire = make_raw_record(mat.seq, over_inner);
+        assert(!sr.open(overflow_wire.data(), overflow_wire.size(), ct).has_value());
+        auto overflow_copy = overflow_wire;
+        assert(!sr.open_inplace(overflow_copy.data(), overflow_copy.size(), in_ct, plain_len));
+        assert(sr.read_sequence() == mat.seq);
+        EVP_AEAD_CTX_cleanup(&raw_ctx);
+
+        // RFC 8446 §5.3 sequence exhaustion: records at UINT64_MAX - 2 and
+        // UINT64_MAX - 1 succeed, after which sequence exhaustion refuses to
+        // wrap to 0 on both single-record and parallel batch reservation paths.
+        {
+            RecordCipher near_w(suite, sched.server_application_traffic, UINT64_MAX - 2);
+            RecordCipher near_r(suite, sched.server_application_traffic, UINT64_MAX - 2);
+            const uint8_t m1[3] = {'o', 'n', 'e'};
+            const uint8_t m2[3] = {'t', 'w', 'o'};
+            auto s1 = near_w.seal(23, m1, sizeof(m1));
+            auto s2 = near_w.seal(23, m2, sizeof(m2));
+            assert(s1.has_value() && s2.has_value());
+            assert(near_w.write_sequence() == UINT64_MAX);
+            assert(!near_w.seal(23, m1, sizeof(m1)).has_value());
+            assert(near_w.write_sequence() == UINT64_MAX);
+
+            auto o1 = near_r.open(s1->data(), s1->size(), ct);
+            auto o2 = near_r.open(s2->data(), s2->size(), ct);
+            assert(o1.has_value() && o2.has_value());
+            assert(near_r.read_sequence() == UINT64_MAX);
+            assert(!near_r.open(s1->data(), s1->size(), ct).has_value());
+
+            RecordCipher batch_overflow_w(suite, sched.server_application_traffic,
+                                          UINT64_MAX - 2);
+            uint64_t bad_base = batch_overflow_w.claim_write_sequences(4);
+            assert(bad_base == RecordCipher::kExhaustedSequence);
+            uint8_t slot[64]{};
+            assert(batch_overflow_w.seal_inplace_at_seq(bad_base, slot, 23, 4, 0) == 0);
+            assert(batch_overflow_w.seal_inplace_at_seq(0, slot, 23, 4, 0) == 0);
+        }
     }
 
     std::printf("tls13 key schedule tests ok\n");

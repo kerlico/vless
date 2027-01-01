@@ -1,6 +1,7 @@
 #include "reality.hpp"
 
 #include <openssl/aead.h>
+#include <openssl/crypto.h>
 #include <openssl/curve25519.h>
 #include <openssl/digest.h>
 #include <openssl/hkdf.h>
@@ -106,9 +107,9 @@ bool walk_hello_body(const uint8_t* body, size_t body_length, ClientHello& out) 
     if (at + ext_total != body_length) return false;
 
     std::vector<uint8_t> first_x25519;
+    std::vector<uint16_t> seen_ext_types;
+    seen_ext_types.reserve(24);
     bool has_tls13_version = false;
-    bool seen_supported_versions = false;
-    bool seen_key_share = false;
 
     size_t extensions_end = at + ext_total;
     while (at < extensions_end) {
@@ -117,21 +118,30 @@ bool walk_hello_body(const uint8_t* body, size_t body_length, ClientHello& out) 
         uint16_t length = static_cast<uint16_t>((uint16_t(body[at + 2]) << 8) | body[at + 3]);
         at += 4;
         if (at + length > extensions_end) return false;
+        // RFC 8446 §4.2: at most one extension of each type per extension block.
+        if (std::find(seen_ext_types.begin(), seen_ext_types.end(), type) !=
+            seen_ext_types.end()) {
+            return false;
+        }
+        seen_ext_types.push_back(type);
         const uint8_t* ext = body + at;
         size_t ext_length = length;
 
-        if (type == 0x0000) {  // server_name
+        if (type == 0x0000) {  // server_name (RFC 6066 §3)
             if (ext_length < 2) return false;
             size_t list_len = (size_t(ext[0]) << 8) | ext[1];
-            if (list_len + 2 != ext_length) return false;
+            if (list_len == 0 || list_len + 2 != ext_length) return false;
+            bool seen_host_name = false;
             size_t pos = 2;
             while (pos < ext_length) {
                 if (pos + 3 > ext_length) return false;
                 uint8_t name_type = ext[pos];
                 size_t name_len = (size_t(ext[pos + 1]) << 8) | ext[pos + 2];
                 pos += 3;
-                if (pos + name_len > ext_length) return false;
-                if (name_type == 0 && out.server_name.empty()) {
+                if (name_len == 0 || pos + name_len > ext_length) return false;
+                if (name_type == 0) {
+                    if (seen_host_name) return false;
+                    seen_host_name = true;
                     out.server_name.assign(reinterpret_cast<const char*>(ext + pos), name_len);
                 }
                 pos += name_len;
@@ -148,8 +158,7 @@ bool walk_hello_body(const uint8_t* body, size_t body_length, ClientHello& out) 
                 pos += plen;
             }
         } else if (type == 0x002b) {  // supported_versions (RFC 8446 §4.2.1)
-            if (seen_supported_versions || ext_length < 3) return false;
-            seen_supported_versions = true;
+            if (ext_length < 3) return false;
             uint8_t versions_len = ext[0];
             if (versions_len < 2 || (versions_len & 1) != 0 ||
                 size_t(1) + versions_len != ext_length) {
@@ -161,8 +170,7 @@ bool walk_hello_body(const uint8_t* body, size_t body_length, ClientHello& out) 
                 }
             }
         } else if (type == 0x0033) {  // key_share (RFC 8446 §4.2.8)
-            if (seen_key_share || ext_length < 2) return false;
-            seen_key_share = true;
+            if (ext_length < 2) return false;
             size_t shares_len = (size_t(ext[0]) << 8) | ext[1];
             if (2 + shares_len != ext_length) return false;
             std::vector<uint16_t> seen_groups;
@@ -232,6 +240,7 @@ HelloParseStatus try_parse_client_hello(const uint8_t* data, size_t length,
                                         ClientHello& out) {
     out = ClientHello{};
     if (length == 0) return HelloParseStatus::NeedMore;
+    if (data == nullptr) return HelloParseStatus::Invalid;
     if (data[0] != 0x16) return HelloParseStatus::Invalid;
     if (length >= 2 && data[1] != 0x03) return HelloParseStatus::Invalid;
     if (length >= 3 && (data[2] < 0x01 || data[2] > 0x03)) return HelloParseStatus::Invalid;
@@ -256,11 +265,12 @@ HelloParseStatus try_parse_client_hello(const uint8_t* data, size_t length,
         if (hs.size() >= 4) {
             size_t body_len = (size_t(hs[1]) << 16) | (size_t(hs[2]) << 8) | hs[3];
             if (body_len > 65531) return HelloParseStatus::Invalid;
-            if (hs.size() >= 4 + body_len) {
+            if (hs.size() > 4 + body_len) return HelloParseStatus::Invalid;
+            if (hs.size() == 4 + body_len) {
                 if (!walk_hello_body(hs.data() + 4, body_len, out)) {
                     return HelloParseStatus::Invalid;
                 }
-                out.raw.assign(hs.begin(), hs.begin() + static_cast<ptrdiff_t>(4 + body_len));
+                out.raw = std::move(hs);
                 out.wire_consumed = wire_pos;
                 return HelloParseStatus::Ok;
             }
@@ -324,25 +334,29 @@ std::optional<DecodedAuth> open_session_auth(
     std::vector<uint8_t> aad = client_hello_raw;
     std::fill(aad.begin() + 39, aad.begin() + 39 + 32, 0);
 
-    std::vector<uint8_t> plain(16);
+    uint8_t plain[16]{};
     EVP_AEAD_CTX ctx;
     if (EVP_AEAD_CTX_init(&ctx, EVP_aead_aes_256_gcm(), auth_key.data(),
                           kAuthKeyLength, 0, nullptr) != 1) {
         return std::nullopt;
     }
     size_t out_length = 0;
-    int ok = EVP_AEAD_CTX_open(&ctx, plain.data(), &out_length, plain.size(),
+    int ok = EVP_AEAD_CTX_open(&ctx, plain, &out_length, sizeof(plain),
                                client_random.data() + 20, 12,
                                sealed_session_id.data(), sealed_session_id.size(),
                                aad.data(), aad.size());
     EVP_AEAD_CTX_cleanup(&ctx);
-    if (ok != 1 || out_length != 16) return std::nullopt;
+    if (ok != 1 || out_length != 16) {
+        OPENSSL_cleanse(plain, sizeof(plain));
+        return std::nullopt;
+    }
 
     DecodedAuth decoded;
-    std::memcpy(decoded.client_ver.data(), plain.data(), 3);
+    std::memcpy(decoded.client_ver.data(), plain, 3);
     decoded.unix_time = (uint32_t(plain[4]) << 24) | (uint32_t(plain[5]) << 16) |
                         (uint32_t(plain[6]) << 8) | uint32_t(plain[7]);
-    std::memcpy(decoded.short_id.data(), plain.data() + 8, kShortIdLength);
+    std::memcpy(decoded.short_id.data(), plain + 8, kShortIdLength);
+    OPENSSL_cleanse(plain, sizeof(plain));
     return decoded;
 }
 
@@ -375,15 +389,21 @@ std::optional<std::array<uint8_t, 32>> seal_session_auth(
                                client_hello_zero_sid.data(),
                                client_hello_zero_sid.size());
     EVP_AEAD_CTX_cleanup(&ctx);
+    OPENSSL_cleanse(plain, sizeof(plain));
     if (ok != 1 || out_length != 32) return std::nullopt;
     return sealed;
 }
 
 std::optional<std::array<uint8_t, 32>> parse_private_key(const std::string& text) {
     auto bytes = b64_decode(text);
-    if (!bytes.has_value() || bytes->size() != 32) return std::nullopt;
+    if (!bytes.has_value()) return std::nullopt;
+    if (bytes->size() != 32) {
+        if (!bytes->empty()) OPENSSL_cleanse(bytes->data(), bytes->size());
+        return std::nullopt;
+    }
     std::array<uint8_t, 32> out{};
     std::memcpy(out.data(), bytes->data(), 32);
+    OPENSSL_cleanse(bytes->data(), bytes->size());
     return out;
 }
 
@@ -423,6 +443,14 @@ std::optional<std::array<uint8_t, kShortIdLength>> parse_short_id(
     return out;
 }
 
+ClientHelloOffer::~ClientHelloOffer() {
+    OPENSSL_cleanse(auth_key.data(), auth_key.size());
+    OPENSSL_cleanse(x25519_private.data(), x25519_private.size());
+    OPENSSL_cleanse(mlkem768_x25519_private.data(),
+                    mlkem768_x25519_private.size());
+    OPENSSL_cleanse(mlkem768_seed.data(), mlkem768_seed.size());
+}
+
 std::optional<ClientHelloOffer> build_client_offer(
     const std::array<uint8_t, 32>& server_public_key,
     const std::array<uint8_t, kShortIdLength>& short_id,
@@ -430,6 +458,7 @@ std::optional<ClientHelloOffer> build_client_offer(
     const std::vector<std::string>& alpn_protocols,
     uint32_t unix_time,
     std::array<uint8_t, 3> client_ver) {
+    if (server_name.size() > 255) return std::nullopt;
     ClientHelloOffer offer;
     offer.alpn_protocols = alpn_protocols;
 
@@ -444,13 +473,18 @@ std::optional<ClientHelloOffer> build_client_offer(
     uint8_t mlkem_pub[MLKEM768_PUBLIC_KEY_BYTES];
     MLKEM768_private_key mlkem_priv;
     MLKEM768_generate_key(mlkem_pub, offer.mlkem768_seed.data(), &mlkem_priv);
+    OPENSSL_cleanse(&mlkem_priv, sizeof(mlkem_priv));
 
     auto shared = x25519_shared(offer.x25519_private, server_public_key);
     if (!shared.has_value()) return std::nullopt;
 
     std::array<uint8_t, 32> random{};
-    if (::getentropy(random.data(), random.size()) != 0) return std::nullopt;
+    if (::getentropy(random.data(), random.size()) != 0) {
+        OPENSSL_cleanse(shared->data(), shared->size());
+        return std::nullopt;
+    }
     offer.auth_key = derive_auth_key(*shared, random.data());
+    OPENSSL_cleanse(shared->data(), shared->size());
 
     // Randomize RFC 8701 GREASE values (0x?a?a) per connection.
     uint8_t grease_rng[5]{};
@@ -526,6 +560,9 @@ std::optional<ClientHelloOffer> build_client_offer(
         std::vector<uint8_t> alpn_body = {0x00, 0x00};
         for (const auto& proto : alpn_protocols) {
             if (proto.empty() || proto.size() > 255) return std::nullopt;
+            if (alpn_body.size() - 2 + 1 + proto.size() > 65535) {
+                return std::nullopt;
+            }
             alpn_body.push_back(static_cast<uint8_t>(proto.size()));
             alpn_body.insert(alpn_body.end(), proto.begin(), proto.end());
         }
@@ -590,10 +627,12 @@ std::optional<ClientHelloOffer> build_client_offer(
         push_ext(exts, 0x0015, pad.data(), pad.size());
     }
 
+    if (exts.size() > 65535) return std::nullopt;
     uint16_t exts_len = static_cast<uint16_t>(exts.size());
     hs.push_back(static_cast<uint8_t>(exts_len >> 8));
     hs.push_back(static_cast<uint8_t>(exts_len));
     hs.insert(hs.end(), exts.begin(), exts.end());
+    if (hs.size() > 16384) return std::nullopt;
 
     uint32_t body_len = static_cast<uint32_t>(hs.size() - 4);
     hs[1] = static_cast<uint8_t>((body_len >> 16) & 0xFF);

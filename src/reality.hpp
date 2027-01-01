@@ -109,6 +109,13 @@ struct ClientHelloOffer {
     std::array<uint8_t, 32> mlkem768_x25519_private{};  // independent X25519 key for 0x11ec
     std::array<uint8_t, 64> mlkem768_seed{};
     std::vector<std::string> alpn_protocols;
+
+    ClientHelloOffer() = default;
+    ~ClientHelloOffer();
+    ClientHelloOffer(const ClientHelloOffer&) = default;
+    ClientHelloOffer& operator=(const ClientHelloOffer&) = default;
+    ClientHelloOffer(ClientHelloOffer&&) noexcept = default;
+    ClientHelloOffer& operator=(ClientHelloOffer&&) noexcept = default;
 };
 
 // Builds an authenticated modern Chrome-fingerprint REALITY ClientHello offering

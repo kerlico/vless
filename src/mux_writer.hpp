@@ -31,8 +31,17 @@ public:
                  const uint8_t* len_be2,
                  const uint8_t* payload, size_t payload_len,
                  bool is_lossy_udp) {
+        if ((hdr_len > 0 && hdr == nullptr) ||
+            (payload_len > 0 && payload == nullptr)) {
+            return false;
+        }
+        const size_t extra = (len_be2 != nullptr) ? 2 : 0;
+        const bool over_cap =
+            hdr_len > kMuxTxHardCapBytes ||
+            payload_len > kMuxTxHardCapBytes - hdr_len ||
+            extra > kMuxTxHardCapBytes - hdr_len - payload_len;
         const size_t total =
-            hdr_len + (len_be2 != nullptr ? 2 : 0) + payload_len;
+            over_cap ? (kMuxTxHardCapBytes + 1) : (hdr_len + extra + payload_len);
         Waiters fail_waiters;
         {
             std::lock_guard<std::mutex> lock(mtx);

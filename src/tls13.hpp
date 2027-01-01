@@ -65,7 +65,7 @@ private:
 };
 
 struct KeySchedule {
-    Hash hash;
+    Hash hash{Hash::Sha256};
     std::vector<uint8_t> early_secret;
     std::vector<uint8_t> handshake_secret;
     std::vector<uint8_t> client_handshake_traffic;
@@ -73,6 +73,13 @@ struct KeySchedule {
     std::vector<uint8_t> master_secret;
     std::vector<uint8_t> client_application_traffic;
     std::vector<uint8_t> server_application_traffic;
+
+    KeySchedule() = default;
+    ~KeySchedule();
+    KeySchedule(const KeySchedule&) = default;
+    KeySchedule& operator=(const KeySchedule&) = default;
+    KeySchedule(KeySchedule&&) noexcept = default;
+    KeySchedule& operator=(KeySchedule&&) noexcept = default;
 
     // Build the full schedule from the ECDH/KEM shared secret and the
     // transcript snapshots at each stage (RFC 8446 §7.1 ordering).
@@ -93,6 +100,13 @@ struct TrafficKeyMaterial {
     size_t key_len{0};
     std::array<uint8_t, 12> iv{};
     uint64_t seq{0};
+
+    TrafficKeyMaterial() = default;
+    ~TrafficKeyMaterial();
+    TrafficKeyMaterial(const TrafficKeyMaterial&) = default;
+    TrafficKeyMaterial& operator=(const TrafficKeyMaterial&) = default;
+    TrafficKeyMaterial(TrafficKeyMaterial&&) noexcept = default;
+    TrafficKeyMaterial& operator=(TrafficKeyMaterial&&) noexcept = default;
 };
 
 // Full TLS 1.3 record AEAD with inline EVP_AEAD_CTX (zero heap indirection)
@@ -106,14 +120,19 @@ public:
     static constexpr size_t kRecordTrailerLen = 1 + 16;  // content_type + AEAD tag
     static constexpr size_t kRecordOverhead = kRecordHeaderLen + kRecordTrailerLen;
     static constexpr size_t kMaxPlaintextLen = 16384;
-    static constexpr size_t kMaxRecordWireLen = kRecordHeaderLen + 16640;
+    static constexpr size_t kMaxCiphertextBodyLen = 16640;
+    static constexpr size_t kMaxInnerContentAndPad =
+        kMaxCiphertextBodyLen - kRecordTrailerLen;
+    static constexpr size_t kMaxRecordWireLen =
+        kRecordHeaderLen + kMaxCiphertextBodyLen;
+    static constexpr uint64_t kExhaustedSequence = UINT64_MAX;
 
     // RFC 8446 §7.3 traffic-secret constructor: derives `key` and `iv` via
     // HKDF-Expand-Label for the negotiated TLS 1.3 cipher suite.
     RecordCipher(CipherSuite suite, const std::vector<uint8_t>& traffic_secret,
                  uint64_t initial_seq = 0);
 
-    // Raw-key constructor (zero IV) retained for low-level unit test vectors.
+    // Raw-key constructor with an all-zero IV for low-level unit test vectors.
     RecordCipher(Hash hash, const std::vector<uint8_t>& raw_key);
 
     ~RecordCipher();
@@ -157,18 +176,36 @@ public:
     // `const EVP_AEAD_CTX` is immutable after `EVP_AEAD_CTX_init`, so claiming
     // `count` contiguous sequence numbers up front lets multiple cores seal or
     // open records of one TLS 1.3 direction concurrently without contention.
+    // Exhausting `[0, UINT64_MAX)` poisons the direction and fails subsequent
+    // seal/open operations rather than wrapping the 64-bit sequence counter.
     uint64_t claim_write_sequences(size_t count) noexcept {
+        if (write_poisoned_ || count > kExhaustedSequence - write_sequence_) [[unlikely]] {
+            write_poisoned_ = true;
+            write_sequence_ = kExhaustedSequence;
+            return kExhaustedSequence;
+        }
         uint64_t base = write_sequence_;
         write_sequence_ += count;
         return base;
     }
     uint64_t claim_read_sequences(size_t count) noexcept {
+        if (read_poisoned_ || count > kExhaustedSequence - read_sequence_) [[unlikely]] {
+            read_poisoned_ = true;
+            read_sequence_ = kExhaustedSequence;
+            return kExhaustedSequence;
+        }
         uint64_t base = read_sequence_;
         read_sequence_ += count;
         return base;
     }
     void rollback_read_sequences(uint64_t to_seq) noexcept {
-        read_sequence_ = to_seq;
+        if (to_seq < kExhaustedSequence) {
+            read_sequence_ = to_seq;
+            read_poisoned_ = false;
+        } else {
+            read_sequence_ = kExhaustedSequence;
+            read_poisoned_ = true;
+        }
     }
 
     size_t seal_inplace_at_seq(uint64_t seq, uint8_t* __restrict rec,
@@ -240,6 +277,8 @@ private:
     uint64_t read_sequence_{0};
     uint64_t write_sequence_{0};
     bool ok_{false};
+    bool write_poisoned_{false};
+    bool read_poisoned_{false};
 };
 
 }  // namespace kerlico::vless::tls13

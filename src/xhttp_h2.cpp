@@ -147,7 +147,9 @@ std::optional<std::string> percent_decode(std::string_view text) {
             int hi = hex_val(text[i + 1]);
             int lo = hex_val(text[i + 2]);
             if (hi < 0 || lo < 0) return std::nullopt;
-            out.push_back(static_cast<char>((hi << 4) | lo));
+            const char decoded = static_cast<char>((hi << 4) | lo);
+            if (decoded == '\0') return std::nullopt;
+            out.push_back(decoded);
             i += 2;
         } else {
             out.push_back(text[i]);
@@ -2154,9 +2156,9 @@ ClassifyResult classify_request(const std::string& normalized_base_path,
     uint64_t seq = 0;
     for (char c : rest) {
         if (c < '0' || c > '9') return res;
-        uint64_t next = seq * 10 + static_cast<uint64_t>(c - '0');
-        if (next < seq) return res;
-        seq = next;
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (seq > (std::numeric_limits<uint64_t>::max() - d) / 10u) return res;
+        seq = seq * 10u + d;
     }
     res.ok = true;
     res.classified.kind = RequestKindTag::PacketUp;

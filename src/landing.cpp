@@ -231,12 +231,14 @@ public:
             const uint8_t len_hdr[2] = {static_cast<uint8_t>(length >> 8),
                                         static_cast<uint8_t>(length & 0xFF)};
             std::vector<uint8_t> req_hdr = claim_pending_header_locked();
-            if (!req_hdr.empty() && enc_engine_) {
+            if (!req_hdr.empty()) {
                 req_hdr.insert(req_hdr.end(), len_hdr, len_hdr + 2);
-                return enc_engine_->write_server_prefix(
-                           fd_, req_hdr.data(), req_hdr.size(), data, length)
-                           ? length
-                           : 0;
+                const bool ok = enc_engine_
+                                    ? enc_engine_->write_server_prefix(
+                                          fd_, req_hdr.data(), req_hdr.size(), data, length)
+                                    : engine_->write_server_prefix(
+                                          fd_, req_hdr.data(), req_hdr.size(), data, length);
+                return ok ? length : 0;
             }
             const bool ok = enc_engine_
                                 ? enc_engine_->write_server_prefix(fd_, len_hdr, 2, data, length)
@@ -646,6 +648,10 @@ public:
                 continue;
             }
             rx_pos_ += used;
+            if (rx_pos_ == rx_buf_.size()) {
+                rx_buf_.clear();
+                rx_pos_ = 0;
+            }
             if (frame.status == vl::kMuxStatusKeepAlive) continue;
             if (frame.status == vl::kMuxStatusEnd) return 0;
             if ((frame.option & vl::kMuxOptionData) != 0 && !frame.payload.empty()) {
@@ -733,19 +739,72 @@ struct LayeredClientStream final : public InboundStream {
     ContiguousByteBuffer pending;
     std::atomic<bool> direct_r{false};
     std::atomic<bool> direct_w{false};
+    std::atomic<bool> write_closed{false};
     std::atomic<bool> aborted{false};
     std::mutex w_mu;
+    std::mutex h_mu;
+    std::condition_variable h_cv;
     std::vector<uint8_t> pending_req;
+    std::atomic<bool> req_pending{false};
     AlignedRawBuf w_scratch;
     ~LayeredClientStream() override {
+        {
+            std::lock_guard<std::mutex> wlock(w_mu);
+            std::lock_guard<std::mutex> hlock(h_mu);
+            write_closed.store(true, std::memory_order_release);
+            req_pending.store(false, std::memory_order_release);
+        }
+        h_cv.notify_all();
         if (fd >= 0) {
             ::shutdown(fd, SHUT_RDWR);
             ::close(fd);
             fd = -1;
         }
     }
+    std::vector<uint8_t> claim_pending_req_locked() {
+        std::vector<uint8_t> req;
+        if (req_pending.load(std::memory_order_acquire)) {
+            {
+                std::lock_guard<std::mutex> hlock(h_mu);
+                req = std::move(pending_req);
+                pending_req.clear();
+                req_pending.store(false, std::memory_order_release);
+            }
+            h_cv.notify_all();
+        }
+        return req;
+    }
+    bool flush_pending_req_locked() {
+        std::vector<uint8_t> combined = claim_pending_req_locked();
+        if (combined.empty()) return true;
+        if (use_vision && vision && vision->writer_is_padding()) {
+            bool sw = false;
+            auto pad_blk = vision->seal_write(nullptr, 0, sw);
+            combined.insert(combined.end(), pad_blk.begin(), pad_blk.end());
+        }
+        auto wr_all = [this](const uint8_t* d, size_t n) {
+            return pull->eng->write_server(fd, d, n);
+        };
+        return enc_eng->write_stream(wr_all, combined.data(), combined.size());
+    }
     size_t read(uint8_t* buffer, size_t capacity) override {
         if (capacity == 0 || aborted.load(std::memory_order_acquire)) return 0;
+        if (req_pending.load(std::memory_order_acquire)) {
+            bool need_flush = false;
+            {
+                std::unique_lock<std::mutex> hlock(h_mu);
+                h_cv.wait_for(hlock, std::chrono::milliseconds(150), [&]() {
+                    return !req_pending.load(std::memory_order_acquire) ||
+                           write_closed.load(std::memory_order_acquire);
+                });
+                need_flush = req_pending.load(std::memory_order_acquire) &&
+                             !write_closed.load(std::memory_order_acquire);
+            }
+            if (need_flush) {
+                std::lock_guard<std::mutex> wlock(w_mu);
+                if (!flush_pending_req_locked()) return 0;
+            }
+        }
         auto rd_ex = [this](uint8_t* d, size_t n) { return pull->read_exact(d, n); };
         for (;;) {
             if (use_vision && vision && vision->has_plain()) {
@@ -779,7 +838,10 @@ struct LayeredClientStream final : public InboundStream {
                 size_t used = 0;
                 auto st = vl::try_parse_response(resp_buf.data(), resp_buf.size(), used);
                 if (st == vl::ParseStatus::Invalid) return 0;
-                if (st == vl::ParseStatus::NeedMore) continue;
+                if (st == vl::ParseStatus::NeedMore) {
+                    if (resp_buf.size() > 512) return 0;
+                    continue;
+                }
                 resp_parsed = true;
                 chunk.assign(resp_buf.begin() + static_cast<ptrdiff_t>(used), resp_buf.end());
                 resp_buf.clear();
@@ -816,9 +878,8 @@ struct LayeredClientStream final : public InboundStream {
             return wr_all(w_scratch.data(), len) ? len : 0;
         }
         if (!use_vision || !vision || !vision->writer_is_padding()) {
-            if (!pending_req.empty()) {
-                std::vector<uint8_t> req = std::move(pending_req);
-                pending_req.clear();
+            std::vector<uint8_t> req = claim_pending_req_locked();
+            if (!req.empty()) {
                 return enc_eng->write_stream_prefix(wr_all, req.data(), req.size(), data, len) ? len : 0;
             }
             return enc_eng->write_stream(wr_all, data, len) ? len : 0;
@@ -827,8 +888,7 @@ struct LayeredClientStream final : public InboundStream {
         size_t flen = 0;
         const uint8_t* tptr = nullptr;
         size_t tlen = 0;
-        std::vector<uint8_t> req = std::move(pending_req);
-        pending_req.clear();
+        std::vector<uint8_t> req = claim_pending_req_locked();
         vision->seal_write_into(data, len, w_scratch, flen, tptr, tlen, sw,
                                 req.empty() ? nullptr : req.data(), req.size());
         if (!enc_eng->write_stream(wr_all, w_scratch.data(), flen)) return 0;
@@ -845,17 +905,25 @@ struct LayeredClientStream final : public InboundStream {
     }
     void close_write() override {
         std::lock_guard<std::mutex> lock(w_mu);
-        if (!pending_req.empty()) {
-            auto wr_all = [this](const uint8_t* d, size_t n) {
-                return pull->eng->write_server(fd, d, n);
-            };
-            (void)enc_eng->write_stream(wr_all, pending_req.data(), pending_req.size());
-            pending_req.clear();
+        if (write_closed.load(std::memory_order_relaxed)) return;
+        if (req_pending.load(std::memory_order_acquire)) {
+            (void)flush_pending_req_locked();
         }
+        {
+            std::lock_guard<std::mutex> hlock(h_mu);
+            write_closed.store(true, std::memory_order_release);
+        }
+        h_cv.notify_all();
         if (!is_udp && fd >= 0) ::shutdown(fd, SHUT_WR);
     }
     void abort() override {
         aborted.store(true, std::memory_order_release);
+        write_closed.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> hlock(h_mu);
+            req_pending.store(false, std::memory_order_release);
+        }
+        h_cv.notify_all();
         if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
     }
 };
@@ -919,7 +987,10 @@ struct EncXhttpClient final : public InboundStream {
                 size_t used = 0;
                 auto st = vl::try_parse_response(resp_buf.data(), resp_buf.size(), used);
                 if (st == vl::ParseStatus::Invalid) return 0;
-                if (st == vl::ParseStatus::NeedMore) continue;
+                if (st == vl::ParseStatus::NeedMore) {
+                    if (resp_buf.size() > 512) return 0;
+                    continue;
+                }
                 resp_parsed = true;
                 pending.append(resp_buf.data() + used, resp_buf.size() - used);
                 resp_buf.clear();
@@ -979,6 +1050,13 @@ LandFn make_vless_landing(VlessLandingConfig config) {
                -> std::shared_ptr<InboundStream> {
         if (cfg.address.empty() || cfg.port == 0 || destination.port == 0 ||
             destination.host.empty()) {
+            return nullptr;
+        }
+        const std::string clean_dst = strip_brackets(destination.host);
+        if (clean_dst.empty() || clean_dst.find('\0') != std::string::npos) {
+            return nullptr;
+        }
+        if (dns_wire::ip_literal_family(clean_dst) == 0 && clean_dst.size() > 255) {
             return nullptr;
         }
         if (!cfg_has_reality && !cfg_has_enc) return nullptr;
@@ -1110,6 +1188,8 @@ LandFn make_vless_landing(VlessLandingConfig config) {
             if (wire_vision) {
                 st->vision = std::make_unique<vision::VisionCodec>(*user_uuid);
                 st->pending_req = std::move(*req_wire);
+                st->req_pending.store(!st->pending_req.empty(),
+                                      std::memory_order_release);
             }
             if (use_xudp_mux) {
                 return std::make_shared<VlessClientXudpStream>(std::move(st), destination);
@@ -1262,8 +1342,9 @@ LandFn make_vless_landing(VlessLandingConfig config) {
             // Xray XMUX pairs the GET and POST across separate H2 connections.
             std::string session_id = xhttp::generate_session_uuid();
             auto down_holder = open_h2_holder();
+            if (!down_holder) return nullptr;
             auto up_holder = open_h2_holder();
-            if (!down_holder || !up_holder) return nullptr;
+            if (!up_holder) return nullptr;
 
             std::string down_path =
                 slash_prefix + session_id + "?x_padding=" + xhttp::generate_x_padding();
@@ -1292,8 +1373,9 @@ LandFn make_vless_landing(VlessLandingConfig config) {
         if (xmode == "packet-up") {
             std::string session_id = xhttp::generate_session_uuid();
             auto down_holder = open_h2_holder();
+            if (!down_holder) return nullptr;
             auto up_holder = open_h2_holder();
-            if (!down_holder || !up_holder) return nullptr;
+            if (!up_holder) return nullptr;
 
             std::string down_path =
                 slash_prefix + session_id + "?x_padding=" + xhttp::generate_x_padding();

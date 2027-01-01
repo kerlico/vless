@@ -16,7 +16,7 @@ struct ContiguousByteBuffer {
     size_t pos{0};
 
     bool empty() const noexcept { return pos >= buf.size(); }
-    size_t size() const noexcept { return buf.size() - pos; }
+    size_t size() const noexcept { return pos >= buf.size() ? 0 : (buf.size() - pos); }
     const uint8_t* data() const noexcept { return buf.data() + pos; }
 
     void clear() noexcept {
@@ -32,7 +32,7 @@ struct ContiguousByteBuffer {
     // A short read discards the rest of that datagram. Keep an incomplete
     // frame intact and skip empty frames so zero means more input is needed.
     size_t pop_datagram(uint8_t* dst, size_t capacity) {
-        if (capacity == 0) return 0;
+        if (capacity == 0 || dst == nullptr) return 0;
         while (size() >= 2) {
             const auto* header = data();
             const size_t length = (size_t(header[0]) << 8) | header[1];
@@ -66,14 +66,16 @@ struct ContiguousByteBuffer {
     }
 
     void consume(size_t n) {
-        pos += n;
-        if (pos >= buf.size()) {
+        if (n >= size()) {
             buf.clear();
             pos = 0;
             if (buf.capacity() > 262144) {
                 buf.shrink_to_fit();
             }
-        } else if (pos >= 65536 && pos >= (buf.size() - pos)) {
+            return;
+        }
+        pos += n;
+        if (pos >= 65536 && pos >= (buf.size() - pos)) {
             size_t rem = buf.size() - pos;
             std::memmove(buf.data(), buf.data() + pos, rem);
             buf.resize(rem);
@@ -83,7 +85,7 @@ struct ContiguousByteBuffer {
 
     size_t pop(uint8_t* dst, size_t capacity) {
         size_t avail = size();
-        if (avail == 0 || capacity == 0) return 0;
+        if (avail == 0 || capacity == 0 || dst == nullptr) return 0;
         size_t take = std::min(capacity, avail);
         std::memcpy(dst, buf.data() + pos, take);
         consume(take);

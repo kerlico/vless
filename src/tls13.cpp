@@ -52,7 +52,9 @@ std::vector<uint8_t> expand_label(Hash hash, const uint8_t* secret,
                                   size_t secret_len, const char* label,
                                   const uint8_t* context, size_t context_len,
                                   size_t length) {
+    if (label == nullptr || length > 65535 || context_len > 255) return {};
     const size_t label_len = std::strlen(label);
+    if (label_len > 255 - 6) return {};
     const size_t full_label_len = 6 + label_len;  // "tls13 " + label
     uint8_t stack_label[256];
     std::vector<uint8_t> heap_label;
@@ -97,7 +99,13 @@ Transcript::Transcript(Hash hash) : hash_(hash) {
     internal_ = ctx;
 }
 
-Transcript::~Transcript() { delete static_cast<ShaCtx*>(internal_); }
+Transcript::~Transcript() {
+    auto* ctx = static_cast<ShaCtx*>(internal_);
+    if (ctx != nullptr) {
+        OPENSSL_cleanse(ctx, sizeof(*ctx));
+        delete ctx;
+    }
+}
 
 void Transcript::update(const uint8_t* data, size_t length) {
     if (length == 0 || data == nullptr) return;
@@ -122,6 +130,19 @@ std::vector<uint8_t> Transcript::sum() const {
     return out;
 }
 
+KeySchedule::~KeySchedule() {
+    auto wipe = [](std::vector<uint8_t>& v) noexcept {
+        if (!v.empty()) OPENSSL_cleanse(v.data(), v.size());
+    };
+    wipe(early_secret);
+    wipe(handshake_secret);
+    wipe(client_handshake_traffic);
+    wipe(server_handshake_traffic);
+    wipe(master_secret);
+    wipe(client_application_traffic);
+    wipe(server_application_traffic);
+}
+
 KeySchedule KeySchedule::build(
     Hash hash, const uint8_t* shared, size_t shared_len,
     const std::vector<uint8_t>& transcript_at_server_hello,
@@ -141,6 +162,7 @@ KeySchedule KeySchedule::build(
 
     out.handshake_secret =
         extract(hash, shared, shared_len, derived.data(), derived.size());
+    if (!derived.empty()) OPENSSL_cleanse(derived.data(), derived.size());
 
     out.client_handshake_traffic =
         expand_label(hash, out.handshake_secret.data(), out.handshake_secret.size(),
@@ -156,6 +178,7 @@ KeySchedule KeySchedule::build(
                      "derived", empty_hash.data(), empty_hash.size(), digest);
     out.master_secret =
         extract(hash, zero, digest, derived2.data(), derived2.size());
+    if (!derived2.empty()) OPENSSL_cleanse(derived2.data(), derived2.size());
 
     out.client_application_traffic =
         expand_label(hash, out.master_secret.data(), out.master_secret.size(),
@@ -181,7 +204,15 @@ std::vector<uint8_t> finished_verify(
     HMAC(md, finished_key.data(), static_cast<int>(finished_key.size()),
          transcript_hash.data(), transcript_hash.size(), out.data(),
          &mac_length);
+    if (!finished_key.empty()) {
+        OPENSSL_cleanse(finished_key.data(), finished_key.size());
+    }
     return out;
+}
+
+TrafficKeyMaterial::~TrafficKeyMaterial() {
+    OPENSSL_cleanse(key.data(), key.size());
+    OPENSSL_cleanse(iv.data(), iv.size());
 }
 
 // =========================================================== RecordCipher ==
@@ -189,7 +220,11 @@ std::vector<uint8_t> finished_verify(
 RecordCipher::RecordCipher(CipherSuite suite,
                            const std::vector<uint8_t>& traffic_secret,
                            uint64_t initial_seq)
-    : suite_(suite), read_sequence_(initial_seq), write_sequence_(initial_seq) {
+    : suite_(suite),
+      read_sequence_(initial_seq),
+      write_sequence_(initial_seq),
+      write_poisoned_(initial_seq == kExhaustedSequence),
+      read_poisoned_(initial_seq == kExhaustedSequence) {
     EVP_AEAD_CTX_zero(&ctx_);
     const Hash h = suite_hash(suite);
     const size_t key_len = suite_key_size(suite);
@@ -201,9 +236,16 @@ RecordCipher::RecordCipher(CipherSuite suite,
     std::vector<uint8_t> iv =
         expand_label(h, traffic_secret.data(), traffic_secret.size(), "iv",
                      nullptr, 0, 12);
+    if (key.size() != key_len || iv.size() != 12) {
+        if (!key.empty()) OPENSSL_cleanse(key.data(), key.size());
+        if (!iv.empty()) OPENSSL_cleanse(iv.data(), iv.size());
+        return;
+    }
     std::memcpy(key_.data(), key.data(), key_len);
     key_len_ = key_len;
     std::memcpy(iv_.data(), iv.data(), 12);
+    OPENSSL_cleanse(key.data(), key.size());
+    OPENSSL_cleanse(iv.data(), iv.size());
     std::memcpy(&iv_lo_raw_, iv_.data(), 4);
     std::memcpy(&iv_hi_raw_, iv_.data() + 4, 8);
 
@@ -242,6 +284,9 @@ RecordCipher::~RecordCipher() {
         EVP_AEAD_CTX_cleanup(&ctx_);
     }
     OPENSSL_cleanse(key_.data(), key_.size());
+    OPENSSL_cleanse(iv_.data(), iv_.size());
+    OPENSSL_cleanse(&iv_lo_raw_, sizeof(iv_lo_raw_));
+    OPENSSL_cleanse(&iv_hi_raw_, sizeof(iv_hi_raw_));
 }
 
 TrafficKeyMaterial RecordCipher::export_write_material() const noexcept {
@@ -269,11 +314,17 @@ size_t RecordCipher::seal_into_at_seq(uint64_t seq, uint8_t* __restrict rec,
                                       const uint8_t* __restrict payload,
                                       size_t payload_len,
                                       size_t zero_padding) const noexcept {
-    if (!ok_) return 0;
+    if (!ok_ || write_poisoned_ || seq == kExhaustedSequence || rec == nullptr) [[unlikely]] {
+        return 0;
+    }
+    if (payload_len > kMaxPlaintextLen ||
+        zero_padding > kMaxInnerContentAndPad - payload_len ||
+        (payload_len > 0 && payload == nullptr)) [[unlikely]] {
+        return 0;
+    }
     const size_t extra_len = 1 + zero_padding;
     const size_t inner_len = payload_len + extra_len;
     const size_t sealed_len = inner_len + 16;
-    if (sealed_len > 16640) return 0;
 
     rec[0] = 23;
     rec[1] = 0x03;
@@ -325,7 +376,12 @@ size_t RecordCipher::seal_into(uint8_t* __restrict rec, uint8_t content_type,
                                size_t zero_padding) noexcept {
     const size_t n = seal_into_at_seq(write_sequence_, rec, content_type,
                                       payload, payload_len, zero_padding);
-    if (n > 0) write_sequence_ += 1;
+    if (n > 0) {
+        write_sequence_ += 1;
+        if (write_sequence_ == kExhaustedSequence) [[unlikely]] {
+            write_poisoned_ = true;
+        }
+    }
     return n;
 }
 
@@ -333,11 +389,16 @@ size_t RecordCipher::seal_inplace_at_seq(uint64_t seq, uint8_t* __restrict rec,
                                          uint8_t content_type,
                                          size_t payload_len,
                                          size_t zero_padding) const noexcept {
-    if (!ok_) return 0;
+    if (!ok_ || write_poisoned_ || seq == kExhaustedSequence || rec == nullptr) [[unlikely]] {
+        return 0;
+    }
+    if (payload_len > kMaxPlaintextLen ||
+        zero_padding > kMaxInnerContentAndPad - payload_len) [[unlikely]] {
+        return 0;
+    }
     const size_t extra_len = 1 + zero_padding;
     const size_t inner_len = payload_len + extra_len;
     const size_t sealed_len = inner_len + 16;
-    if (sealed_len > 16640) return 0;
 
     rec[0] = 23;
     rec[1] = 0x03;
@@ -388,7 +449,12 @@ size_t RecordCipher::seal_inplace(uint8_t* __restrict rec, uint8_t content_type,
                                   size_t zero_padding) noexcept {
     const size_t n = seal_inplace_at_seq(write_sequence_, rec, content_type,
                                          payload_len, zero_padding);
-    if (n > 0) write_sequence_ += 1;
+    if (n > 0) {
+        write_sequence_ += 1;
+        if (write_sequence_ == kExhaustedSequence) [[unlikely]] {
+            write_poisoned_ = true;
+        }
+    }
     return n;
 }
 
@@ -397,11 +463,16 @@ size_t RecordCipher::seal_two_into_at_seq(uint64_t seq, uint8_t* __restrict rec,
                                           const uint8_t* __restrict p1, size_t n1,
                                           const uint8_t* __restrict p2,
                                           size_t n2) const noexcept {
-    if (!ok_) return 0;
+    if (!ok_ || write_poisoned_ || seq == kExhaustedSequence || rec == nullptr) [[unlikely]] {
+        return 0;
+    }
+    if (n1 > kMaxPlaintextLen || n2 > kMaxPlaintextLen - n1 ||
+        (n1 > 0 && p1 == nullptr) || (n2 > 0 && p2 == nullptr)) [[unlikely]] {
+        return 0;
+    }
     const size_t payload_len = n1 + n2;
     const size_t inner_len = payload_len + 1;
     const size_t sealed_len = inner_len + 16;
-    if (sealed_len > 16640) return 0;
 
     rec[0] = 23;
     rec[1] = 0x03;
@@ -442,19 +513,29 @@ size_t RecordCipher::seal_two_into(uint8_t* __restrict rec, uint8_t content_type
                                    size_t n2) noexcept {
     const size_t n =
         seal_two_into_at_seq(write_sequence_, rec, content_type, p1, n1, p2, n2);
-    if (n > 0) write_sequence_ += 1;
+    if (n > 0) {
+        write_sequence_ += 1;
+        if (write_sequence_ == kExhaustedSequence) [[unlikely]] {
+            write_poisoned_ = true;
+        }
+    }
     return n;
 }
 
 bool RecordCipher::open_inplace_at_seq(uint64_t seq, uint8_t* __restrict record,
                                        size_t length, uint8_t& content_type,
                                        size_t& out_plain_len) const noexcept {
-    if (!ok_ || record == nullptr || length < 5 + 17) return false;
+    if (!ok_ || read_poisoned_ || seq == kExhaustedSequence ||
+        record == nullptr || length < 5 + 17) [[unlikely]] {
+        return false;
+    }
     if (record[0] != 23 || record[1] != 0x03 || record[2] != 0x03) {
         return false;
     }
     const size_t sealed_len = (size_t(record[3]) << 8) | record[4];
-    if (sealed_len > 16640 || 5 + sealed_len != length) return false;
+    if (sealed_len > kMaxCiphertextBodyLen || 5 + sealed_len != length) {
+        return false;
+    }
 
     uint8_t nonce[12];
     make_nonce(seq, nonce);
@@ -469,6 +550,10 @@ bool RecordCipher::open_inplace_at_seq(uint64_t seq, uint8_t* __restrict record,
     size_t pos = inner_len;
     // Fast path: 99.99% of TLS 1.3 app records carry 0 trailing zero padding.
     if (ct_ptr[pos - 1] != 0) [[likely]] {
+        if (pos - 1 > kMaxPlaintextLen) [[unlikely]] {
+            OPENSSL_cleanse(ct_ptr, inner_len);
+            return false;
+        }
         content_type = ct_ptr[pos - 1];
         out_plain_len = pos - 1;
         return true;
@@ -476,7 +561,10 @@ bool RecordCipher::open_inplace_at_seq(uint64_t seq, uint8_t* __restrict record,
     while (pos > 0 && ct_ptr[pos - 1] == 0) {
         --pos;
     }
-    if (pos == 0) return false;
+    if (pos == 0 || pos - 1 > kMaxPlaintextLen) {
+        OPENSSL_cleanse(ct_ptr, inner_len);
+        return false;
+    }
     content_type = ct_ptr[pos - 1];
     out_plain_len = pos - 1;
     return true;
@@ -490,6 +578,9 @@ bool RecordCipher::open_inplace(uint8_t* __restrict record, size_t length,
         return false;
     }
     read_sequence_ += 1;
+    if (read_sequence_ == kExhaustedSequence) [[unlikely]] {
+        read_poisoned_ = true;
+    }
     return true;
 }
 
@@ -501,8 +592,13 @@ std::optional<std::vector<uint8_t>> RecordCipher::seal(
 bool RecordCipher::seal_append(uint8_t content_type, const uint8_t* payload,
                                size_t length, size_t zero_padding,
                                std::vector<uint8_t>& out) {
+    if (!ok_ || write_poisoned_ || write_sequence_ == kExhaustedSequence ||
+        length > kMaxPlaintextLen ||
+        zero_padding > kMaxInnerContentAndPad - length ||
+        (length > 0 && payload == nullptr)) {
+        return false;
+    }
     const size_t total = 5 + length + 1 + zero_padding + 16;
-    if (!ok_ || total > 5 + 16640) return false;
     const size_t base = out.size();
     out.resize(base + total);
     if (seal_into(out.data() + base, content_type, payload, length, zero_padding) != total) {
@@ -515,6 +611,12 @@ bool RecordCipher::seal_append(uint8_t content_type, const uint8_t* payload,
 std::optional<std::vector<uint8_t>> RecordCipher::seal_padded(
     uint8_t content_type, const uint8_t* payload, size_t length,
     size_t zero_padding) {
+    if (!ok_ || write_poisoned_ || write_sequence_ == kExhaustedSequence ||
+        length > kMaxPlaintextLen ||
+        zero_padding > kMaxInnerContentAndPad - length ||
+        (length > 0 && payload == nullptr)) {
+        return std::nullopt;
+    }
     std::vector<uint8_t> out;
     out.reserve(5 + length + 1 + zero_padding + 16);
     if (!seal_append(content_type, payload, length, zero_padding, out)) {
@@ -525,12 +627,17 @@ std::optional<std::vector<uint8_t>> RecordCipher::seal_padded(
 
 bool RecordCipher::open_into(const uint8_t* record, size_t length,
                              uint8_t& content_type, std::vector<uint8_t>& out) {
-    if (!ok_ || record == nullptr || length < 5 + 17) return false;
+    if (!ok_ || read_poisoned_ || read_sequence_ == kExhaustedSequence ||
+        record == nullptr || length < 5 + 17) {
+        return false;
+    }
     if (record[0] != 23 || record[1] != 0x03 || record[2] != 0x03) {
         return false;
     }
     const size_t sealed_len = (size_t(record[3]) << 8) | record[4];
-    if (sealed_len > 16640 || 5 + sealed_len != length) return false;
+    if (sealed_len > kMaxCiphertextBodyLen || 5 + sealed_len != length) {
+        return false;
+    }
 
     uint8_t nonce[12];
     make_nonce(read_sequence_, nonce);
@@ -543,9 +650,17 @@ bool RecordCipher::open_into(const uint8_t* record, size_t length,
         out.clear();
         return false;
     }
-    read_sequence_ += 1;
     size_t pos = inner_len;
     if (out[pos - 1] != 0) [[likely]] {
+        if (pos - 1 > kMaxPlaintextLen) [[unlikely]] {
+            OPENSSL_cleanse(out.data(), out.size());
+            out.clear();
+            return false;
+        }
+        read_sequence_ += 1;
+        if (read_sequence_ == kExhaustedSequence) [[unlikely]] {
+            read_poisoned_ = true;
+        }
         content_type = out[pos - 1];
         out.resize(pos - 1);
         return true;
@@ -553,9 +668,14 @@ bool RecordCipher::open_into(const uint8_t* record, size_t length,
     while (pos > 0 && out[pos - 1] == 0) {
         --pos;
     }
-    if (pos == 0) {
+    if (pos == 0 || pos - 1 > kMaxPlaintextLen) {
+        OPENSSL_cleanse(out.data(), out.size());
         out.clear();
         return false;
+    }
+    read_sequence_ += 1;
+    if (read_sequence_ == kExhaustedSequence) [[unlikely]] {
+        read_poisoned_ = true;
     }
     content_type = out[pos - 1];
     out.resize(pos - 1);

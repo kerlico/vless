@@ -163,7 +163,7 @@ std::array<uint8_t, 16> auth_uuid_key(std::array<uint8_t, 16> uuid) {
 ParseStatus try_parse_request(const uint8_t* data, size_t length,
                               Request& request, size_t& consumed) {
     if (length == 0) return ParseStatus::NeedMore;
-    if (data[0] != kVersion) return ParseStatus::Invalid;
+    if (data == nullptr || data[0] != kVersion) return ParseStatus::Invalid;
     if (length < 1 + 16 + 1) return ParseStatus::NeedMore;
 
     size_t at = 1;
@@ -208,6 +208,9 @@ ParseStatus try_parse_request(const uint8_t* data, size_t length,
             uint8_t name_length = data[at + 1];
             if (name_length == 0) return ParseStatus::Invalid;
             if (length < at + 2 + name_length) return ParseStatus::NeedMore;
+            if (std::memchr(data + at + 2, '\0', name_length) != nullptr) {
+                return ParseStatus::Invalid;
+            }
             request.host.assign(reinterpret_cast<const char*>(data) + at + 2,
                                 name_length);
             at += size_t(2) + name_length;
@@ -273,6 +276,9 @@ std::optional<std::vector<uint8_t>> encode_request(const Request& request) {
     if (clean_host.size() >= 2 && clean_host.front() == '[' && clean_host.back() == ']') {
         clean_host = clean_host.substr(1, clean_host.size() - 2);
     }
+    if (clean_host.empty() || clean_host.find('\0') != std::string::npos) {
+        return std::nullopt;
+    }
 
     in_addr v4{};
     in6_addr v6{};
@@ -301,7 +307,7 @@ std::vector<uint8_t> encode_response() {
 ParseStatus try_parse_response(const uint8_t* data, size_t length,
                                size_t& consumed) {
     if (length == 0) return ParseStatus::NeedMore;
-    if (data[0] != kVersion) return ParseStatus::Invalid;
+    if (data == nullptr || data[0] != kVersion) return ParseStatus::Invalid;
     if (length < 2) return ParseStatus::NeedMore;
     uint8_t addons_len = data[1];
     if (length < 2 + size_t(addons_len)) return ParseStatus::NeedMore;
@@ -316,6 +322,9 @@ ParseStatus try_parse_response(const uint8_t* data, size_t length,
 
 ParseStatus try_decode_mux_frame_view(const uint8_t* data, size_t length,
                                       MuxFrameView& out, size_t& consumed) noexcept {
+    if (data == nullptr) {
+        return length == 0 ? ParseStatus::NeedMore : ParseStatus::Invalid;
+    }
     if (length < 2) return ParseStatus::NeedMore;
     const size_t meta_len = (size_t(data[0]) << 8) | data[1];
     if (meta_len < 4 || meta_len > 512) return ParseStatus::Invalid;
@@ -355,6 +364,9 @@ ParseStatus try_decode_mux_frame_view(const uint8_t* data, size_t length,
                 if (meta_len < at + 2) return ParseStatus::Invalid;
                 uint8_t nlen = meta[at + 1];
                 if (nlen == 0 || meta_len < at + 2 + nlen) return ParseStatus::Invalid;
+                if (std::memchr(meta + at + 2, '\0', nlen) != nullptr) {
+                    return ParseStatus::Invalid;
+                }
                 frame.addr_ptr = meta + at + 2;
                 frame.addr_len = nlen;
                 at += 2 + size_t(nlen);
@@ -411,7 +423,9 @@ bool format_mux_addr(uint8_t addr_type, const uint8_t* addr_ptr, size_t addr_len
             return true;
         }
         case kAddrTypeDomain:
-            if (addr_len == 0) return false;
+            if (addr_len == 0 || std::memchr(addr_ptr, '\0', addr_len) != nullptr) {
+                return false;
+            }
             host_out.assign(reinterpret_cast<const char*>(addr_ptr), addr_len);
             return true;
         case kAddrTypeIpv6: {
@@ -436,6 +450,7 @@ size_t preencode_mux_udp_reply_header(uint16_t sid, uint16_t port,
     if (clean.size() >= 2 && clean.front() == '[' && clean.back() == ']') {
         clean = clean.substr(1, clean.size() - 2);
     }
+    if (clean.empty() || clean.find('\0') != std::string_view::npos) return 0;
     char host_cstr[260];
     if (clean.size() >= sizeof(host_cstr)) return 0;
     std::memcpy(host_cstr, clean.data(), clean.size());
@@ -523,6 +538,9 @@ std::optional<std::vector<uint8_t>> encode_mux_frame(const MuxFrame& frame) {
         std::string clean = frame.host;
         if (clean.size() >= 2 && clean.front() == '[' && clean.back() == ']') {
             clean = clean.substr(1, clean.size() - 2);
+        }
+        if (clean.empty() || clean.find('\0') != std::string::npos) {
+            return std::nullopt;
         }
         in_addr v4{};
         in6_addr v6{};

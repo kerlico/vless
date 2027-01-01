@@ -966,6 +966,7 @@ VlessInbound::~VlessInbound() {
     }
     impl_->close_mux_sessions();
     impl_->worker_pool_.shutdown();
+    vl::VlessRelayReactor::instance().close_owner_sync(impl_.get());
 }
 
 uint16_t VlessInbound::bound_port() const { return impl_->bound_port; }

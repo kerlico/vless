@@ -574,6 +574,8 @@ public:
                      static_cast<long long>(timeout_ms % 1000) * 1000000LL};
                 if (io_uring_sqe* tsqe = get_sqe()) {
                     tsqe->opcode = kOpTimeout;
+                    tsqe->fd = -1;
+                    tsqe->off = 1;
                     tsqe->addr = reinterpret_cast<uint64_t>(&ts);
                     tsqe->len = 1;
                     tsqe->user_data = kIgnoreUserData;

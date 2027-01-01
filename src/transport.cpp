@@ -29,8 +29,9 @@ int connect_with_timeout(int family, const sockaddr* addr, socklen_t addr_len,
     configure_tcp_socket(fd);
 
     int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        ::close(fd);
+        return -1;
     }
 
     int rc = ::connect(fd, addr, addr_len);
@@ -39,9 +40,25 @@ int connect_with_timeout(int family, const sockaddr* addr, socklen_t addr_len,
         return -1;
     }
     if (rc < 0) {
+        const auto deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0);
         for (;;) {
+            int wait_ms = timeout_ms;
+            if (timeout_ms >= 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    ::close(fd);
+                    return -1;
+                }
+                wait_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - now)
+                        .count());
+                if (wait_ms <= 0) wait_ms = 1;
+            }
             pollfd pfd{fd, POLLOUT, 0};
-            int pr = ::poll(&pfd, 1, timeout_ms);
+            int pr = ::poll(&pfd, 1, wait_ms);
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 ::close(fd);
@@ -62,8 +79,9 @@ int connect_with_timeout(int family, const sockaddr* addr, socklen_t addr_len,
         }
     }
 
-    if (flags >= 0) {
-        (void)::fcntl(fd, F_SETFL, flags);
+    if (::fcntl(fd, F_SETFL, flags) != 0) {
+        ::close(fd);
+        return -1;
     }
     return fd;
 }
@@ -118,6 +136,7 @@ int dial_tcp_endpoint(const std::string& raw_host, uint16_t port,
                       int timeout_ms) {
     if (port == 0 || raw_host.empty()) return -1;
     std::string host = strip_brackets(raw_host);
+    if (host.empty() || host.find('\0') != std::string::npos) return -1;
 
     auto try_ip = [&](const std::string& ip) -> int {
         in_addr a4{};
