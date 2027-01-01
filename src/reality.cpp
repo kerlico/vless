@@ -169,6 +169,15 @@ bool walk_hello_body(const uint8_t* body, size_t body_length, ClientHello& out) 
                     has_tls13_version = true;
                 }
             }
+        } else if (type == 0x002d) {  // psk_key_exchange_modes (RFC 8446 §4.2.9)
+            if (ext_length < 2) return false;
+            uint8_t modes_len = ext[0];
+            if (modes_len == 0 || size_t(1) + modes_len != ext_length) return false;
+            for (size_t pos = 1; pos < ext_length; ++pos) {
+                if (ext[pos] == 0x01) {
+                    out.offers_psk_dhe_ke = true;
+                }
+            }
         } else if (type == 0x0033) {  // key_share (RFC 8446 §4.2.8)
             if (ext_length < 2) return false;
             size_t shares_len = (size_t(ext[0]) << 8) | ext[1];
@@ -527,9 +536,18 @@ std::optional<ClientHelloOffer> build_client_offer(
     hs.push_back(0x00);
 
     std::vector<uint8_t> exts;
-    exts.reserve(1400);
+    exts.reserve(1800);
     const uint8_t kZeroByte[] = {0x00};
     push_ext(exts, grease_ext1, nullptr, 0);
+
+    std::vector<std::vector<uint8_t>> mid_exts;
+    mid_exts.reserve(17);
+    auto add_mid_ext = [&](uint16_t type, const uint8_t* data, size_t len) {
+        std::vector<uint8_t> buf;
+        buf.reserve(4 + len);
+        push_ext(buf, type, data, len);
+        mid_exts.push_back(std::move(buf));
+    };
 
     if (!server_name.empty() && !is_ip_literal(server_name)) {
         std::vector<uint8_t> sni;
@@ -540,22 +558,23 @@ std::optional<ClientHelloOffer> build_client_offer(
         sni.push_back(static_cast<uint8_t>(server_name.size() >> 8));
         sni.push_back(static_cast<uint8_t>(server_name.size()));
         sni.insert(sni.end(), server_name.begin(), server_name.end());
-        push_ext(exts, 0x0000, sni.data(), sni.size());
+        add_mid_ext(0x0000, sni.data(), sni.size());
     }
 
-    push_ext(exts, 0x0017, nullptr, 0);  // extended_master_secret
-    push_ext(exts, 0xff01, kZeroByte, 1);  // renegotiation_info
+    add_mid_ext(0x0017, nullptr, 0);    // extended_master_secret
+    add_mid_ext(0xff01, kZeroByte, 1);  // renegotiation_info
 
     const uint8_t kGroups[] = {0x00, 0x0a,
                                static_cast<uint8_t>(grease_group >> 8),
                                static_cast<uint8_t>(grease_group & 0xFF),
                                0x11, 0xec, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18};
-    push_ext(exts, 0x000a, kGroups, sizeof(kGroups));
+    add_mid_ext(0x000a, kGroups, sizeof(kGroups));
 
     const uint8_t kEcFormats[] = {0x01, 0x00};
-    push_ext(exts, 0x000b, kEcFormats, sizeof(kEcFormats));
-    push_ext(exts, 0x0023, nullptr, 0);  // session_ticket
+    add_mid_ext(0x000b, kEcFormats, sizeof(kEcFormats));
+    add_mid_ext(0x0023, nullptr, 0);  // session_ticket
 
+    bool offers_h2 = false;
     if (!alpn_protocols.empty()) {
         std::vector<uint8_t> alpn_body = {0x00, 0x00};
         for (const auto& proto : alpn_protocols) {
@@ -563,23 +582,24 @@ std::optional<ClientHelloOffer> build_client_offer(
             if (alpn_body.size() - 2 + 1 + proto.size() > 65535) {
                 return std::nullopt;
             }
+            if (proto == "h2") offers_h2 = true;
             alpn_body.push_back(static_cast<uint8_t>(proto.size()));
             alpn_body.insert(alpn_body.end(), proto.begin(), proto.end());
         }
         uint16_t list_len = static_cast<uint16_t>(alpn_body.size() - 2);
         alpn_body[0] = static_cast<uint8_t>(list_len >> 8);
         alpn_body[1] = static_cast<uint8_t>(list_len);
-        push_ext(exts, 0x0010, alpn_body.data(), alpn_body.size());
+        add_mid_ext(0x0010, alpn_body.data(), alpn_body.size());
     }
 
     const uint8_t kStatusReq[] = {0x01, 0x00, 0x00, 0x00, 0x00};
-    push_ext(exts, 0x0005, kStatusReq, sizeof(kStatusReq));
+    add_mid_ext(0x0005, kStatusReq, sizeof(kStatusReq));
 
     const uint8_t kSigAlgs[] = {0x00, 0x12, 0x04, 0x03, 0x08, 0x04, 0x04,
                                 0x01, 0x05, 0x03, 0x08, 0x05, 0x05, 0x01,
                                 0x08, 0x06, 0x06, 0x01, 0x08, 0x07};
-    push_ext(exts, 0x000d, kSigAlgs, sizeof(kSigAlgs));
-    push_ext(exts, 0x0012, nullptr, 0);  // SCT
+    add_mid_ext(0x000d, kSigAlgs, sizeof(kSigAlgs));
+    add_mid_ext(0x0012, nullptr, 0);  // signed_certificate_timestamp
 
     // key_share: GREASE(grease_group, 1B) + X25519MLKEM768(0x11ec, 1216B) + X25519(0x001d, 32B)
     {
@@ -587,35 +607,82 @@ std::optional<ClientHelloOffer> build_client_offer(
         shares.reserve(2 + 5 + 4 + 1216 + 4 + 32);
         shares.push_back(0);
         shares.push_back(0);
-        // GREASE share matching supported_groups GREASE entry
         shares.insert(shares.end(),
                       {static_cast<uint8_t>(grease_group >> 8),
                        static_cast<uint8_t>(grease_group & 0xFF), 0x00, 0x01, 0x00});
-        // 0x11ec hybrid share (1184B ML-KEM-768 + independent 32B X25519)
         uint16_t hlen = 1216;
         shares.insert(shares.end(),
                       {0x11, 0xec, static_cast<uint8_t>(hlen >> 8),
                        static_cast<uint8_t>(hlen)});
         shares.insert(shares.end(), mlkem_pub, mlkem_pub + MLKEM768_PUBLIC_KEY_BYTES);
         shares.insert(shares.end(), hybrid_x25519_pub.begin(), hybrid_x25519_pub.end());
-        // 0x001d classical X25519 share (32B, used for REALITY auth)
         shares.insert(shares.end(), {0x00, 0x1d, 0x00, 0x20});
         shares.insert(shares.end(), x25519_pub.begin(), x25519_pub.end());
 
         uint16_t list_len = static_cast<uint16_t>(shares.size() - 2);
         shares[0] = static_cast<uint8_t>(list_len >> 8);
         shares[1] = static_cast<uint8_t>(list_len);
-        push_ext(exts, 0x0033, shares.data(), shares.size());
+        add_mid_ext(0x0033, shares.data(), shares.size());
     }
 
     const uint8_t kPskModes[] = {0x01, 0x01};
-    push_ext(exts, 0x002d, kPskModes, sizeof(kPskModes));
+    add_mid_ext(0x002d, kPskModes, sizeof(kPskModes));
 
     const uint8_t kSupVers[] = {0x06,
                                 static_cast<uint8_t>(grease_version >> 8),
                                 static_cast<uint8_t>(grease_version & 0xFF),
                                 0x03, 0x04, 0x03, 0x03};
-    push_ext(exts, 0x002b, kSupVers, sizeof(kSupVers));
+    add_mid_ext(0x002b, kSupVers, sizeof(kSupVers));
+
+    // RFC 8879 compress_certificate: Brotli (0x0002), matching Chrome / uTLS so
+    // Brotli-capable targets emit compressed certificate flight sizes.
+    const uint8_t kCompressCert[] = {0x02, 0x00, 0x02};
+    add_mid_ext(0x001b, kCompressCert, sizeof(kCompressCert));
+
+    // Chrome application_settings (ALPS, 0x44cd) for HTTP/2.
+    if (offers_h2) {
+        const uint8_t kAlpsH2[] = {0x00, 0x03, 0x02, 'h', '2'};
+        add_mid_ext(0x44cd, kAlpsH2, sizeof(kAlpsH2));
+    }
+
+    // RFC 9849 §6.2 GREASE Outer ECHClientHello (0xfe0d) with Chrome payload sizing.
+    {
+        uint8_t ech_hdr_rng[2]{};
+        if (::getentropy(ech_hdr_rng, sizeof(ech_hdr_rng)) != 0) return std::nullopt;
+        const size_t ech_payload_len = 144 + 32 * (ech_hdr_rng[0] & 0x03u);
+        std::vector<uint8_t> ech(10 + 32 + ech_payload_len);
+        ech[0] = 0x00;  // outer ECHClientHello
+        ech[1] = 0x00;
+        ech[2] = 0x01;  // HKDF-SHA256
+        ech[3] = 0x00;
+        ech[4] = 0x01;  // AES-128-GCM
+        ech[5] = ech_hdr_rng[1];  // config_id
+        ech[6] = 0x00;
+        ech[7] = 0x20;  // 32-byte DHKEM(X25519) enc
+        if (::getentropy(ech.data() + 8, 32) != 0) return std::nullopt;
+        ech[40] = static_cast<uint8_t>((ech_payload_len >> 8) & 0xFF);
+        ech[41] = static_cast<uint8_t>(ech_payload_len & 0xFF);
+        size_t off = 0;
+        while (off < ech_payload_len) {
+            size_t chunk = std::min<size_t>(256, ech_payload_len - off);
+            if (::getentropy(ech.data() + 42 + off, chunk) != 0) return std::nullopt;
+            off += chunk;
+        }
+        add_mid_ext(0xfe0d, ech.data(), ech.size());
+    }
+
+    // Chrome 106+ randomizes non-GREASE extension order per ClientHello.
+    if (mid_exts.size() > 1) {
+        uint8_t shuf_rng[32]{};
+        if (::getentropy(shuf_rng, mid_exts.size()) != 0) return std::nullopt;
+        for (size_t i = mid_exts.size() - 1; i > 0; --i) {
+            size_t j = shuf_rng[i] % (i + 1);
+            if (i != j) mid_exts[i].swap(mid_exts[j]);
+        }
+    }
+    for (const auto& e : mid_exts) {
+        exts.insert(exts.end(), e.begin(), e.end());
+    }
 
     push_ext(exts, grease_ext2, kZeroByte, 1);
 

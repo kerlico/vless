@@ -269,8 +269,25 @@ private:
         if (closed) return;
         if (target_eof_ && client_tx_idle() && !splice_down_inflight_ &&
             !client_shut_wr_) {
-            client_shut_wr_ = true;
-            ::shutdown(client_fd_, SHUT_WR);
+            if (!close_notify_queued_ && engine_ && !enc_engine_ &&
+                !outer_write_direct_ && !response_pending_) {
+                close_notify_queued_ = true;
+                if (auto* writer = engine_->app_writer()) {
+                    const uint8_t alert[2] = {0x01, 0x00};
+                    uint8_t rec[24];
+                    std::memcpy(rec + 5, alert, 2);
+                    const size_t w = writer->seal_inplace(rec, kRecordAlert, 2, 0);
+                    if (w > 0 &&
+                        !send_or_buffer(client_fd_, client_tx_pending_, rec, w)) {
+                        teardown(shard);
+                        return;
+                    }
+                }
+            }
+            if (client_tx_idle()) {
+                client_shut_wr_ = true;
+                ::shutdown(client_fd_, SHUT_WR);
+            }
         }
         if (client_eof_ && target_tx_idle() && !splice_up_inflight_ &&
             !target_shut_wr_) {
@@ -819,6 +836,7 @@ private:
     bool target_eof_{false};
     bool client_shut_wr_{false};
     bool target_shut_wr_{false};
+    bool close_notify_queued_{false};
     bool client_send_inflight_{false};
     bool target_send_inflight_{false};
     bool client_read_paused_{false};
